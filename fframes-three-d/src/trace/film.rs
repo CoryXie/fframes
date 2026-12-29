@@ -17,10 +17,12 @@ use crate::{Camera, Renderer, Scene};
 /// How many frames before and after a frame help it.
 const REACH: usize = 2;
 
-/// How many frames are kept. Exports render parts of a film at the same time, with several
-/// threads for each part, and each part needs its own neighbors.
-fn kept() -> usize {
-    (rayon::current_num_threads() * 4).clamp(16, 96)
+/// How many frames of `bytes` each are kept. Exports render parts of a film at the same time,
+/// with several threads for each part, and each part needs its own neighbors.
+fn kept(bytes: usize) -> usize {
+    let most = (rayon::current_num_threads() * 4).clamp(16, 96);
+    // About 4 GB in all.
+    most.min(((4 << 30) / bytes.max(1)).max(16))
 }
 
 /// A difference in brightness of this part is a change of the picture and not an error.
@@ -61,8 +63,18 @@ struct Still {
     /// Triangle, barycentric weights and distance of the surface in the middle of each pixel.
     hits: Vec<Hit>,
     positions: Vec<Vec3>,
-    triangles: Vec<[u32; 3]>,
+    /// The frames of a shot share them, as long as they do not change.
+    triangles: Arc<Vec<[u32; 3]>>,
     lens: Lens,
+}
+
+impl Still {
+    fn bytes(&self) -> usize {
+        size_of_val(&*self.light)
+            + size_of_val(&*self.color)
+            + size_of_val(&*self.hits)
+            + size_of_val(&*self.positions)
+    }
 }
 
 /// Four numbers with 16 bits each. A frame of 1080p takes 66 MB with them.
@@ -200,6 +212,17 @@ impl TracedShot {
             .collect()
     }
 
+    /// The same triangles from another frame that is kept, or these.
+    fn shared(&self, triangles: Vec<[u32; 3]>) -> Arc<Vec<[u32; 3]>> {
+        let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let others = cache.iter().filter_map(|(_, still)| still.get());
+        let same = others
+            .map(|still| still.triangles.clone())
+            .find(|other| **other == triangles);
+        drop(cache);
+        same.unwrap_or_else(|| Arc::new(triangles))
+    }
+
     /// The frame `index`, traced now if it is not there.
     fn still(
         &self,
@@ -213,7 +236,10 @@ impl TracedShot {
                 None => (index, Arc::default()),
             };
             cache.push(entry.clone());
-            if cache.len() > kept() {
+            let bytes = cache
+                .iter()
+                .find_map(|(_, still)| still.get().map(Still::bytes));
+            while cache.len() > kept(bytes.unwrap_or(0)) {
                 cache.remove(0);
             }
             entry.1
@@ -236,15 +262,19 @@ impl TracedShot {
                 triangles,
                 ..
             } = super::trace(&moments, (width, height), &settings, r.gpu);
-            (light.par_iter_mut().zip(&mut color)).for_each(|(light, color)| {
-                // Reflections do not have the color of a dark surface.
-                *color = (color.truncate().max(Vec3::ZERO) + 0.05).extend(1.0);
-                *light /= *color;
+            let (light, color) = super::turns::apart(|| {
+                (light.par_iter_mut().zip(&mut color)).for_each(|(light, color)| {
+                    // Reflections do not have the color of a dark surface.
+                    *color = (color.truncate().max(Vec3::ZERO) + 0.05).extend(1.0);
+                    *light /= *color;
+                });
+                let pack = |v: &[Vec4]| v.par_iter().map(|p| Packed::new(*p)).collect();
+                (pack(&light), pack(&color))
             });
-            let pack = |v: &[Vec4]| v.par_iter().map(|p| Packed::new(*p)).collect();
+            let triangles = self.shared(triangles);
             Still {
-                light: pack(&light),
-                color: pack(&color),
+                light,
+                color,
                 hits,
                 positions,
                 triangles,
@@ -344,6 +374,42 @@ impl Still {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Geometry, Material, Node, PathTracing};
+
+    #[test]
+    fn frames_in_the_common_pool_do_not_wait_for_each_other() {
+        // `strip` renders frames this way.
+        let settings = PathTracing {
+            denoise: false,
+            ..PathTracing::samples(1)
+        };
+        let shot = TracedShot::new(Renderer::new(16, 16).path_traced(settings), 0..64);
+        let pose = |index: usize| {
+            let mut scene = Scene::new();
+            let ball = Geometry::sphere(1.0, 16, 8);
+            scene.add(Node::mesh(ball, Material::unlit(0xffffff)).at(
+                index as f32 * 0.01,
+                0.0,
+                0.0,
+            ));
+            (scene, Camera::perspective(40.0).at(0.0, 0.0, 5.0))
+        };
+        let lit = (0..64usize)
+            .into_par_iter()
+            .filter(|&i| shot.render_linear(i, pose).rgba[8 * 16 + 8][3] > 0.9);
+        assert_eq!(lit.count(), 64);
+        // The frames share what does not change.
+        let cache = shot.cache.lock().unwrap();
+        let mut stills = cache.iter().filter_map(|(_, still)| still.get());
+        let first = stills.next().unwrap();
+        assert!(stills.all(|s| Arc::ptr_eq(&s.triangles, &first.triangles)));
+    }
+
+    #[test]
+    fn large_frames_are_kept_for_a_shorter_time() {
+        assert_eq!(kept(1 << 30), 16);
+        assert!(kept(1) >= 16);
+    }
     use crate::vec3;
 
     #[test]

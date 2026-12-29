@@ -165,9 +165,6 @@ pub(crate) fn is_available() -> bool {
     device().is_some()
 }
 
-/// How many moments are prepared at the same time.
-const PREPARED: usize = 4;
-
 /// The mean light of the moments, `None` without a GPU with ray queries. The moments add up on
 /// the GPU, because reading a picture back takes longer than a few samples.
 pub(crate) fn render(
@@ -181,7 +178,8 @@ pub(crate) fn render(
     let trace = || {
         let mut picture = None;
         let mut surfaces = (Vec::new(), Vec::new());
-        for (first, group) in moments.chunks(PREPARED).enumerate() {
+        let prepared = super::turns::prepared(moments);
+        for (first, group) in moments.chunks(prepared).enumerate() {
             // The scenes are prepared outside the lock, while another frame may use the GPU.
             let prepare = |&(scene, camera)| {
                 let mut tracer = Tracer::without_bvh(scene, camera, settings);
@@ -205,7 +203,7 @@ pub(crate) fn render(
                 device.picture(size, moments.iter().any(|(scene, _)| catches(scene)))
             });
             for (i, (tracer, data, lens)) in ready.into_iter().enumerate() {
-                let i = first * PREPARED + i;
+                let i = first * prepared + i;
                 let range = super::share(settings, moments.len(), i);
                 let middle = i == moments.len() / 2;
                 device.trace(&tracer, &data, &lens, picture, range, middle)?;

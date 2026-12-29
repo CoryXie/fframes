@@ -18,6 +18,7 @@ mod haze;
 mod lamp;
 mod sampler;
 mod sky;
+mod turns;
 
 use std::f32::consts::PI;
 use std::ops::Range;
@@ -176,6 +177,16 @@ fn share(settings: &PathTracing, moments: usize, index: usize) -> Range<u32> {
 
 /// The moments share the samples, so motion blur takes little extra time.
 fn trace(
+    moments: &[(&Scene, &Camera)],
+    size: (usize, usize),
+    settings: &PathTracing,
+    gpu: bool,
+) -> Traced {
+    let _turn = turns::take(moments);
+    turns::apart(|| trace_now(moments, size, settings, gpu))
+}
+
+fn trace_now(
     moments: &[(&Scene, &Camera)],
     (width, height): (usize, usize),
     settings: &PathTracing,

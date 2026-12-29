@@ -530,6 +530,13 @@ pub(crate) fn glass_albedos() -> &'static [f32] {
     })
 }
 
+/// Makes the tables that all surfaces need.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_tables() {
+    albedos();
+    glass_albedos();
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::sampler::sphere;

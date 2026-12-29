@@ -34,6 +34,11 @@ struct Uniforms {
     air_min: vec3f, air_density: f32,
     air_max: vec3f, air_forward: f32,
     air_color: vec4f,
+    // The number of triangles that photons start at, their area for each photon and lamp, how
+    // near a photon has to be, and the seed of the round.
+    casters: u32, caster_area: f32, photon_radius: f32, round: u32,
+    // What is around the camera: absorption, and the scale of photons.
+    around: vec4f,
 };
 
 struct Vertex { position: vec3f, u: f32, normal: vec3f, v: f32, color: vec4f };
@@ -53,10 +58,16 @@ struct Material {
     sheen: vec3f, sheen_roughness: f32,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
-const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u;
+const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u;
 
 struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f };
 struct Emitter { triangle: u32, area: f32, probability: f32, cumulative: f32 };
+struct Photon {
+    position: vec3f, next: u32,
+    light: vec3f, pad0: f32,
+    from_: vec3f, pad1: f32,
+    face: vec3f, pad2: f32,
+};
 struct Particle {
     position: vec3f, size: f32,
     color: vec3f, opacity: f32,
@@ -89,6 +100,9 @@ struct Light {
 // catchers also what a full shadow adds, and the light on them with and without shadows.
 @group(0) @binding(13) var<storage, read_write> output: array<vec4f>;
 @group(0) @binding(14) var<storage, read> particles: array<Particle>;
+@group(0) @binding(15) var<storage, read> casters: array<Emitter>;
+@group(0) @binding(16) var<storage, read_write> photons: array<Photon>;
+@group(0) @binding(17) var<storage, read_write> photon_lists: array<atomic<u32>>;
 
 // Fog, air, particles and shadow catchers. Without them the shader is faster.
 override EFFECTS: bool = true;
@@ -836,13 +850,14 @@ fn lit(origin: vec3f, f: Frame, direction: vec3f, distance: f32, shadows: bool) 
 }
 // The light of `direct` without anything in the way.
 var<private> open_light: vec3f;
-fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
+fn direct(p: Point, f: Frame, shadows: bool, with_lamps: bool, env_intensity: f32) -> vec3f {
     var sum = vec3f(0.0);
     open_light = vec3f(0.0);
     for (var i = 0u; i < u.lights; i++) {
         let lamp = view_lamp(lights[i], p.position);
         let axes = basis(lamp.direction);
         let d = cone(random2(), lamp.height);
+        if !with_lamps { continue; }
         let direction = axes.t * d.x + axes.b * d.y + lamp.direction * d.z;
         let s = scatter_world(f, direction);
         let c = s.f * lamp.color * air_clearness(p.position, direction, lamp.distance)
@@ -1003,7 +1018,7 @@ fn catch_shadow(hit: Hit, direction: vec3f) {
     var f: Frame;
     f.face = select(p.face, -p.face, dot(p.face, direction) > 0.0);
     is_paper = true;
-    var shadowed = direct(p, f, true, 1.0);
+    var shadowed = direct(p, f, true, true, 1.0);
     is_paper = false;
     if (u.flags & 2u) == 0u {
         let axes = basis(f.face);
@@ -1025,6 +1040,119 @@ fn fog_at(distance: f32) -> f32 {
     }
 }
 
+// ---- light through glass and water, `caustics.rs`
+
+const LISTS = 524288u;
+fn photon_cell(p: vec3f) -> vec3i { return vec3i(floor(p / (2.0 * u.photon_radius))); }
+fn photon_list(cell: vec3i) -> u32 {
+    let c = bitcast<vec3u>(cell);
+    return hash(c.x ^ hash(c.y ^ hash(c.z))) & (LISTS - 1u);
+}
+/// Follows a photon from a lamp through the glass to where it lands.
+fn photon(index: u32) {
+    rng_pixel = hash((0x5bd1e995u ^ u.round) ^ hash(u.run.z));
+    rng_sample = index;
+    rng_dimension = 0u;
+    let light = lights[min(u32(random() * f32(u.lights)), u.lights - 1u)];
+    let r = random();
+    var low = 0u; var high = u.casters - 1u;
+    while low < high {
+        let middle = (low + high) / 2u;
+        if casters[middle].cumulative <= r { low = middle + 1u; } else { high = middle; }
+    }
+    let q = random2();
+    let radius = sqrt(q.x);
+    var p = point_at(casters[low].triangle, radius * (1.0 - q.y), radius * q.y);
+    let lamp = view_lamp(light, p.position);
+    let axes = basis(lamp.direction);
+    let d = cone(random2(), lamp.height);
+    let toward = axes.t * d.x + axes.b * d.y + lamp.direction * d.z;
+    var flux = lamp.color * (abs(dot(toward, p.face)) * u.caster_area)
+        * air_clearness(p.position, toward, lamp.distance);
+    if max(flux.x, max(flux.y, flux.z)) <= 0.0 { return; }
+    flux *= visibility(offset_point(p.position, p.face, toward), toward, lamp.distance);
+    let bright = max(flux.x, max(flux.y, flux.z));
+    if bright <= 0.0 { return; }
+    var direction = -toward;
+    var inside = vec3f(0.0);
+    for (var step = 0u; step <= u.run.w; step++) {
+        rng_dimension = (step + 1u) << 16u;
+        let m = materials[p.material];
+        let entering = dot(p.face, direction) < 0.0;
+        let face = select(-p.face, p.face, entering);
+        var n = select(p.normal, -p.normal, dot(p.normal, face) < 0.0);
+        if dot(n, -direction) <= 1e-3 { n = face; }
+        let axes = basis(n);
+        let wo = -vec3f(dot(direction, axes.t), dot(direction, axes.b), dot(direction, n));
+        if wo.z <= 0.0 { return; }
+        let b = surface(p, base_color(p).xyz, entering);
+        let wi = choose(b, wo);
+        let s = scatter(b, wo, wi);
+        direction = axes.t * wi.x + axes.b * wi.y + n * wi.z;
+        if s.density <= 0.0 || dot(direction, face) * wi.z <= 0.0 { return; }
+        flux *= s.f / s.density;
+        if wi.z < 0.0 { inside = select(vec3f(0.0), m.absorption.xyz, entering); }
+        let left = max(flux.x, max(flux.y, flux.z)) / bright;
+        if left < 0.1 {
+            if random() >= left * 10.0 { return; }
+            flux /= left * 10.0;
+        }
+        var origin = offset_point(p.position, face, direction);
+        var landed = false;
+        for (var passed = 0u; passed <= 64u; passed++) {
+            let hit = nearest(origin, direction, 0.0, 1e30);
+            if hit.triangle == NONE { return; }
+            p = point_at(hit.triangle, hit.w1, hit.w2);
+            flux *= exp(-inside * hit.t) * air_clearness(origin, direction, hit.t);
+            let next = materials[p.material];
+            let base = base_color(p);
+            var passes = (next.bits & ADDITIVE) != 0u;
+            if !passes && (next.bits & BLENDED) != 0u { passes = random() >= base.w; }
+            if !passes && (next.bits & THIN) != 0u {
+                if random() >= pane(next, dot(p.face, direction)) { return; }
+                flux *= base.xyz;
+                passes = true;
+            }
+            if !passes { landed = true; break; }
+            origin = offset_point(p.position, p.face, direction);
+        }
+        if !landed { return; }
+        let ground = materials[p.material];
+        if (ground.bits & LENS) != 0u { continue; }
+        if ground.shading != 0u || !is_finite(vec4f(flux, 0.0)) { return; }
+        let front = dot(p.face, direction) < 0.0;
+        let list = photon_list(photon_cell(p.position));
+        photons[index] = Photon(p.position, atomicExchange(&photon_lists[list], index + 1u), flux, 0.0,
+            -direction, 0.0, select(-p.face, p.face, front), 0.0);
+        return;
+    }
+}
+@compute @workgroup_size(64)
+fn shine(@builtin(global_invocation_id) id: vec3u) { photon(id.x); }
+
+/// The light of the photons around a point.
+fn gather(p: Point, f: Frame) -> vec3f {
+    let r = u.photon_radius;
+    let low = photon_cell(p.position - r);
+    var sum = vec3f(0.0);
+    for (var i = 0u; i < 8u; i++) {
+        let cell = low + vec3i(vec3u(i, i >> 1u, i >> 2u) & vec3u(1u));
+        // 0 is the end of a list.
+        var index = atomicLoad(&photon_lists[photon_list(cell)]);
+        for (var k = 0u; k < 4096u && index != 0u; k++) {
+            let photon = photons[index - 1u];
+            index = photon.next;
+            if any(photon_cell(photon.position) != cell) { continue; }
+            let to = photon.position - p.position;
+            let near = 1.0 - dot(to, to) / (r * r);
+            if near <= 0.0 || dot(photon.face, f.face) < 0.7 || abs(dot(to, f.face)) > r * 0.5 { continue; }
+            let c = dot(photon.from_, f.n);
+            if c > 1e-3 { sum += scatter_world(f, photon.from_).f * photon.light * (near / max(c, 0.05)); }
+        }
+    }
+    return sum * (2.0 / (PI * r * r));
+}
+
 fn unit(c: vec3f) -> vec3f { return clamp(c, vec3f(0.0), vec3f(1.0)); }
 
 fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
@@ -1032,6 +1160,10 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     var light = vec3f(0.0); var throughput = vec3f(1.0); var coverage = 0.0;
     var density = CERTAIN; var env_intensity = 1.0;
     var bounce = 0u; var passed = 0u; var fresh = true;
+    var quiet = false; var through = false;
+    // The glass or water around the ray: what it takes away, and the scale of photons in it.
+    var inside = u.around;
+    let has_photons = EFFECTS && u.casters > 0u;
     var guided = false; var mirrors = vec3f(1.0);
     guide_albedo = vec3f(0.0); guide_normal = vec3f(0.0);
     var open = 1.0; var travelled = 0.0; var start = origin;
@@ -1055,7 +1187,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
                 there.position = origin + direction * place.x;
                 f.face = vec3f(0.0); f.wo = direction;
                 is_air = true;
-                let found = direct(there, f, true, 1.0);
+                let found = direct(there, f, true, true, 1.0);
                 is_air = false;
                 let share = u.air_density * exp(-u.air_density * (place.x - part.x)) / place.y;
                 light += limited(throughput * u.air_color.xyz * found * share, bounce);
@@ -1070,7 +1202,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             if camera_ray { coverage += open * (1.0 - h.w); open *= h.w; }
         }
         if EFFECTS && is_met {
-            if !camera_ray {
+            if !camera_ray && !(quiet && through) {
                 light += limited(throughput * met_lamps(start, direction, travelled, before_end, density), bounce);
             }
             if !guided { guided = true; guide_albedo = mirrors * unit(u.air_color.xyz); }
@@ -1081,6 +1213,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             density = air_phase(dot(direction, next));
             env_intensity = 1.0;
             bounce++;
+            quiet = false; through = false;
             if bounce > 2u {
                 let survival = min(max(throughput.x, max(throughput.y, throughput.z)), 0.95);
                 if random() >= survival { break; }
@@ -1103,7 +1236,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             passed++;
             continue;
         }
-        if !camera_ray {
+        if !camera_ray && !(quiet && through) {
             light += limited(throughput * met_lamps(start, direction, travelled, hit.t, density), bounce);
         }
         if hit.triangle == NONE {
@@ -1127,6 +1260,8 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         let is_pane = (m.bits & THIN) != 0u;
         if !entering && m.transmission > 0.0 && !is_pane {
             throughput *= exp(-m.absorption.xyz * hit.t);
+        } else {
+            throughput *= exp(-inside.xyz * hit.t);
         }
         let glow = emitted(p, base.xyz, direction);
         let far = travelled + hit.t;
@@ -1192,7 +1327,15 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         let axes = basis(f.n);
         f.t = axes.t; f.b = axes.b;
         f.wo = to_local(f, toward);
-        light += limited(throughput * direct(p, f, (m.bits & RECEIVES) != 0u, m.env_intensity), bounce);
+        let casts = has_photons && (m.bits & LENS) != 0u;
+        light += limited(throughput * direct(p, f, (m.bits & RECEIVES) != 0u, !(casts && quiet), m.env_intensity), bounce);
+        if casts {
+            through = true;
+        } else {
+            quiet = has_photons && (f.bsdf.metalness < 0.5 || f.bsdf.alpha > 0.1);
+            through = false;
+            if quiet { light += limited(throughput * gather(p, f) * inside.w, bounce); }
+        }
         if bounce >= u.run.w || f.wo.z <= 0.0 { break; }
 
         let wi = choose(f.bsdf, f.wo);
@@ -1201,6 +1344,10 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         if s.density <= 0.0 || dot(next, f.face) * wi.z <= 0.0 { break; }
         throughput *= s.f / s.density;
         density = s.density;
+        if wi.z < 0.0 && m.transmission > 0.0 && !is_pane {
+            let ior = clamp(m.ior, 1.01, 3.0);
+            inside = select(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(m.absorption.xyz, 1.0 / (ior * ior)), entering);
+        }
         env_intensity = m.env_intensity;
         bounce++;
         if bounce > 2u {

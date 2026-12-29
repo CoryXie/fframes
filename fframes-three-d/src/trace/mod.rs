@@ -7,6 +7,7 @@
 mod air;
 mod bsdf;
 mod bvh;
+mod caustics;
 #[cfg(not(target_arch = "wasm32"))]
 mod denoise;
 pub(crate) mod film;
@@ -29,8 +30,10 @@ use crate::scene::Background;
 use crate::{Air, Blending, Camera, Fog, Scene, Shading, Side};
 use bsdf::{Bsdf, fresnel};
 use bvh::{Bvh, Hit, Ray};
+use caustics::{Casters, Medium, Photons};
 use haze::Haze;
 use lamp::View;
+pub(crate) use sampler::hash;
 use sampler::{Distribution, Rng, basis, mis, triangle};
 use sky::Sky;
 
@@ -80,6 +83,10 @@ pub struct PathTracing {
     /// looks clean, 32 to 128 are enough for most scenes. It needs the library, see
     /// [`PathTracing::can_denoise`]. Default `true`.
     pub denoise: bool,
+    /// Bright patterns of light behind clear glass and water, from suns, bulbs and spots. Glass
+    /// casts them with a roughness up to 0.2. They are blurred by about two pixels. Default
+    /// `true`. Without them the light of small lamps gets lost in glass.
+    pub caustics: bool,
 }
 
 impl Default for PathTracing {
@@ -90,6 +97,7 @@ impl Default for PathTracing {
             clamp: 10.0,
             seed: 0,
             denoise: true,
+            caustics: true,
         }
     }
 }
@@ -253,14 +261,15 @@ fn on_cpu(
     let mut tracer = Tracer::without_bvh(scene, camera, settings);
     tracer.build_bvh();
     let lens = Lens::new(camera, width, height);
+    tracer.find_casters(&lens);
     let count = samples.len() as f32;
-    let trace = |i: usize| {
+    let trace = |i: usize, samples: Range<u32>, photons: Option<&Photons>| {
         let mut sums = [Vec4::ZERO; 5];
         let position = Vec2::new((i % width) as f32, (i / width) as f32);
-        for sample in samples.clone() {
+        for sample in samples {
             let mut rng = Rng::new(i as u32, sample, settings.seed);
             let ray = lens.ray(position + rng.next2(), &mut rng);
-            let (light, guide, shadow) = tracer.radiance(ray, &mut rng);
+            let (light, guide, shadow) = tracer.radiance(ray, photons, &mut rng);
             if light.is_finite() {
                 sums[0] += light;
             }
@@ -273,7 +282,22 @@ fn on_cpu(
         }
         sums.map(|sum| sum / count)
     };
-    let pixels: Vec<[Vec4; 5]> = (0..width * height).into_par_iter().map(trace).collect();
+    let mut pixels = vec![[Vec4::ZERO; 5]; width * height];
+    let step = if tracer.casters.is_some() {
+        caustics::REFRESH
+    } else {
+        settings.samples.max(1)
+    };
+    for first in samples.clone().step_by(step as usize) {
+        let part = first..samples.end.min(first.saturating_add(step));
+        let photons = tracer.photons(first);
+        (pixels.par_iter_mut().enumerate()).for_each(|(i, sums)| {
+            let more = trace(i, part.clone(), photons.as_ref());
+            for (sum, more) in sums.iter_mut().zip(more) {
+                *sum += more;
+            }
+        });
+    }
     let plane = |k: usize| pixels.iter().map(|p| p[k]).collect();
     let surface = |i: usize| {
         let pixel = Vec2::new((i % width) as f32, (i / width) as f32) + 0.5;
@@ -425,6 +449,9 @@ struct Tracer<'s> {
     haze: Haze,
     fog: Option<Fog>,
     air: Option<Air>,
+    casters: Option<Casters>,
+    /// What the camera is in.
+    around: Medium,
     /// Where the camera is.
     eye: Vec3,
     emitters: Vec<Emitter>,
@@ -495,6 +522,8 @@ impl<'s> Tracer<'s> {
             haze: Haze::new(std::mem::take(&mut world.sprites)),
             fog: scene.fog,
             air: scene.air.filter(|air| air.density > 0.0),
+            casters: None,
+            around: Medium::around(&world, camera.position),
             eye: camera.position,
             solid,
             emitter_choice: Distribution::new(power),
@@ -525,6 +554,13 @@ impl<'s> Tracer<'s> {
         self.haze.build_bvh();
     }
 
+    /// Looks for glass that throws light on other things.
+    fn find_casters(&mut self, lens: &Lens) {
+        if self.settings.caustics && !self.lights.direct.is_empty() {
+            self.casters = Casters::new(&self.world, self.solid, lens, self.settings.samples);
+        }
+    }
+
     /// The shadow catcher that the camera sees on the ray, if any.
     fn catcher(&self, ray: &Ray) -> Option<Hit> {
         let index = |triangle: u32| triangle + self.solid as u32;
@@ -552,7 +588,7 @@ impl<'s> Tracer<'s> {
         };
         // As white paper.
         let scatter = |wi: Vec3| (Vec3::splat(face.dot(wi).max(0.0) / PI), 0.0);
-        let [mut lit, mut open] = self.direct(&point, face, true, 1.0, scatter, rng);
+        let [mut lit, mut open] = self.direct(&point, face, true, true, 1.0, scatter, rng);
         if !self.sky.is_sampled() {
             let (t, b) = basis(face);
             let d = sampler::cosine_hemisphere(rng.next2());
@@ -574,7 +610,12 @@ impl<'s> Tracer<'s> {
 
     /// The premultiplied light and the coverage that a camera ray sees, and the shadow on a
     /// shadow catcher in front of it.
-    fn radiance(&self, mut ray: Ray, rng: &mut Rng) -> (Vec4, Guide, Option<Shadow>) {
+    fn radiance(
+        &self,
+        mut ray: Ray,
+        photons: Option<&Photons>,
+        rng: &mut Rng,
+    ) -> (Vec4, Guide, Option<Shadow>) {
         let mut light = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
         let mut coverage = 0.0;
@@ -591,6 +632,12 @@ impl<'s> Tracer<'s> {
         let mut passed = 0;
         // The next surface is the first one after a bounce.
         let mut fresh = true;
+        // The last rough surface has the light of the lamps behind the glass from photons.
+        let mut quiet = false;
+        // Whether the path went through glass since.
+        let mut through = false;
+        // The glass or water around the ray.
+        let mut inside = self.around;
         let mut guide = Guide::default();
         // The color of the mirrors before the surface that the guide shows, `None` after it.
         let mut mirrors = Some(Vec3::ONE);
@@ -609,6 +656,8 @@ impl<'s> Tracer<'s> {
                 fresh = false;
             }
             let camera_ray = bounce == 0;
+            // The camera does not see lamps, and photons bring some of their light.
+            let finds_lamps = !(camera_ray || quiet && through);
             let hit = self.bvh.intersect(&ray, |triangle| {
                 // The camera does not see the culled side, so a room can be filmed through
                 // its wall. For light every wall is solid.
@@ -645,7 +694,7 @@ impl<'s> Tracer<'s> {
                     let phase = air::phase(air, ray.direction.dot(wi));
                     (Vec3::splat(phase), phase)
                 };
-                let [direct, _] = self.direct(&there, Vec3::ZERO, true, 1.0, scatter, rng);
+                let [direct, _] = self.direct(&there, Vec3::ZERO, true, true, 1.0, scatter, rng);
                 let share = air.density * (-air.density * (t - part.0)).exp() / p;
                 light += limit(throughput * air.color.0 * direct * share);
                 let way = part.0 + air::free_way(air, rng.next());
@@ -662,7 +711,7 @@ impl<'s> Tracer<'s> {
                 }
             }
             if let Some((air, way)) = met {
-                if !camera_ray {
+                if finds_lamps {
                     light += limit(throughput * self.lamps(&ray, start, travelled, end, density));
                 }
                 if let Some(color) = mirrors.take() {
@@ -679,6 +728,7 @@ impl<'s> Tracer<'s> {
                 density = air::phase(air, ray.direction.dot(direction));
                 env_intensity = 1.0;
                 bounce += 1;
+                (quiet, through) = (false, false);
                 if !survives(&mut throughput, bounce, rng) {
                     break;
                 }
@@ -705,7 +755,7 @@ impl<'s> Tracer<'s> {
                 passed += 1;
                 continue;
             }
-            if !camera_ray {
+            if finds_lamps {
                 light += limit(throughput * self.lamps(&ray, start, travelled, end, density));
             }
             let Some(hit) = hit else {
@@ -735,6 +785,8 @@ impl<'s> Tracer<'s> {
             let entering = point.face.dot(ray.direction) < 0.0;
             if !entering && material.transmission > 0.0 && !material.thin {
                 throughput *= (-material.absorption() * hit.t).exp();
+            } else {
+                throughput *= (-inside.absorption * hit.t).exp();
             }
             let emitted = self.emitted(&point, base, ray.direction);
             let far = travelled + hit.t;
@@ -839,9 +891,24 @@ impl<'s> Tracer<'s> {
             };
 
             let shadows = self.world.draws[point.draw].receive_shadow;
-            let [direct, _] =
-                self.direct(&point, face, shadows, material.env_intensity, scatter, rng);
+            let casts = photons.is_some() && caustics::casts(material);
+            let lamps = !(casts && quiet);
+            let env = material.env_intensity;
+            let [direct, _] = self.direct(&point, face, shadows, lamps, env, scatter, rng);
             light += limit(throughput * direct);
+            if casts {
+                through = true;
+            } else {
+                // A mirror finds the lamps by itself.
+                let collects = bsdf.metalness < 0.5 || bsdf.alpha > 0.1;
+                (quiet, through) = (photons.is_some() && collects, false);
+                if let Some(photons) = photons
+                    && quiet
+                {
+                    let found = photons.gather(&point, face, normal, scatter);
+                    light += limit(throughput * found * inside.scale);
+                }
+            }
 
             if bounce >= self.settings.bounces {
                 break;
@@ -855,6 +922,13 @@ impl<'s> Tracer<'s> {
             }
             throughput *= sample.weight;
             density = sample.density;
+            if sample.wi.z < 0.0 && material.transmission > 0.0 && !material.thin {
+                inside = if entering {
+                    Medium::of(material)
+                } else {
+                    Medium::AIR
+                };
+            }
             env_intensity = material.env_intensity;
             bounce += 1;
             if !survives(&mut throughput, bounce, rng) {
@@ -882,12 +956,15 @@ impl<'s> Tracer<'s> {
 
     /// The light that comes straight from the lamps and the sky, scattered to the viewer, and
     /// what it is without anything in the way.
-    /// `scatter` gives `f · cos` for a direction and its density in the other strategy.
+    /// `scatter` gives `f · cos` for a direction and its density in the other strategy. `lamps`
+    /// is false where photons bring the light of the suns, bulbs and spots.
+    #[allow(clippy::too_many_arguments)]
     fn direct(
         &self,
         point: &Point,
         face: Vec3,
         shadows: bool,
+        lamps: bool,
         env_intensity: f32,
         scatter: impl Fn(Vec3) -> (Vec3, f32),
         rng: &mut Rng,
@@ -913,6 +990,9 @@ impl<'s> Tracer<'s> {
         for light in &self.lights.direct {
             let lamp = View::new(light, point.position);
             let direction = lamp.sample(rng.next2());
+            if !lamps {
+                continue;
+            }
             let (f, other) = scatter(direction);
             let lit = f * lamp.color * mis(lamp.density(), other);
             add(lit, direction, lamp.distance);

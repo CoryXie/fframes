@@ -543,3 +543,66 @@ fn a_sun_lights_thin_mist() {
         0.02,
     );
 }
+
+/// The light on a floor below a block of glass, with a sun of the width `angle`.
+fn below_glass(angle: f32, caustics: bool, tint: bool) -> Vec3 {
+    let mut scene = Scene::new();
+    scene.add(Node::mesh(Geometry::floor(4.0, 4.0), matte(0.8)));
+    let sun = Light::sun(Rgb::WHITE, PI, vec3(0.3, 1.0, 0.0)).softness(angle);
+    scene.add(Node::light(sun));
+    let mut glass = Material::glass(0.0);
+    if tint {
+        glass = glass.attenuation(Rgb::linear(0.8, 0.4, 0.2), 0.3);
+    }
+    let block = Geometry::cuboid(6.0, 0.3, 6.0);
+    scene.add(Node::mesh(block, glass).at(0.0, 1.5, 0.0));
+    let camera = Camera::perspective(70.0)
+        .at(0.0, 1.2, 0.01)
+        .look_at(Vec3::ZERO);
+    let settings = PathTracing {
+        caustics,
+        ..exact(if caustics { 512 } else { 8192 })
+    };
+    middle(&scene, &camera, settings)
+}
+
+#[test]
+fn photons_bring_the_same_light_as_paths() {
+    // Paths can find a wide sun, though with many more samples.
+    let paths = below_glass(0.4, false, true);
+    let photons = below_glass(0.4, true, true);
+    assert_close(photons, paths, 0.03);
+}
+
+#[test]
+fn a_sharp_sun_shines_through_glass() {
+    // It is as bright as with a wide sun. Paths alone hardly ever find it.
+    let wide = below_glass(0.3, true, false);
+    assert_close(below_glass(0.0, true, false), wide, 0.02);
+}
+
+#[test]
+fn the_ground_of_a_pool_is_as_bright_as_paths_find_it() {
+    // From above the water and from in it.
+    for height in [2.2, 0.8] {
+        let look = |caustics: bool| {
+            let mut scene = Scene::new();
+            scene.add(Node::mesh(Geometry::floor(4.0, 4.0), matte(0.8)));
+            let sun = Light::sun(Rgb::WHITE, PI, vec3(0.3, 1.0, 0.0)).softness(0.6);
+            scene.add(Node::light(sun));
+            let water = Material::glass(0.0)
+                .ior(1.33)
+                .attenuation(Rgb::linear(0.8, 0.6, 0.4), 1.0);
+            scene.add(Node::mesh(Geometry::floor(6.0, 6.0), water).at(0.0, 1.0, 0.0));
+            let camera = Camera::perspective(100.0)
+                .at(0.0, height, 0.01)
+                .look_at(Vec3::ZERO);
+            let settings = PathTracing {
+                caustics,
+                ..exact(if caustics { 512 } else { 8192 })
+            };
+            middle(&scene, &camera, settings)
+        };
+        assert_close(look(true), look(false), 0.03);
+    }
+}

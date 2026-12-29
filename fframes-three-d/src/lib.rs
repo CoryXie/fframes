@@ -110,6 +110,7 @@ mod render;
 mod scene;
 mod texture;
 mod trace;
+mod waves;
 
 pub use animation::{AnimationClip, Channel, Interpolation, Keyframes};
 pub use camera::{Camera, Focus};
@@ -130,3 +131,4 @@ pub use scene::{
 pub use texture::Texture;
 pub use trace::PathTracing;
 pub use trace::film::TracedShot;
+pub use waves::Waves;

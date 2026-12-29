@@ -65,8 +65,8 @@ Scene ──build_world──► World (triangles, materials, lights)       shar
   and is the fallback of R6.
 - **Integrator.** Unidirectional path tracing with next event estimation, multiple importance
   sampling and Russian roulette. This is what Cycles does, so G1 is a fair comparison.
-  Bidirectional methods and photon maps are out of scope; M6 adds caustics through clear
-  surfaces only.
+  Photons only bring the light of suns, bulbs and spots through clear glass and water, which
+  paths hardly ever find: 262,144 of them for every 16 samples, in a hash grid.
 - **Material model.** GGX with visible normal sampling, exact dielectric Fresnel, energy
   compensation for multiple scattering, and albedo scaling between layers: coat over
   specular over diffuse. The same construction as Blender's Principled BSDF.
@@ -112,7 +112,7 @@ Each one ends with its tests green and a picture to look at.
 | M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | Done, except adaptive sampling. G3 is met; G2 in time, see below |
 | M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | Done, see below. Left out: anisotropy, and `KHR_materials_sheen` in glTF files (set `sheen` in code) |
 | M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | Done, see below. Fog is that of the rasterizer, without beams of light, which are part of M6 |
-| M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | Volumes are done (`Air`, scene `beams`): an even density in a box. The rest is open |
+| M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | Volumes (`Air`, scene `beams`: an even density in a box), water and caustics (scene `water`) are done. Hair is open |
 | M7 | Command line and preview (progressive), Skia layer without read back, documentation, example film | An example film renders with one command | |
 
 ### Results of G1
@@ -133,10 +133,11 @@ Each one ends with its tests green and a picture to look at.
 | sparks (particles that light a floor) | 0.19 % | 1.1 % |
 | catcher (shadows on paper) | 0.01 % | 0.2 % |
 | beams (dusty air, a sun through a hole, a lamp) | 1.03 % | 3.0 % |
+| water (a pool with waves, light patterns, a glass ball) | 0.17 % | 2.9 % |
 
 With `--features gpu` the same scenes run on the GPU, in the order of the table: 0.15 %, 0.20 %,
-0.05 %, 0.59 %, 0.21 %, 0.18 %, 0.23 %, 0.04 %, 0.20 %, 0.01 % and 1.03 % for the mean, and 1.0 %, 2.0 %,
-0.4 %, 1.1 %, 1.5 %, 3.0 %, 1.2 %, 0.3 %, 0.6 %, 0.1 % and 1.7 % for the blocks. The CPU and the GPU take the same random
+0.05 %, 0.59 %, 0.21 %, 0.18 %, 0.23 %, 0.04 %, 0.20 %, 0.01 %, 1.03 % and 0.17 % for the mean, and 1.0 %, 2.0 %,
+0.4 %, 1.1 %, 1.5 %, 3.0 %, 1.2 %, 0.3 %, 0.6 %, 0.1 %, 1.7 % and 3.0 % for the blocks. The CPU and the GPU take the same random
 numbers, and `tests/path_tracing_gpu.rs` finds a difference of 0.001 % between them.
 
 Skin follows `RANDOM_WALK` of Cycles: light bends on its way in, wanders under the surface and
@@ -165,6 +166,7 @@ between frames (`use_persistent_data`), fframes includes everything. Both use Op
 | sparks | 2.3 s | 5.7 s | 0.007 | 0.008 | 0.046 and 0.066 |
 | catcher | 1.9 s | 6.9 s | 0.005 | 0.004 | 0.007 and 0.009 |
 | beams | 5.6 s | 17.8 s | 0.018 | 0.020 | 0.128 and 0.139 |
+| water | 4.2 s | 7.8 s | 0.042 | 0.139 | 0.052 and 0.616 |
 
 Every frame except skin takes less than half the time of Cycles. Skin takes 70 %: the walk under
 the surface needs many short rays. Two ideas made it slower, by a fifth or more: to let pixels

@@ -159,6 +159,33 @@ fn dusty() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Light through water and glass.
+fn pool() -> (Scene, Camera) {
+    let mut scene = Scene::new();
+    let tiles = checks(true, |x, y| {
+        let c = if (x + y) % 2 == 0 { 230 } else { 120 };
+        [c, c, 230, 255]
+    });
+    let ground = Material::standard(Rgb::WHITE).roughness(0.4).map(tiles);
+    scene.add(Node::mesh(Geometry::floor(4.0, 4.0), ground));
+    let water = Material::glass(0.0).ior(1.33).attenuation(0x60c0d0, 1.0);
+    let waves = Geometry::water(2.0, 3.0, 64, &Waves::ripples(0.01), 1.0);
+    scene.add(Node::mesh(waves, water).at(-1.0, 0.5, 0.0));
+    let ball = Material::glass(0.1).attenuation(0xffa040, 0.5);
+    scene.add(Node::mesh(Geometry::sphere(0.4, 48, 24), ball).at(0.9, 0.6, 0.3));
+    let pane = Material::glass(0.0).thin().color(0xffe0e0);
+    scene.add(Node::mesh(Geometry::floor(0.8, 4.0), pane.double_sided()).at(-1.0, 0.8, 0.0));
+    scene.add(Node::light(
+        Light::sun(Rgb::WHITE, 2.0, vec3(0.4, 1.0, 0.2)).softness(0.02),
+    ));
+    let bulb = Light::point(Rgb::linear(1.0, 0.7, 0.4), 4.0, 0.0);
+    scene.add(Node::light(bulb).at(1.4, 1.8, -0.8));
+    let camera = Camera::perspective(40.0)
+        .at(0.0, 2.4, 4.0)
+        .look_at(vec3(0.0, 0.2, 0.0));
+    (scene, camera)
+}
+
 fn culled() -> (Scene, Camera) {
     let mut scene = Scene::new();
     let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
@@ -234,6 +261,7 @@ fn assert_same(name: &str, (scene, camera): (Scene, Camera), limit: f32) {
 fn every_feature_is_the_same_on_the_gpu() {
     assert_same("everything", everything(), 0.005);
     assert_same("effects", effects(), 0.005);
+    assert_same("pool", pool(), 0.01);
     assert_same("dusty", dusty(), 0.005);
     assert_same("orthographic", orthographic(), 0.005);
     // Light goes from wall to wall here. Rounding soon sends it elsewhere, so the grain of the

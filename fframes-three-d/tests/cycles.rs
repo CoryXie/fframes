@@ -386,8 +386,44 @@ fn beams() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Water in a pool with light patterns on the ground, and a glass ball beside it. The sun is
+/// large, because Cycles only finds it by chance.
+fn water() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(gray(1.0), PI * 0.2)));
+    let sun = Light::sun(gray(1.0), 3.0, vec3(0.5, 1.0, 0.3));
+    scene.add(Node::light(sun.softness(0.16)));
+    let matte = |v: f32| Material::standard(gray(v)).specular(0.0);
+    let mut block = |at: Vec3, size: Vec3, v: f32| {
+        let block = Geometry::cuboid(size.x, size.y, size.z);
+        scene.add(Node::mesh(block, matte(v)).with_position(at));
+    };
+    block(vec3(0.0, -0.05, 0.0), vec3(6.0, 0.1, 6.0), 0.6);
+    // The walls of the pool stand above the water, which goes into them.
+    block(vec3(-1.95, 0.3, 0.0), vec3(0.1, 0.6, 2.2), 0.5);
+    block(vec3(0.55, 0.3, 0.0), vec3(0.1, 0.6, 2.2), 0.5);
+    block(vec3(-0.7, 0.3, -1.15), vec3(2.6, 0.6, 0.1), 0.5);
+    block(vec3(-0.7, 0.3, 1.15), vec3(2.6, 0.6, 0.1), 0.5);
+    let waves = Waves {
+        length: 0.9,
+        ..Waves::ripples(0.012)
+    };
+    let surface = Geometry::water(2.45, 2.25, 160, &waves, 1.0);
+    let material = Material::glass(0.0)
+        .ior(1.33)
+        .attenuation(Rgb::linear(0.3, 0.75, 0.8), 1.0);
+    scene.add(Node::mesh(surface, material).at(-0.7, 0.45, 0.0));
+    let ball = Geometry::sphere(0.35, 128, 64);
+    scene.add(Node::mesh(ball, Material::glass(0.0)).at(1.3, 0.5, 0.3));
+    let camera = Camera::perspective(34.0)
+        .at(0.0, 3.2, 3.6)
+        .look_at(vec3(0.0, 0.1, 0.0));
+    (scene, camera)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 11] = [
+const SCENES: [(&str, Build); 12] = [
+    ("water", water),
     ("beams", beams),
     ("lens", lens),
     ("sparks", sparks),
@@ -619,6 +655,11 @@ fn lens_and_motion_blur_match_cycles() {
 #[test]
 fn beams_match_cycles() {
     compare("beams");
+}
+
+#[test]
+fn water_matches_cycles() {
+    compare("water");
 }
 
 #[test]

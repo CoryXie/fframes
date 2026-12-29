@@ -10,7 +10,7 @@ use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
-use super::{Lens, PathTracing, Traced, Tracer, bsdf, film, sky};
+use super::{Lens, PathTracing, Traced, Tracer, bsdf, caustics, film, sky};
 use crate::render::prepare::LightKind;
 use crate::scene::Background;
 use crate::{Air, Blending, Camera, Fog, Scene, Shading, Side, Texture};
@@ -53,6 +53,11 @@ struct Uniforms {
     air_max: [f32; 3],
     air_forward: f32,
     air_color: [f32; 4],
+    casters: u32,
+    caster_area: f32,
+    photon_radius: f32,
+    round: u32,
+    around: [f32; 4],
 }
 
 #[repr(C)]
@@ -135,6 +140,8 @@ struct Device {
     queue: wgpu::Queue,
     /// Without and with fog, particles and shadow catchers.
     pipelines: [wgpu::ComputePipeline; 2],
+    /// Sends photons out.
+    shine: wgpu::ComputePipeline,
     albedos: wgpu::Buffer,
 }
 
@@ -177,9 +184,11 @@ pub(crate) fn render(
         for (first, group) in moments.chunks(PREPARED).enumerate() {
             // The scenes are prepared outside the lock, while another frame may use the GPU.
             let prepare = |&(scene, camera)| {
-                let tracer = Tracer::without_bvh(scene, camera, settings);
+                let mut tracer = Tracer::without_bvh(scene, camera, settings);
+                let lens = Lens::new(camera, width, height);
+                tracer.find_casters(&lens);
                 let data = SceneData::new(&tracer);
-                (tracer, data, Lens::new(camera, width, height))
+                (tracer, data, lens)
             };
             let ready: Vec<_> = group.par_iter().map(prepare).collect();
             let device = lock();
@@ -238,6 +247,7 @@ struct SceneData {
     emitters: Vec<Emitter>,
     lights: Vec<Light>,
     particles: Vec<Particle>,
+    casters: Vec<Emitter>,
     /// The triangles that find the particles.
     shells: Vec<[f32; 3]>,
     /// The number of triangles before those of the shadow catchers.
@@ -288,6 +298,7 @@ impl SceneData {
                     draw.receive_shadow,
                     pane,
                     m.fog,
+                    caustics::casts(m),
                 ];
                 let bits = (bits.iter().enumerate()).map(|(i, on)| u32::from(*on) << i);
                 Material {
@@ -351,6 +362,18 @@ impl SceneData {
             })
             .collect();
 
+        let casters = tracer.casters.as_ref().map_or(Vec::new(), |casters| {
+            (casters.triangles.iter())
+                .zip(casters.choice.table(casters.triangles.len()))
+                .map(|(&triangle, chance)| Emitter {
+                    triangle,
+                    area: 0.0,
+                    probability: chance.x,
+                    cumulative: chance.y,
+                })
+                .collect()
+        });
+
         let sky = &tracer.sky;
         let (sky_size, mut sky_texels) = sky.panorama().map_or(([0; 2], Vec::new()), |p| {
             let texels = p.2.iter().map(|c| c.extend(0.0).to_array()).collect();
@@ -392,6 +415,7 @@ impl SceneData {
             emitters,
             lights: tracer.lights.direct.iter().map(light).collect(),
             particles,
+            casters,
             shells: (tracer.haze.triangles().iter().flatten())
                 .map(Vec3::to_array)
                 .collect(),
@@ -511,7 +535,7 @@ impl Device {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::include_wgsl!("trace.wgsl"));
         // Both take the same buffers, also those that one of them does not read.
-        let entries: Vec<_> = (0..15)
+        let entries: Vec<_> = (0..18)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -523,7 +547,7 @@ impl Device {
                         ty: match binding {
                             1 => wgpu::BufferBindingType::Uniform,
                             _ => wgpu::BufferBindingType::Storage {
-                                read_only: binding != 13,
+                                read_only: !matches!(binding, 13 | 16 | 17),
                             },
                         },
                         has_dynamic_offset: false,
@@ -542,19 +566,21 @@ impl Device {
             bind_group_layouts: &[Some(&group)],
             immediate_size: 0,
         });
-        let pipelines = [0.0, 1.0].map(|effects| {
+        let pipeline = |entry: &str, effects: f64| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("path tracer"),
                 layout: Some(&layout),
                 module: &module,
-                entry_point: Some("main"),
+                entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &[("EFFECTS", effects)],
                     ..Default::default()
                 },
                 cache: None,
             })
-        });
+        };
+        let pipelines = [0.0, 1.0].map(|effects| pipeline("main", effects));
+        let shine = pipeline("shine", 1.0);
         if let Some(error) = scope.pop().await {
             return Err(error.to_string());
         }
@@ -571,6 +597,7 @@ impl Device {
             device,
             queue,
             pipelines,
+            shine,
             albedos,
         })
     }
@@ -745,14 +772,35 @@ impl Device {
         entries.push(picture.buffer.as_entire_binding());
         let particles = self.buffer(&data.particles, none);
         entries.push(particles.as_entire_binding());
+        let casters = self.buffer(&data.casters, none);
+        entries.push(casters.as_entire_binding());
+        let count = if data.casters.is_empty() {
+            1
+        } else {
+            u64::from(caustics::PHOTONS)
+        };
+        let room = |size: u64| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("photons"),
+                size,
+                usage: Usage::STORAGE | Usage::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let (photons, lists) = (room(count * 64), room(u64::from(caustics::LISTS) * 4));
+        entries.push(photons.as_entire_binding());
+        entries.push(lists.as_entire_binding());
         let entries: Vec<_> = (entries.into_iter().enumerate())
             .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
                 resource,
             })
             .collect();
-        let effects =
-            tracer.fog.is_some() || tracer.air.is_some() || !data.particles.is_empty() || catches;
+        let effects = !data.casters.is_empty()
+            || tracer.fog.is_some()
+            || tracer.air.is_some()
+            || !data.particles.is_empty()
+            || catches;
         let pipeline = &self.pipelines[usize::from(effects)];
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -762,17 +810,32 @@ impl Device {
 
         let (mut done, mut batch) = (range.start, 1);
         while done < range.end {
-            let count = batch.min(range.end - done);
+            let mut count = batch.min(range.end - done);
+            // New photons come after a fixed number of samples, so that every computer makes the
+            // same picture.
+            let since = (done - range.start) % caustics::REFRESH;
+            let shines = !data.casters.is_empty();
+            if shines {
+                count = count.min(caustics::REFRESH - since);
+            }
             let run = [done, count, tracer.settings.seed, tracer.settings.bounces];
             let mut values = uniform_values(tracer, data, lens, [width, height], run);
             values.first_sample = if middle { range.start } else { NONE };
             values.stride = picture.stride as u32;
+            values.round = done - since;
             self.queue
                 .write_buffer(&uniforms, 0, bytemuck::bytes_of(&values));
             let start = Instant::now();
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            if shines && since == 0 {
+                encoder.clear_buffer(&lists, 0, None);
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.shine);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(caustics::PHOTONS / 64, 1, 1);
+            }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 pass.set_pipeline(pipeline);
@@ -888,6 +951,7 @@ fn uniform_values(
         Some(Fog::Exp2 { density, .. }) => (2, 0.0, 0.0, density),
     };
     let air = (tracer.air).unwrap_or(Air::new(0.0, Vec3::ZERO, Vec3::ZERO));
+    let around = tracer.around;
     let (intensity, turn) = tracer.sky.placement();
     let (ambient, ambient_up) = tracer.sky.ambient;
     Uniforms {
@@ -928,6 +992,13 @@ fn uniform_values(
         air_max: air.bounds.max.to_array(),
         air_forward: air.forward.clamp(-0.99, 0.99),
         air_color: air.color.0.extend(0.0).to_array(),
+        casters: data.casters.len() as u32,
+        caster_area: (tracer.casters.as_ref()).map_or(0.0, |c| {
+            c.choice.total * data.lights.len() as f32 / caustics::PHOTONS as f32
+        }),
+        photon_radius: tracer.casters.as_ref().map_or(1.0, |c| c.radius),
+        round: 0,
+        around: (around.absorption.extend(around.scale)).to_array(),
     }
 }
 

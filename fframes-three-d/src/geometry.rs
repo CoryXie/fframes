@@ -5,6 +5,7 @@ use glam::{IVec2, IVec3, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::Rgb;
 use crate::math::Aabb;
+use crate::waves::{self, Waves};
 
 /// Joint indices and weights of the skinned vertices, one entry per vertex. See
 /// [`Geometry::skin`].
@@ -471,6 +472,33 @@ impl Geometry {
         }
         b.grid(0, ws + 1, ds + 1);
         b.build()
+    }
+
+    /// The surface of water at `time` in seconds, a grid in the XZ plane. Make it again for each
+    /// frame. `segments` is the number of quads along the longer side: ripples need about eight
+    /// for each wave. The body of the water is what is below it, down to the ground.
+    ///
+    /// Give it `Material::glass(0.0).ior(1.33)`, with [`Material::attenuation`](crate::Material::attenuation)
+    /// for its color.
+    ///
+    /// ```rust
+    /// use fframes::three_d::*;
+    ///
+    /// let time = 1.5;
+    /// let pool = Geometry::water(4.0, 3.0, 256, &Waves::ripples(0.01), time);
+    /// ```
+    pub fn water(width: f32, depth: f32, segments: u32, waves: &Waves, time: f32) -> Self {
+        let longer = width.max(depth).max(1e-6);
+        let count = |side: f32| ((segments as f32 * side / longer).round() as u32).max(1);
+        let mut water = Self::floor_segments(width, depth, count(width), count(depth));
+        let parts = waves.parts();
+        for (p, n) in water.positions.iter_mut().zip(&mut water.normals) {
+            let (height, slope) = waves::surface(&parts, p.x, p.z, time);
+            p.y = height;
+            *n = Vec3::new(-slope.x, 1.0, -slope.y).normalize();
+        }
+        water.update_bounds();
+        water
     }
 
     /// A disc in the XY plane that faces +Z, like three.js `CircleGeometry`.

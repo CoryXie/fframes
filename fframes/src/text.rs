@@ -404,7 +404,8 @@ impl<'a> ResolvedFont<'a> {
     }
 
     pub(crate) fn char_width(&self, ch: char) -> usize {
-        self.try_char_width(ch).unwrap_or_default()
+        self.try_char_width(ch)
+            .unwrap_or_else(|| missing_glyph_width(ch, self.size))
     }
 
     pub(crate) fn text_width(&self, text: &str) -> usize {
@@ -420,7 +421,31 @@ impl<'a> ResolvedFont<'a> {
             FontVariant::Monospaced(width) => Some(width),
             FontVariant::Variable => self.face.resolve_char_width(size, ch),
         };
-        text.chars().filter_map(width).sum()
+        text.chars()
+            .map(|ch| width(ch).unwrap_or_else(|| missing_glyph_width(ch, size)))
+            .sum()
+    }
+}
+
+/// Estimates the width of a character that the font does not have. The renderer draws it with
+/// another loaded font, so with no width at all the text after it would cover it.
+fn missing_glyph_width(ch: char, size: usize) -> usize {
+    match ch {
+        // CJK, Hangul, symbols and emoji fill a square. Marks and emoji modifiers do not count,
+        // they are drawn on the character before them.
+        '\u{1100}'..='\u{115f}'
+        | '\u{2600}'..='\u{27bf}'
+        | '\u{2e80}'..='\u{3098}'
+        | '\u{309b}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{ff01}'..='\u{ff60}'
+        | '\u{1f300}'..='\u{1f3fa}'
+        | '\u{1f400}'..='\u{1faff}'
+        | '\u{20000}'..='\u{3ffff}' => size,
+        // Two of these make one flag.
+        '\u{1f1e6}'..='\u{1f1ff}' => size / 2,
+        ch if ch.is_alphanumeric() => size * 3 / 5,
+        _ => 0,
     }
 }
 
@@ -849,5 +874,27 @@ mod tests {
     #[test]
     fn brackets_are_text_without_the_ruby_option() {
         assert_eq!(wrap("[a|b]", 100), ["[a|b]"]);
+    }
+
+    #[test]
+    fn characters_missing_from_the_font_still_take_up_room() {
+        #[derive(Debug)]
+        struct Empty;
+        impl FontFace<'_> for Empty {
+            fn is_monospaced(&self) -> Option<bool> {
+                Some(false)
+            }
+
+            fn resolve_char_width(&self, _: usize, _: char) -> Option<usize> {
+                None
+            }
+        }
+
+        let font = ResolvedFont::from_face(Box::new(Empty), 20).unwrap();
+        assert_eq!(font.text_width("😀한雨"), 60);
+        assert_eq!(font.text_width("🇯🇵"), 20);
+        assert_eq!(font.text_width("ü"), 12);
+        // A variation selector and combining marks are drawn on the character before them.
+        assert_eq!(font.text_width("\u{fe0f}\u{301}\u{3099}"), 0);
     }
 }

@@ -4,6 +4,7 @@
 //! directly, and it also follows one bounce. Multiple importance sampling joins the two, so
 //! both small bright lights and sharp reflections are clean.
 
+mod air;
 mod bsdf;
 mod bvh;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,7 +26,7 @@ use rayon::prelude::*;
 use crate::render::prepare::{self, Lights, World, WorldTri};
 use crate::render::shade::{bend, uv_directions};
 use crate::scene::Background;
-use crate::{Blending, Camera, Fog, Scene, Shading, Side};
+use crate::{Air, Blending, Camera, Fog, Scene, Shading, Side};
 use bsdf::{Bsdf, fresnel};
 use bvh::{Bvh, Hit, Ray};
 use haze::Haze;
@@ -50,8 +51,9 @@ use sky::Sky;
 /// light what is near them. [`Renderer::render_motion_blur`](crate::Renderer::render_motion_blur)
 /// shares the samples between the moments, so 16 moments take about a tenth longer than one.
 ///
-/// Not supported yet: fog that catches light, the `Reflector` (reflections need none) and
-/// `ao_map` (corners darken by themselves).
+/// [`Air`] shows beams of light.
+///
+/// Not supported yet: the `Reflector` (reflections need none) and `ao_map` (corners darken by themselves).
 ///
 /// With the `wgpu` feature of fframes it uses the ray tracing hardware of the GPU, and the CPU
 /// where there is none. Both make the same picture, the CPU about a hundred times slower.
@@ -422,6 +424,7 @@ struct Tracer<'s> {
     catchers: Bvh,
     haze: Haze,
     fog: Option<Fog>,
+    air: Option<Air>,
     /// Where the camera is.
     eye: Vec3,
     emitters: Vec<Emitter>,
@@ -491,6 +494,7 @@ impl<'s> Tracer<'s> {
             catchers: Bvh::new(&[]),
             haze: Haze::new(std::mem::take(&mut world.sprites)),
             fog: scene.fog,
+            air: scene.air.filter(|air| air.density > 0.0),
             eye: camera.position,
             solid,
             emitter_choice: Distribution::new(power),
@@ -553,7 +557,8 @@ impl<'s> Tracer<'s> {
             let (t, b) = basis(face);
             let d = sampler::cosine_hemisphere(rng.next2());
             let direction = t * d.x + b * d.y + face * d.z;
-            let sky = self.sky.radiance(direction);
+            let sky = self.sky.radiance(direction)
+                * self.clearness(point.position, direction, f32::INFINITY);
             if sky != Vec3::ZERO {
                 open += sky;
                 lit += sky
@@ -584,6 +589,8 @@ impl<'s> Tracer<'s> {
         let mut env_intensity = 1.0;
         let mut bounce = 0;
         let mut passed = 0;
+        // The next surface is the first one after a bounce.
+        let mut fresh = true;
         let mut guide = Guide::default();
         // The color of the mirrors before the surface that the guide shows, `None` after it.
         let mut mirrors = Some(Vec3::ONE);
@@ -597,8 +604,9 @@ impl<'s> Tracer<'s> {
                     c
                 }
             };
-            if passed == 0 || bounce > 0 {
+            if fresh {
                 rng.bounce(bounce);
+                fresh = false;
             }
             let camera_ray = bounce == 0;
             let hit = self.bvh.intersect(&ray, |triangle| {
@@ -613,6 +621,37 @@ impl<'s> Tracer<'s> {
                 None
             };
             let end = catcher.map_or(end, |hit| hit.t);
+            // Light in the air before the surface, and where the path meets something there.
+            let mut met = None;
+            if let Some(air) = &self.air
+                && let Some(part) = air::inside(air, ray.origin, ray.direction, end)
+            {
+                let (t, p) = air::sample(
+                    air,
+                    &self.lights.direct,
+                    ray.origin,
+                    ray.direction,
+                    part,
+                    rng.next2(),
+                );
+                let there = Point {
+                    position: ray.origin + ray.direction * t,
+                    face: Vec3::ZERO,
+                    uv: Vec2::ZERO,
+                    color: Vec4::ONE,
+                    draw: 0,
+                };
+                let scatter = |wi: Vec3| {
+                    let phase = air::phase(air, ray.direction.dot(wi));
+                    (Vec3::splat(phase), phase)
+                };
+                let [direct, _] = self.direct(&there, Vec3::ZERO, true, 1.0, scatter, rng);
+                let share = air.density * (-air.density * (t - part.0)).exp() / p;
+                light += limit(throughput * air.color.0 * direct * share);
+                let way = part.0 + air::free_way(air, rng.next());
+                met = (way < part.1).then_some((air, way));
+            }
+            let end = met.map_or(end, |(_, way)| way);
             if !self.haze.items.is_empty() {
                 let (glow, clear) = self.haze.along(&ray, end, travelled, density);
                 light += limit(throughput * glow);
@@ -621,6 +660,35 @@ impl<'s> Tracer<'s> {
                     coverage += open * (1.0 - clear);
                     open *= clear;
                 }
+            }
+            if let Some((air, way)) = met {
+                if !camera_ray {
+                    light += limit(throughput * self.lamps(&ray, start, travelled, end, density));
+                }
+                if let Some(color) = mirrors.take() {
+                    guide.albedo = color * air.color.0.clamp(Vec3::ZERO, Vec3::ONE);
+                }
+                if camera_ray {
+                    coverage += open;
+                }
+                if bounce >= self.settings.bounces {
+                    break;
+                }
+                throughput *= air.color.0;
+                let direction = air::turn(air, ray.direction, rng.next2());
+                density = air::phase(air, ray.direction.dot(direction));
+                env_intensity = 1.0;
+                bounce += 1;
+                if !survives(&mut throughput, bounce, rng) {
+                    break;
+                }
+                ray = Ray {
+                    origin: ray.origin + ray.direction * way,
+                    direction,
+                    max: f32::INFINITY,
+                };
+                (travelled, start, fresh) = (0.0, ray.origin, true);
+                continue;
             }
             if let Some(hit) = catcher {
                 // The rest of the path is what is under the shadow.
@@ -789,20 +857,15 @@ impl<'s> Tracer<'s> {
             density = sample.density;
             env_intensity = material.env_intensity;
             bounce += 1;
-            // Paths that carry little light end early, and the others make up for them.
-            if bounce > 2 {
-                let survival = throughput.max_element().min(0.95);
-                if rng.next() >= survival {
-                    break;
-                }
-                throughput /= survival;
+            if !survives(&mut throughput, bounce, rng) {
+                break;
             }
             ray = Ray {
                 origin: offset(point.position, face, direction),
                 direction,
                 max: f32::INFINITY,
             };
-            (travelled, start) = (0.0, ray.origin);
+            (travelled, start, fresh) = (0.0, ray.origin, true);
         }
         let light = light.extend(coverage);
         // Black over what is under the shadow.
@@ -841,6 +904,7 @@ impl<'s> Tracer<'s> {
             })
         };
         let mut add = |lit: Vec3, direction: Vec3, distance: f32| {
+            let lit = lit * self.clearness(point.position, direction, distance);
             if lit != Vec3::ZERO {
                 sum[0] += lit * visible(direction, distance);
                 sum[1] += lit;
@@ -975,6 +1039,11 @@ impl<'s> Tracer<'s> {
             }
         }
         sum
+    }
+
+    /// The part of the light that gets through the air.
+    fn clearness(&self, origin: Vec3, direction: Vec3, distance: f32) -> f32 {
+        (self.air.as_ref()).map_or(1.0, |air| air::clearness(air, origin, direction, distance))
     }
 
     /// The part of the light that gets through what lies on the ray.
@@ -1164,6 +1233,19 @@ impl<'s> Tracer<'s> {
         }
         bsdf.with_glass(material.transmission, material.ior, entering)
     }
+}
+
+/// Paths that carry little light end early, and the others make up for them.
+fn survives(throughput: &mut Vec3, bounce: u32, rng: &mut Rng) -> bool {
+    if bounce <= 2 {
+        return true;
+    }
+    let survival = throughput.max_element().min(0.95);
+    if rng.next() >= survival {
+        return false;
+    }
+    *throughput /= survival;
+    true
 }
 
 /// The density of the matter under the skin, and the part of the light that it scatters on

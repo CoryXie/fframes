@@ -124,8 +124,8 @@ pub use material::{Blending, Material, Shading, Side};
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
 pub use render::{Bloom, LinearPixels, Pixels, Renderer, ToneMapping};
 pub use scene::{
-    Background, Fog, Instances, Mesh, Node, NodeId, Object, Particle, Particles, Reflector, Scene,
-    Skin,
+    Air, Background, Fog, Instances, Mesh, Node, NodeId, Object, Particle, Particles, Reflector,
+    Scene, Skin,
 };
 pub use texture::Texture;
 pub use trace::PathTracing;

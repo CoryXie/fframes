@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 use super::{Lens, PathTracing, Traced, Tracer, bsdf, film, sky};
 use crate::render::prepare::LightKind;
 use crate::scene::Background;
-use crate::{Blending, Camera, Fog, Scene, Shading, Side, Texture};
+use crate::{Air, Blending, Camera, Fog, Scene, Shading, Side, Texture};
 
 const NONE: u32 = u32::MAX;
 /// Longer work on the GPU can stop the screen, or be stopped by the system.
@@ -48,6 +48,11 @@ struct Uniforms {
     particles: u32,
     first_sample: u32,
     pad: u32,
+    air_min: [f32; 3],
+    air_density: f32,
+    air_max: [f32; 3],
+    air_forward: f32,
+    air_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -746,7 +751,8 @@ impl Device {
                 resource,
             })
             .collect();
-        let effects = tracer.fog.is_some() || !data.particles.is_empty() || catches;
+        let effects =
+            tracer.fog.is_some() || tracer.air.is_some() || !data.particles.is_empty() || catches;
         let pipeline = &self.pipelines[usize::from(effects)];
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -881,6 +887,7 @@ fn uniform_values(
         Some(Fog::Linear { near, far, .. }) => (1, near, far, 0.0),
         Some(Fog::Exp2 { density, .. }) => (2, 0.0, 0.0, density),
     };
+    let air = (tracer.air).unwrap_or(Air::new(0.0, Vec3::ZERO, Vec3::ZERO));
     let (intensity, turn) = tracer.sky.placement();
     let (ambient, ambient_up) = tracer.sky.ambient;
     Uniforms {
@@ -916,6 +923,11 @@ fn uniform_values(
         particles: data.particles.len() as u32,
         first_sample: 0,
         pad: 0,
+        air_min: air.bounds.min.to_array(),
+        air_density: air.density,
+        air_max: air.bounds.max.to_array(),
+        air_forward: air.forward.clamp(-0.99, 0.99),
+        air_color: air.color.0.extend(0.0).to_array(),
     }
 }
 

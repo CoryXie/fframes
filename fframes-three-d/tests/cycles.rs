@@ -357,8 +357,38 @@ fn catcher() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Dusty air with a beam through a hole, a lamp in it, and shadows in both.
+fn beams() -> (Scene, Camera) {
+    // It goes into the floor a little, because Cycles loses light where two surfaces are at the
+    // same place.
+    let dust = Air::new(0.12, vec3(-3.0, -0.05, -3.0), vec3(3.0, 3.0, 2.0));
+    let mut scene = Scene::new().air(dust.color(gray(0.9)).forward(0.4));
+    let matte = |v: f32| Material::standard(gray(v)).specular(0.0);
+    let mut block = |at: Vec3, size: Vec3, v: f32| {
+        let block = Geometry::cuboid(size.x, size.y, size.z);
+        scene.add(Node::mesh(block, matte(v)).with_position(at));
+    };
+    block(vec3(0.0, -0.05, 0.0), vec3(8.0, 0.1, 8.0), 0.4);
+    block(vec3(0.0, 1.5, -3.1), vec3(8.0, 3.2, 0.1), 0.4);
+    // A roof with a hole for the sun.
+    block(vec3(-2.3, 3.1, 0.0), vec3(3.0, 0.1, 8.0), 0.4);
+    block(vec3(2.2, 3.1, 0.0), vec3(4.0, 0.1, 8.0), 0.4);
+    block(vec3(-0.3, 3.1, -2.6), vec3(1.0, 0.1, 3.0), 0.4);
+    block(vec3(-0.3, 3.1, 2.4), vec3(1.0, 0.1, 5.0), 0.4);
+    block(vec3(1.3, 0.5, -0.5), vec3(0.5, 1.0, 0.5), 0.6);
+    let sun = Light::sun(Rgb::linear(1.0, 0.9, 0.75), 12.0, vec3(0.35, 1.0, -0.1));
+    scene.add(Node::light(sun.softness(0.03)));
+    let bulb = Light::point(Rgb::linear(0.4, 0.6, 1.0), 2.0, 0.0);
+    scene.add(Node::light(bulb.softness(0.08)).at(1.9, 1.5, -1.2));
+    let camera = Camera::perspective(40.0)
+        .at(0.0, 1.4, 5.5)
+        .look_at(vec3(0.0, 1.3, 0.0));
+    (scene, camera)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 10] = [
+const SCENES: [(&str, Build); 11] = [
+    ("beams", beams),
     ("lens", lens),
     ("sparks", sparks),
     ("catcher", catcher),
@@ -587,6 +617,11 @@ fn lens_and_motion_blur_match_cycles() {
 }
 
 #[test]
+fn beams_match_cycles() {
+    compare("beams");
+}
+
+#[test]
 fn sparks_match_cycles() {
     compare("sparks");
 }
@@ -687,13 +722,23 @@ fn export() {
             Background::Color(color) => color.0,
             _ => Vec3::ZERO,
         };
+        let air = scene.air.map_or("null".into(), |air| {
+            format!(
+                r#"{{"density":{},"color":{},"forward":{},"min":{},"max":{}}}"#,
+                air.density,
+                list(&[air.color.0]),
+                air.forward,
+                list(&[air.bounds.min]),
+                list(&[air.bounds.max]),
+            )
+        });
         // The radius of the lens, as in the documentation of `Focus::blur`.
         let (aperture, focus) = camera.focus.map_or((0.0, 1.0), |f| {
             let half = (camera.fov.to_radians() * 0.5).tan();
             (f.blur / 540.0 * half * f.distance, f.distance)
         });
         let json = format!(
-            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"particles":[{}],"backdrop":{},"lights":[{}],"camera":{{"aperture":{aperture},"focus":{focus},"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
+            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"particles":[{}],"backdrop":{},"air":{air},"lights":[{}],"camera":{{"aperture":{aperture},"focus":{focus},"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
             meshes.join(","),
             particles.join(","),
             list(&[backdrop]),

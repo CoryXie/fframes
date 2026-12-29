@@ -150,6 +150,15 @@ fn effects() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Air with everything else in it.
+fn dusty() -> (Scene, Camera) {
+    let (mut scene, camera) = effects();
+    let dust = Air::new(0.15, vec3(-2.5, 0.0, -2.0), vec3(2.0, 2.5, 3.0));
+    scene.air = Some(dust.color(Rgb::linear(0.9, 0.8, 0.6)).forward(0.6));
+    scene.fog = None;
+    (scene, camera)
+}
+
 fn culled() -> (Scene, Camera) {
     let mut scene = Scene::new();
     let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
@@ -225,6 +234,7 @@ fn assert_same(name: &str, (scene, camera): (Scene, Camera), limit: f32) {
 fn every_feature_is_the_same_on_the_gpu() {
     assert_same("everything", everything(), 0.005);
     assert_same("effects", effects(), 0.005);
+    assert_same("dusty", dusty(), 0.005);
     assert_same("orthographic", orthographic(), 0.005);
     // Light goes from wall to wall here. Rounding soon sends it elsewhere, so the grain of the
     // two pictures differs.

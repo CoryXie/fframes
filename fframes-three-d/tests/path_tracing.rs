@@ -479,3 +479,67 @@ fn motion_blur_shares_the_samples() {
     }
     eprintln!("motion blur: {blurred:?}");
 }
+
+#[test]
+fn mirrors_see_through_several_sheets() {
+    // A mirror shows a white sheet behind two that let half of the light through.
+    let mut scene = Scene::new();
+    let mirror = Material::metal(Rgb::WHITE, 0.0);
+    scene.add(Node::mesh(Geometry::floor(9.0, 9.0), mirror));
+    let sheet = |material: Material, y: f32| {
+        Node::mesh(Geometry::floor(60.0, 60.0), material.double_sided()).at(0.0, y, 0.0)
+    };
+    let half = || {
+        let mut half = Material::unlit(Rgb::BLACK).transparent();
+        half.opacity = 0.5;
+        half
+    };
+    scene.add(sheet(Material::unlit(Rgb::WHITE), 9.0));
+    scene.add(sheet(half(), 8.0));
+    scene.add(sheet(half(), 7.0));
+    let found = middle(&scene, &above(), exact(256));
+    assert_close(found, Vec3::splat(0.25), 0.02);
+}
+
+fn air(density: f32) -> Air {
+    Air::new(density, vec3(-9.0, -1.0, -9.0), vec3(9.0, 4.0, 9.0))
+}
+
+#[test]
+fn black_smoke_takes_light_away() {
+    let mut scene = Scene::new().air(air(0.3).color(Rgb::BLACK));
+    scene.add(sheet(Rgb::WHITE));
+    // The camera is 2 above the smoke, which is 4 thick.
+    let expected = (-0.3f32 * 4.0).exp();
+    let found = middle(&scene, &above(), exact(4096));
+    assert_close(found, Vec3::splat(expected), 0.02);
+}
+
+#[test]
+fn white_mist_vanishes_in_a_white_sky() {
+    let mut scene = Scene::new()
+        .air(air(0.2).forward(0.6))
+        .background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
+    let settings = PathTracing {
+        bounces: 64,
+        ..exact(1024)
+    };
+    assert_close(middle(&scene, &above(), settings), Vec3::ONE, 0.01);
+}
+
+#[test]
+fn a_sun_lights_thin_mist() {
+    // So thin that light meets something once at most.
+    let density = 1e-3;
+    let mut scene = Scene::new()
+        .air(air(density))
+        .background(Background::Color(Rgb::BLACK));
+    scene.add(Node::light(Light::sun(Rgb::WHITE, 2.0, Vec3::Y)));
+    let expected = 2.0 * density * 5.0 / (4.0 * PI);
+    assert_close(
+        middle(&scene, &above(), exact(256)),
+        Vec3::splat(expected),
+        0.02,
+    );
+}

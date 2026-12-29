@@ -401,6 +401,55 @@ impl Fog {
     }
 }
 
+/// Air with dust or mist in it: beams of light from windows, lamps and headlights, and shadows
+/// in them. Only path tracing shows it. [`Fog`] is faster and hides what is far.
+///
+/// ```rust
+/// use fframes::three_d::*;
+///
+/// // A room of 6 x 3 x 6 meters. Dust sends most light on in about the same direction.
+/// let dust = Air::new(0.05, vec3(-3.0, 0.0, -3.0), vec3(3.0, 3.0, 3.0)).forward(0.5);
+/// let scene = Scene::new().air(dust);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Air {
+    /// How often light meets something in it, per meter. After `1 / density` meters 37 % of the
+    /// light is left. 0.02 is a dusty room and 0.3 thick smoke.
+    pub density: f32,
+    /// The part of the light that goes on after it met something. Default white. Smoke is darker.
+    pub color: Rgb,
+    /// Whether light goes on in about the same direction, `-1..1`. Default 0, all directions.
+    /// Dust and mist are 0.5 to 0.9, and beams are bright when they come toward the camera.
+    pub forward: f32,
+    /// Where the air is. The light of a sun passes all of it on its way, so do not make it much
+    /// higher than the scene.
+    pub bounds: Aabb,
+}
+
+impl Air {
+    /// White air between the corners `min` and `max` of a box.
+    pub fn new(density: f32, min: Vec3, max: Vec3) -> Self {
+        Self {
+            density,
+            color: Rgb::WHITE,
+            forward: 0.0,
+            bounds: Aabb { min, max },
+        }
+    }
+
+    /// Sets the color, see [`Air::color`].
+    pub fn color(mut self, color: impl Into<Rgb>) -> Self {
+        self.color = color.into();
+        self
+    }
+
+    /// Sets how much light keeps its direction, see [`Air::forward`].
+    pub fn forward(mut self, forward: f32) -> Self {
+        self.forward = forward;
+        self
+    }
+}
+
 /// A scene graph, three.js `Scene`.
 ///
 /// Build a template scene once and keep the [`NodeId`]s of the parts that you animate. For
@@ -431,6 +480,8 @@ pub struct Scene {
     pub environment: Environment,
     /// Default `None`.
     pub fog: Option<Fog>,
+    /// Air that shows beams of light, for path tracing. Default `None`.
+    pub air: Option<Air>,
     /// The plane that materials with [`Material::reflection`] mirror. Default `None`.
     pub reflector: Option<Reflector>,
 }
@@ -525,6 +576,12 @@ impl Scene {
     /// Sets the fog.
     pub fn fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
+        self
+    }
+
+    /// Fills a box with air that shows beams of light, see [`Air`].
+    pub fn air(mut self, air: Air) -> Self {
+        self.air = Some(air);
         self
     }
 

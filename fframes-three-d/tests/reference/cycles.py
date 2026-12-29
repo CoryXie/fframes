@@ -95,6 +95,32 @@ def spark(name, color):
     return material
 
 
+def air(spec):
+    """A box with a volume."""
+    low, high = Vector(spec["min"]), Vector(spec["max"])
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(low + high) / 2)
+    thing = bpy.context.object
+    thing.scale = high - low
+    material = bpy.data.materials.new("air")
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    # The scattering takes `color * density` away, and the absorption the rest.
+    scatter = tree.nodes.new("ShaderNodeVolumeScatter")
+    scatter.inputs["Color"].default_value = (*spec["color"], 1)
+    scatter.inputs["Density"].default_value = spec["density"]
+    scatter.inputs["Anisotropy"].default_value = spec["forward"]
+    absorb = tree.nodes.new("ShaderNodeVolumeAbsorption")
+    absorb.inputs["Color"].default_value = (*spec["color"], 1)
+    absorb.inputs["Density"].default_value = spec["density"]
+    add = tree.nodes.new("ShaderNodeAddShader")
+    tree.links.new(scatter.outputs[0], add.inputs[0])
+    tree.links.new(absorb.outputs[0], add.inputs[1])
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    tree.links.new(add.outputs[0], output.inputs["Volume"])
+    thing.data.materials.append(material)
+
+
 def load(spec):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -124,6 +150,8 @@ def load(spec):
             scene.render.use_motion_blur = True
             scene.render.motion_blur_shutter = 1.0
             scene.render.motion_blur_position = "CENTER"
+    if spec["air"]:
+        air(spec["air"])
     for i, item in enumerate(spec["particles"]):
         bpy.ops.mesh.primitive_uv_sphere_add(
             segments=96, ring_count=48, radius=item["size"], location=item["position"]
@@ -202,6 +230,7 @@ def render(scene, spec):
         c.denoising_prefilter = "ACCURATE"
     c.max_bounces = c.diffuse_bounces = c.glossy_bounces = c.transmission_bounces = 12
     c.transparent_max_bounces = 128
+    c.volume_bounces = 12
     c.sample_clamp_direct = c.sample_clamp_indirect = 0
     c.blur_glossy = 0
     c.pixel_filter_type = "BOX"

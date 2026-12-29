@@ -31,6 +31,9 @@ struct Uniforms {
     solid: u32, particles: u32,
     // `x` is the first sample of the moment that gives the surfaces.
     pad: vec2u,
+    air_min: vec3f, air_density: f32,
+    air_max: vec3f, air_forward: f32,
+    air_color: vec4f,
 };
 
 struct Vertex { position: vec3f, u: f32, normal: vec3f, v: f32, color: vec4f };
@@ -87,7 +90,7 @@ struct Light {
 @group(0) @binding(13) var<storage, read_write> output: array<vec4f>;
 @group(0) @binding(14) var<storage, read> particles: array<Particle>;
 
-// Fog, particles and shadow catchers. Without them the shader is faster.
+// Fog, air, particles and shadow catchers. Without them the shader is faster.
 override EFFECTS: bool = true;
 
 const PI = 3.14159265358979;
@@ -694,9 +697,87 @@ fn offset_point(p: vec3f, face: vec3f, direction: vec3f) -> vec3f {
 
 struct Frame { t: vec3f, b: vec3f, n: vec3f, face: vec3f, wo: vec3f, bsdf: Bsdf };
 fn to_local(f: Frame, v: vec3f) -> vec3f { return vec3f(dot(v, f.t), dot(v, f.b), dot(v, f.n)); }
+// Air that catches light, `air.rs`
+/// The part of a ray before `end` that is in the air. Empty when the second is not larger.
+fn air_inside(origin: vec3f, direction: vec3f, end: f32) -> vec2f {
+    let a = (u.air_min - origin) / direction;
+    let b = (u.air_max - origin) / direction;
+    let low = min(a, b); let high = max(a, b);
+    return vec2f(max(max(low.x, max(low.y, low.z)), 0.0), min(min(high.x, min(high.y, high.z)), end));
+}
+fn air_clearness(origin: vec3f, direction: vec3f, end: f32) -> f32 {
+    if !EFFECTS || u.air_density <= 0.0 { return 1.0; }
+    let part = air_inside(origin, direction, end);
+    if part.y <= part.x { return 1.0; }
+    return exp(-u.air_density * (part.y - part.x));
+}
+fn air_angles(lamp: vec3f, origin: vec3f, direction: vec3f, part: vec2f) -> vec4f {
+    let to = lamp - origin;
+    let nearest_at = dot(to, direction);
+    let height = max(length(to - direction * nearest_at), 1e-4);
+    return vec4f(atan((part - nearest_at) / height), height, nearest_at);
+}
+/// A place on the ray to look for light, and its density.
+fn air_sample(origin: vec3f, direction: vec3f, part: vec2f, r: vec2f) -> vec2f {
+    var lamps = 0u;
+    for (var i = 0u; i < u.lights; i++) { if lights[i].kind != 0u { lamps++; } }
+    let extent = part.y - part.x;
+    let all = 1.0 - exp(-u.air_density * extent);
+    let thin = u.air_density * extent < 1e-3;
+    let near_lamps = select(0.0, 0.5, lamps > 0u);
+    var t = part.x;
+    if r.y >= near_lamps {
+        if thin { t += r.x * extent; } else { t -= log(1.0 - r.x * all) / u.air_density; }
+    } else {
+        var which = min(u32(r.y / near_lamps * f32(lamps)), lamps - 1u);
+        for (var i = 0u; i < u.lights; i++) {
+            if lights[i].kind == 0u { continue; }
+            if which == 0u {
+                let a = air_angles(lights[i].position, origin, direction, part);
+                t = a.w + a.z * tan(a.x + (a.y - a.x) * r.x);
+                break;
+            }
+            which--;
+        }
+    }
+    t = clamp(t, part.x, part.y);
+    var density = u.air_density * exp(-u.air_density * (t - part.x)) / all;
+    if thin { density = 1.0 / extent; }
+    density *= 1.0 - near_lamps;
+    for (var i = 0u; i < u.lights; i++) {
+        if lights[i].kind == 0u { continue; }
+        let a = air_angles(lights[i].position, origin, direction, part);
+        let away = t - a.w;
+        density += near_lamps / f32(lamps) * a.z / (max(a.y - a.x, 1e-6) * (a.z * a.z + away * away));
+    }
+    return vec2f(t, density);
+}
+fn air_phase(c: f32) -> f32 {
+    let g = u.air_forward;
+    let d = max(1.0 + g * g - 2.0 * g * c, 1e-6);
+    return (1.0 - g * g) / (4.0 * PI * d * sqrt(d));
+}
+fn air_turn(direction: vec3f, r: vec2f) -> vec3f {
+    let g = u.air_forward;
+    var c = 1.0 - 2.0 * r.x;
+    if abs(g) >= 1e-3 {
+        let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * r.x);
+        c = clamp((1.0 + g * g - s * s) / (2.0 * g), -1.0, 1.0);
+    }
+    let s = sqrt(max(1.0 - c * c, 0.0));
+    let axes = basis(direction);
+    return axes.t * (s * cos(TAU * r.y)) + axes.b * (s * sin(TAU * r.y)) + direction * c;
+}
+
 // A shadow catcher takes light as white paper does.
 var<private> is_paper: bool;
+// What catches the light is the air. `Frame::wo` is the direction in which it goes to the eye.
+var<private> is_air: bool;
 fn scatter_world(f: Frame, wi: vec3f) -> Scattered {
+    if EFFECTS && is_air {
+        let p = air_phase(dot(f.wo, wi));
+        return Scattered(vec3f(p), p);
+    }
     if EFFECTS && is_paper { return Scattered(vec3f(max(dot(f.face, wi), 0.0) / PI), 0.0); }
     let local = to_local(f, wi);
     if dot(wi, f.face) * local.z <= 0.0 { return Scattered(vec3f(0.0), 0.0); }
@@ -764,7 +845,8 @@ fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
         let d = cone(random2(), lamp.height);
         let direction = axes.t * d.x + axes.b * d.y + lamp.direction * d.z;
         let s = scatter_world(f, direction);
-        let c = s.f * lamp.color * mis(lamp_density(lamp), s.density);
+        let c = s.f * lamp.color * air_clearness(p.position, direction, lamp.distance)
+            * mis(lamp_density(lamp), s.density);
         if EFFECTS { open_light += c; }
         if any(c != vec3f(0.0)) { sum += c * lit(p.position, f, direction, lamp.distance, shadows); }
     }
@@ -788,7 +870,8 @@ fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
             let base = base_color(target_point);
             let s = scatter_world(f, direction);
             let light = s.f * emitted(target_point, base.xyz, direction)
-                * (base.w * mis(density, s.density) / density);
+                * (base.w * mis(density, s.density) / density
+                    * air_clearness(p.position, direction, distance * (1.0 - 1e-3)));
             if EFFECTS { open_light += light; }
             if any(light != vec3f(0.0)) {
                 sum += light * lit(p.position, f, direction, distance * (1.0 - 1e-3), shadows);
@@ -814,7 +897,8 @@ fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
             let density = particle_density(e, along, past);
             if density > 0.0 {
                 let s = scatter_world(f, direction);
-                let light = s.f * e.color * (particle_glow(past / e.size) * mis(density, s.density) / density);
+                let light = s.f * e.color * air_clearness(p.position, direction, along * (1.0 - 1e-3))
+                    * (particle_glow(past / e.size) * mis(density, s.density) / density);
                 open_light += light;
                 if any(light != vec3f(0.0)) {
                     sum += light * lit(p.position, f, direction, along * (1.0 - 1e-3), shadows);
@@ -826,7 +910,8 @@ fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
         let d = sample_sky(random2());
         let s = scatter_world(f, d.xyz);
         if d.w > 0.0 && any(s.f != vec3f(0.0)) {
-            let light = s.f * sky(d.xyz) * (env_intensity * mis(d.w, s.density) / d.w);
+            let light = s.f * sky(d.xyz) * (env_intensity * mis(d.w, s.density) / d.w
+                * air_clearness(p.position, d.xyz, 1e30));
             if EFFECTS { open_light += light; }
             sum += light * lit(p.position, f, d.xyz, 1e30, shadows);
         }
@@ -924,7 +1009,7 @@ fn catch_shadow(hit: Hit, direction: vec3f) {
         let axes = basis(f.face);
         let d = cosine(random2());
         let toward = axes.t * d.x + axes.b * d.y + f.face * d.z;
-        let light = sky(toward);
+        let light = sky(toward) * air_clearness(p.position, toward, 1e30);
         if any(light != vec3f(0.0)) {
             open_light += light;
             shadowed += light * visibility(offset_point(p.position, f.face, toward), toward, 1e30);
@@ -946,25 +1031,66 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     var origin = ray_origin; var direction = ray_direction; var end = ray_end;
     var light = vec3f(0.0); var throughput = vec3f(1.0); var coverage = 0.0;
     var density = CERTAIN; var env_intensity = 1.0;
-    var bounce = 0u; var passed = 0u;
+    var bounce = 0u; var passed = 0u; var fresh = true;
     var guided = false; var mirrors = vec3f(1.0);
     guide_albedo = vec3f(0.0); guide_normal = vec3f(0.0);
     var open = 1.0; var travelled = 0.0; var start = origin;
     var before = vec4f(0.0); var catch_opacity = -1.0;
-    is_paper = false; shade = vec4f(0.0); caught = vec2f(0.0);
+    is_paper = false; is_air = false; shade = vec4f(0.0); caught = vec2f(0.0);
     loop {
-        if passed == 0u || bounce > 0u { rng_dimension = (bounce + 1u) << 16u; }
+        if fresh { fresh = false; rng_dimension = (bounce + 1u) << 16u; }
         let camera_ray = bounce == 0u;
         let hit = find(origin, direction, end, camera_ray);
         var catcher = Hit(hit.t, NONE, 0.0, 0.0);
         if EFFECTS && camera_ray && catch_opacity < 0.0 && u.solid != NONE {
             catcher = find_catcher(origin, direction, hit.t);
         }
+        // Light in the air before the surface, and where the path meets something there.
+        var before_end = catcher.t; var is_met = false;
+        if EFFECTS && u.air_density > 0.0 {
+            let part = air_inside(origin, direction, catcher.t);
+            if part.y > part.x {
+                let place = air_sample(origin, direction, part, random2());
+                var there: Point; var f: Frame;
+                there.position = origin + direction * place.x;
+                f.face = vec3f(0.0); f.wo = direction;
+                is_air = true;
+                let found = direct(there, f, true, 1.0);
+                is_air = false;
+                let share = u.air_density * exp(-u.air_density * (place.x - part.x)) / place.y;
+                light += limited(throughput * u.air_color.xyz * found * share, bounce);
+                let way = part.x - log(1.0 - random()) / u.air_density;
+                if way < part.y { is_met = true; before_end = way; }
+            }
+        }
         if EFFECTS && u.particles > 0u {
-            let h = haze(origin, direction, catcher.t, travelled, density);
+            let h = haze(origin, direction, before_end, travelled, density);
             light += limited(throughput * h.xyz, bounce);
             throughput *= h.w;
             if camera_ray { coverage += open * (1.0 - h.w); open *= h.w; }
+        }
+        if EFFECTS && is_met {
+            if !camera_ray {
+                light += limited(throughput * met_lamps(start, direction, travelled, before_end, density), bounce);
+            }
+            if !guided { guided = true; guide_albedo = mirrors * unit(u.air_color.xyz); }
+            if camera_ray { coverage += open; }
+            if bounce >= u.run.w { break; }
+            throughput *= u.air_color.xyz;
+            let next = air_turn(direction, random2());
+            density = air_phase(dot(direction, next));
+            env_intensity = 1.0;
+            bounce++;
+            if bounce > 2u {
+                let survival = min(max(throughput.x, max(throughput.y, throughput.z)), 0.95);
+                if random() >= survival { break; }
+                throughput /= survival;
+            }
+            origin += direction * before_end;
+            direction = next;
+            end = 1e30;
+            travelled = 0.0; start = origin; fresh = true;
+            continue;
         }
         if EFFECTS && catcher.triangle != NONE {
             before = vec4f(light, coverage);
@@ -1085,7 +1211,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         origin = offset_point(p.position, f.face, next);
         direction = next;
         end = 1e30;
-        travelled = 0.0; start = origin;
+        travelled = 0.0; start = origin; fresh = true;
     }
     if EFFECTS && catch_opacity >= 0.0 {
         let under = vec4f(light, coverage) - before;

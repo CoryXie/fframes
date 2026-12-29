@@ -158,14 +158,16 @@ between frames (`use_persistent_data`), fframes includes everything. Both use Op
 | sunlight | 1.4 s | 4.9 s | 0.008 | 0.008 | 0.040 and 0.047 |
 | bulbs | 1.8 s | 4.4 s | 0.010 | 0.010 | 0.044 and 0.047 |
 | glass | 2.9 s | 6.7 s | 0.017 | 0.016 | 0.079 and 0.076 |
-| skin | 6.4 s | 6.9 s | 0.026 | 0.028 | 0.168 and 0.188 |
+| skin | 4.9 s | 6.9 s | 0.026 | 0.028 | 0.168 and 0.188 |
 | cloth | 1.8 s | 4.3 s | 0.004 | 0.005 | 0.010 and 0.011 |
-| lens (32 moments) | 2.9 s | 4.3 s | 0.010 | 0.010 | 0.046 and 0.052 |
+| lens (32 moments) | 1.8 s | 4.3 s | 0.010 | 0.010 | 0.046 and 0.052 |
 | sparks | 2.3 s | 5.7 s | 0.007 | 0.008 | 0.046 and 0.066 |
 | catcher | 1.9 s | 6.9 s | 0.005 | 0.004 | 0.007 and 0.009 |
 
-Most frames take less than half the time of Cycles. The exceptions are `lens`, at two thirds, and
-skin, which takes about as long as in Cycles: the walk under the surface needs many short rays.
+Every frame except skin takes less than half the time of Cycles. Skin takes 70 %: the walk under
+the surface needs many short rays. Two ideas made it slower, by a fifth or more: to let pixels
+start their next sample while others still walk, and an acceleration structure with only the
+meshes that have light under their surface.
 In the studio Cycles still gets more out of
 each sample, so at the same error the lead there is below 2.
 

@@ -280,7 +280,7 @@ impl Renderer {
     /// ```
     ///
     /// Path tracing shares its samples between the moments, so 16 of them
-    /// take about 1.5 times as long as one.
+    /// take about a tenth longer than one.
     pub fn render_motion_blur(
         &self,
         samples: usize,

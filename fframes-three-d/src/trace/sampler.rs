@@ -44,7 +44,23 @@ fn sobol(mut x: u32) -> u32 {
     x ^ ((x >> 1) & 0x5555_5555)
 }
 
+/// Plain random numbers. A long walk leaves nothing of an even spread of samples, and these
+/// are faster.
+pub(crate) struct Quick(u32);
+
+impl Quick {
+    pub fn next2(&mut self) -> Vec2 {
+        let a = hash(self.0);
+        self.0 = hash(a.wrapping_add(1));
+        Vec2::new((a >> 8) as f32, (self.0 >> 8) as f32) / 16_777_216.0
+    }
+}
+
 impl Rng {
+    pub fn quick(&self) -> Quick {
+        Quick(hash(hash(self.pixel ^ self.dimension) ^ self.sample))
+    }
+
     pub fn new(pixel: u32, sample: u32, seed: u32) -> Self {
         Self {
             pixel: hash(pixel ^ hash(seed)),

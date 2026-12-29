@@ -153,37 +153,73 @@ pub(crate) fn is_available() -> bool {
     device().is_some()
 }
 
-/// The light of the scene, `None` without a GPU with ray queries.
+/// How many moments are prepared at the same time.
+const PREPARED: usize = 4;
+
+/// The mean light of the moments, `None` without a GPU with ray queries. The moments add up on
+/// the GPU, because reading a picture back takes longer than a few samples.
 pub(crate) fn render(
-    scene: &Scene,
-    camera: &Camera,
-    width: usize,
-    height: usize,
+    moments: &[(&Scene, &Camera)],
+    (width, height): (usize, usize),
     settings: &PathTracing,
-    samples: Range<u32>,
 ) -> Option<Traced> {
     let device = device()?;
-    // The scene is prepared outside the lock, while another frame may use the GPU.
-    let tracer = Tracer::without_bvh(scene, camera, settings);
-    let data = SceneData::new(&tracer);
-    let lens = Lens::new(camera, width, height);
-    let device = device.lock().unwrap_or_else(PoisonError::into_inner);
-    match device.trace(
-        &tracer,
-        &data,
-        &lens,
-        (width as u32, height as u32),
-        samples,
-    ) {
-        Ok(mut traced) => {
-            (traced.positions, traced.triangles) = tracer.into_triangles();
-            Some(traced)
+    let size = (width as u32, height as u32);
+    let lock = || device.lock().unwrap_or_else(PoisonError::into_inner);
+    let trace = || {
+        let mut picture = None;
+        let mut surfaces = (Vec::new(), Vec::new());
+        for (first, group) in moments.chunks(PREPARED).enumerate() {
+            // The scenes are prepared outside the lock, while another frame may use the GPU.
+            let prepare = |&(scene, camera)| {
+                let tracer = Tracer::without_bvh(scene, camera, settings);
+                let data = SceneData::new(&tracer);
+                (tracer, data, Lens::new(camera, width, height))
+            };
+            let ready: Vec<_> = group.par_iter().map(prepare).collect();
+            let device = lock();
+            let picture = picture.get_or_insert_with(|| {
+                let catches = |scene: &&Scene| {
+                    let shading = |(_, n): (_, &crate::Node)| match &n.object {
+                        crate::Object::Mesh(mesh) => {
+                            mesh.material.shading == Shading::ShadowCatcher
+                        }
+                        _ => false,
+                    };
+                    scene.nodes().any(shading)
+                };
+                device.picture(size, moments.iter().any(|(scene, _)| catches(scene)))
+            });
+            for (i, (tracer, data, lens)) in ready.into_iter().enumerate() {
+                let i = first * PREPARED + i;
+                let range = super::share(settings, moments.len(), i);
+                let middle = i == moments.len() / 2;
+                device.trace(&tracer, &data, &lens, picture, range, middle)?;
+                if middle {
+                    surfaces = tracer.into_triangles();
+                }
+            }
         }
-        Err(error) => {
+        let mut traced = match &picture {
+            Some(picture) => lock().read(picture, super::sample_count(settings, moments.len()))?,
+            None => Traced::default(),
+        };
+        (traced.positions, traced.triangles) = surfaces;
+        Ok(traced)
+    };
+    trace()
+        .map_err(|error: String| {
             eprintln!("path tracing on the GPU failed, the CPU renders: {error}");
-            None
-        }
-    }
+        })
+        .ok()
+}
+
+/// The sums of the samples on the GPU.
+struct Picture {
+    buffer: wgpu::Buffer,
+    size: (u32, u32),
+    /// The number of vectors for each pixel.
+    stride: usize,
 }
 
 /// What the shader reads, except the acceleration structure.
@@ -633,14 +669,33 @@ impl Device {
         tlas
     }
 
+    /// An empty picture. `catches` makes room for shadows on shadow catchers.
+    fn picture(&self, size: (u32, u32), catches: bool) -> Picture {
+        let stride = if catches { 6 } else { 4 };
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light"),
+            size: u64::from(size.0) * u64::from(size.1) * 16 * stride as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        Picture {
+            buffer,
+            size,
+            stride,
+        }
+    }
+
+    /// Adds the samples `range` of a moment to `picture`. The surfaces in it are those of the
+    /// `middle` moment.
     fn trace(
         &self,
         tracer: &Tracer,
         data: &SceneData,
         lens: &Lens,
-        (width, height): (u32, u32),
+        picture: &Picture,
         range: Range<u32>,
-    ) -> Result<Traced, String> {
+        middle: bool,
+    ) -> Result<(), String> {
         use wgpu::BufferUsages as Usage;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -649,14 +704,7 @@ impl Device {
         let shells = self.buffer(&data.shells, Usage::BLAS_INPUT);
         let structure = self.structure(&vertices, &indices, &shells, data);
         let catches = data.solid < data.triangles.len();
-        let stride = if catches { 6 } else { 4 };
-        let size = u64::from(width) * u64::from(height) * 16 * stride as u64;
-        let output = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light"),
-            size,
-            usage: Usage::STORAGE | Usage::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let (width, height) = picture.size;
         let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
             size: size_of::<Uniforms>() as u64,
@@ -689,7 +737,7 @@ impl Device {
         ];
         entries.extend(buffers.iter().map(wgpu::Buffer::as_entire_binding));
         entries.push(self.albedos.as_entire_binding());
-        entries.push(output.as_entire_binding());
+        entries.push(picture.buffer.as_entire_binding());
         let particles = self.buffer(&data.particles, none);
         entries.push(particles.as_entire_binding());
         let entries: Vec<_> = (entries.into_iter().enumerate())
@@ -706,13 +754,13 @@ impl Device {
             entries: &entries,
         });
 
-        let samples = range.len();
         let (mut done, mut batch) = (range.start, 1);
         while done < range.end {
             let count = batch.min(range.end - done);
             let run = [done, count, tracer.settings.seed, tracer.settings.bounces];
             let mut values = uniform_values(tracer, data, lens, [width, height], run);
-            (values.first_sample, values.stride) = (range.start, stride as u32);
+            values.first_sample = if middle { range.start } else { NONE };
+            values.stride = picture.stride as u32;
             self.queue
                 .write_buffer(&uniforms, 0, bytemuck::bytes_of(&values));
             let start = Instant::now();
@@ -732,6 +780,21 @@ impl Device {
             batch = ((count as f32 * ratio.clamp(0.25, 4.0)) as u32).clamp(1, 256);
         }
 
+        for scope in [memory, validation] {
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                return Err(error.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// The picture as the mean of `samples` samples.
+    fn read(&self, picture: &Picture, samples: u32) -> Result<Traced, String> {
+        use wgpu::BufferUsages as Usage;
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let Picture { buffer, stride, .. } = picture;
+        let (size, stride) = (buffer.size(), *stride);
         let mapped = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -741,7 +804,7 @@ impl Device {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        encoder.copy_buffer_to_buffer(&output, 0, &mapped, 0, size);
+        encoder.copy_buffer_to_buffer(buffer, 0, &mapped, 0, size);
         self.queue.submit([encoder.finish()]);
         let (sender, receiver) = std::sync::mpsc::channel();
         mapped.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -765,7 +828,7 @@ impl Device {
                 .map(|p| Vec4::from_array(p[k]) / samples as f32)
                 .collect()
         };
-        let shadow = |k: usize| if catches { plane(k) } else { Vec::new() };
+        let shadow = |k: usize| if stride > 4 { plane(k) } else { Vec::new() };
         let hits = (pixels.clone())
             .map(|p| {
                 let [triangle, x, y, distance] = p[3];

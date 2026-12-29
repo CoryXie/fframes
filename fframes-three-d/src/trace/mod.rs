@@ -48,7 +48,7 @@ use sky::Sky;
 /// [`Fog`] and [`Material::shadow_catcher`](crate::Material::shadow_catcher) are effects of the
 /// picture and not of the light: only the camera sees them, not mirrors and glass. Particles
 /// light what is near them. [`Renderer::render_motion_blur`](crate::Renderer::render_motion_blur)
-/// shares the samples between the moments, so 16 moments take about 1.5 times as long as one.
+/// shares the samples between the moments, so 16 moments take about a tenth longer than one.
 ///
 /// Not supported yet: fog that catches light, the `Reflector` (reflections need none) and
 /// `ao_map` (corners darken by themselves).
@@ -150,6 +150,18 @@ pub(crate) fn render(
     trace(moments, size, settings, gpu).light
 }
 
+/// The number of samples of a picture. Each moment has at least one.
+fn sample_count(settings: &PathTracing, moments: usize) -> u32 {
+    settings.samples.max(moments.max(1) as u32)
+}
+
+/// The samples of the moment `index`.
+fn share(settings: &PathTracing, moments: usize, index: usize) -> Range<u32> {
+    let samples = u64::from(sample_count(settings, moments));
+    let at = |i: usize| (samples * i as u64 / moments.max(1) as u64) as u32;
+    at(index)..at(index + 1)
+}
+
 /// The moments share the samples, so motion blur takes little extra time.
 fn trace(
     moments: &[(&Scene, &Camera)],
@@ -157,36 +169,26 @@ fn trace(
     settings: &PathTracing,
     gpu: bool,
 ) -> Traced {
-    let count = moments.len().max(1) as u32;
-    let samples = settings.samples.max(count);
-    let one = |i: u32, (scene, camera): (&Scene, &Camera)| {
-        let at = |i: u32| (u64::from(samples) * u64::from(i) / u64::from(count)) as u32;
-        let range = at(i)..at(i + 1);
-        let weight = range.len() as f32 / samples as f32;
-        let cpu = || on_cpu(scene, camera, width, height, settings, range.clone());
-        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-        let traced = gpu
-            .then(|| gpu::render(scene, camera, width, height, settings, range.clone()))
-            .flatten()
-            .unwrap_or_else(cpu);
-        #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-        let traced = {
-            let _ = gpu;
-            cpu()
-        };
-        (traced, weight)
-    };
-    let mut sum: Option<Traced> = None;
-    for (i, moment) in moments.iter().enumerate() {
-        let (traced, weight) = one(i as u32, *moment);
-        if count == 1 {
-            sum = Some(traced);
-        } else {
-            let middle = i == moments.len() / 2;
-            sum.get_or_insert_default().add(traced, weight, middle);
+    let cpu = || {
+        let mut sum = Traced::default();
+        for (i, (scene, camera)) in moments.iter().enumerate() {
+            let range = share(settings, moments.len(), i);
+            let weight = range.len() as f32 / sample_count(settings, moments.len()) as f32;
+            let traced = on_cpu(scene, camera, width, height, settings, range);
+            sum.add(traced, weight, i == moments.len() / 2);
         }
-    }
-    let mut traced = sum.unwrap_or_default();
+        sum
+    };
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    let mut traced = gpu
+        .then(|| gpu::render(moments, (width, height), settings))
+        .flatten()
+        .unwrap_or_else(cpu);
+    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+    let mut traced = {
+        let _ = gpu;
+        cpu()
+    };
     #[cfg(not(target_arch = "wasm32"))]
     if settings.denoise && !traced.light.is_empty() {
         denoise::denoise(&mut traced, width, height);
@@ -922,11 +924,12 @@ impl<'s> Tracer<'s> {
         }
         let mut origin = offset(point.position, face, direction);
         let mut left = Vec3::ONE;
+        let mut quick = rng.quick();
         for _ in 0..256 {
             // The colors spread differently. Each step follows one of them.
             let weights = left * albedo;
             let chances = weights / weights.element_sum().max(1e-20);
-            let u = rng.next2();
+            let u = quick.next2();
             let which = usize::from(u.x >= chances.x) + usize::from(u.x >= chances.x + chances.y);
             let step = -(1.0 - u.y).ln() / density[which];
             let ray = Ray {
@@ -943,14 +946,14 @@ impl<'s> Tracer<'s> {
             let through = (-density * step).exp() * density;
             left *= albedo * through / chances.dot(through).max(1e-20);
             let max = left.max_element();
-            if max < 0.05 {
-                if rng.next() >= max * 20.0 {
+            if max < 1.0 {
+                if quick.next2().x >= max {
                     return None;
                 }
-                left /= max * 20.0;
+                left /= max;
             }
             origin += direction * step;
-            direction = sampler::sphere(rng.next2());
+            direction = sampler::sphere(quick.next2());
         }
         None
     }

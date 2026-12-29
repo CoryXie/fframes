@@ -29,7 +29,7 @@ struct Uniforms {
     fog_range: vec3f, reach: f32,
     // The first triangle of the shadow catchers, and the number of particles.
     solid: u32, particles: u32,
-    // The first sample, in `x`.
+    // `x` is the first sample of the moment that gives the surfaces.
     pad: vec2u,
 };
 
@@ -855,6 +855,13 @@ fn nearest_of(origin: vec3f, direction: vec3f, end: f32, material: u32) -> Hit {
     }
     return hit;
 }
+// A long walk leaves nothing of an even spread of samples, so plain random numbers do.
+var<private> quick_state: u32;
+fn quick2() -> vec2f {
+    let a = hash(quick_state);
+    quick_state = hash(a + 1u);
+    return vec2f(f32(a >> 8u), f32(quick_state >> 8u)) / 16777216.0;
+}
 /// Follows light under the surface until it comes out of the same mesh.
 fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
     let nothing = Exit(Hit(0.0, NONE, 0.0, 0.0), vec3f(0.0));
@@ -872,10 +879,11 @@ fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
     if dot(direction, face) >= 0.0 { return nothing; }
     var origin = offset_point(p.position, face, direction);
     var left = vec3f(1.0);
+    quick_state = hash(hash(rng_pixel ^ rng_dimension) ^ rng_sample);
     for (var i = 0u; i < 256u; i++) {
         let weights = left * albedo;
         let chances = weights / max(weights.x + weights.y + weights.z, 1e-20);
-        let r = random2();
+        let r = quick2();
         let which = select(0u, 1u, r.x >= chances.x) + select(0u, 1u, r.x >= chances.x + chances.y);
         let step = -log(1.0 - r.y) / density[which];
         let hit = nearest_of(origin, direction, step, p.material);
@@ -887,12 +895,12 @@ fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
         let through = exp(-density * step) * density;
         left *= albedo * through / max(dot(chances, through), 1e-20);
         let most = max(left.x, max(left.y, left.z));
-        if most < 0.05 {
-            if random() >= most * 20.0 { break; }
-            left /= most * 20.0;
+        if most < 1.0 {
+            if quick2().x >= most { break; }
+            left /= most;
         }
         origin += direction * step;
-        direction = cone(random2(), 2.0);
+        direction = cone(quick2(), 2.0);
     }
     return nothing;
 }

@@ -120,6 +120,36 @@ fn everything() -> (Scene, Camera) {
 }
 
 /// A room that the camera looks into through the culled side of its wall.
+/// Fog, particles, a shadow catcher, a lens and panes in front of them.
+fn effects() -> (Scene, Camera) {
+    let (mut scene, _) = everything();
+    scene.background = Background::Color(Rgb::linear(0.5, 0.6, 0.7));
+    scene.fog = Some(Fog::Exp2 {
+        color: Rgb::linear(0.5, 0.6, 0.7),
+        density: 0.12,
+    });
+    let items = |blending, x: f32| {
+        let items = (0..40).map(|i| {
+            let i = i as f32;
+            let at = vec3(x + (i * 2.4).sin(), 0.3 + i * 0.04, (i * 1.7).cos() * 1.5);
+            let color = Rgb::linear(2.0, 0.3 + 0.04 * i, 0.5);
+            Particle::new(at, 0.05 + 0.005 * i, color).opacity(0.6)
+        });
+        Node::particles(items.collect(), blending)
+    };
+    scene.add(items(Blending::Additive, -0.5));
+    scene.add(items(Blending::Normal, 1.0));
+    let paper = Geometry::floor(20.0, 20.0);
+    scene.add(Node::mesh(paper, Material::shadow_catcher(0.7)).at(0.0, -0.05, 0.0));
+    let glass = Material::glass(0.0).thin().color(0xd0ffe0);
+    scene.add(Node::mesh(Geometry::plane(1.5, 1.5), glass.double_sided()).at(0.8, 0.9, 2.4));
+    let camera = Camera::perspective(38.0)
+        .at(2.5, 2.4, 6.0)
+        .look_at(vec3(0.0, 0.3, 0.0))
+        .focus(6.0, 10.0);
+    (scene, camera)
+}
+
 fn culled() -> (Scene, Camera) {
     let mut scene = Scene::new();
     let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
@@ -194,6 +224,7 @@ fn assert_same(name: &str, (scene, camera): (Scene, Camera), limit: f32) {
 #[test]
 fn every_feature_is_the_same_on_the_gpu() {
     assert_same("everything", everything(), 0.005);
+    assert_same("effects", effects(), 0.005);
     assert_same("orthographic", orthographic(), 0.005);
     // Light goes from wall to wall here. Rounding soon sends it elsewhere, so the grain of the
     // two pictures differs.
@@ -323,4 +354,78 @@ fn to_pixels(image: &LinearPixels) -> Pixels {
             .flat_map(|p| [byte(p[0]), byte(p[1]), byte(p[2]), 255])
             .collect(),
     }
+}
+
+/// A ball above paper that is not there.
+fn ball_on_paper(x: f32) -> (Scene, Camera) {
+    let mut scene = Scene::new();
+    let paper = Geometry::floor(12.0, 12.0);
+    scene.add(Node::mesh(paper, Material::shadow_catcher(0.9)));
+    let ball = Material::standard(Rgb::linear(0.7, 0.2, 0.1)).roughness(0.4);
+    scene.add(Node::mesh(Geometry::sphere(0.5, 64, 32), ball).at(x, 0.6, 0.0));
+    scene.add(Node::light(Light::ambient(Rgb::WHITE, 1.0)));
+    let sun = Light::sun(Rgb::WHITE, 2.0, vec3(-0.8, 1.0, 0.3));
+    scene.add(Node::light(sun.softness(0.3)));
+    let camera = Camera::perspective(30.0)
+        .at(0.0, 2.0, 4.5)
+        .look_at(vec3(0.0, 0.3, 0.0));
+    (scene, camera)
+}
+
+/// The mean difference of all four channels.
+fn difference(a: &LinearPixels, b: &LinearPixels) -> f32 {
+    let each = a.rgba.iter().zip(&b.rgba);
+    let sum: f32 = each
+        .map(|(a, b)| (0..4).map(|k| (a[k] - b[k]).abs()).sum::<f32>())
+        .sum();
+    sum / (a.rgba.len() * 4) as f32
+}
+
+#[test]
+fn shadows_on_a_catcher_get_clean_too() {
+    if !PathTracing::can_denoise() {
+        eprintln!("no Open Image Denoise, skipped");
+        return;
+    }
+    let (scene, camera) = ball_on_paper(0.0);
+    let render = |samples, denoise| {
+        let settings = PathTracing {
+            denoise,
+            seed: samples,
+            ..PathTracing::samples(samples)
+        };
+        Renderer::new(256, 160)
+            .path_traced(settings)
+            .render_linear(&scene, &camera)
+    };
+    let exact = render(2048, false);
+    let (grainy, clean) = (render(16, false), render(16, true));
+    common::save(
+        "clean_shadow",
+        &Renderer::new(256, 160)
+            .path_traced(PathTracing::samples(16))
+            .render_pixels(&scene, &camera),
+    );
+    let (before, after) = (difference(&grainy, &exact), difference(&clean, &exact));
+    eprintln!("shadow: {before:.5} before, {after:.5} after");
+    assert!(after < before * 0.5, "{before} {after}");
+}
+
+#[test]
+fn a_shot_blurs_motion() {
+    let renderer = |samples| {
+        let settings = PathTracing {
+            denoise: false,
+            ..PathTracing::samples(samples)
+        };
+        Renderer::new(192, 128).path_traced(settings)
+    };
+    let pose = |index: usize, offset: f32| ball_on_paper((index as f32 - 2.0 + offset) * 0.4);
+    let exact = renderer(2048).render_motion_blur_linear(16, |offset| pose(2, offset));
+    let still = renderer(2048).render_linear(&pose(2, 0.0).0, &pose(2, 0.0).1);
+    let shot = TracedShot::new(renderer(256), 0..5);
+    let found = shot.render_motion_blur_linear(2, 16, pose);
+    let (blurred, sharp) = (difference(&found, &exact), difference(&still, &exact));
+    eprintln!("motion: {blurred:.5}, without blur {sharp:.5}");
+    assert!(blurred < sharp * 0.4, "{blurred} {sharp}");
 }

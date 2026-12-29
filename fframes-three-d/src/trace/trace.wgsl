@@ -10,7 +10,8 @@ struct Uniforms {
     shift: vec2f, size: vec2u,
     // First sample, number of samples, seed, bounces.
     run: vec4u,
-    // Bits: 1 orthographic, 2 sky is sampled, 4 blended surfaces exist, 8 a surface is culled.
+    // Bits: 1 orthographic, 2 sky is sampled, 4 blended surfaces exist, 8 a surface is culled,
+    // 16 particles take light away, 32 particles are sampled.
     flags: u32,
     // 0 transparent, 1 color, 2 sky, 3 blurred sky.
     background: u32,
@@ -19,7 +20,17 @@ struct Uniforms {
     // The light of the horizon, and what the direction up adds. The panorama turns by `turn`.
     ambient: vec3f, turn: f32,
     ambient_up: vec3f, sky_intensity: f32,
-    sky_size: vec2u, blurred_offset: u32, pad: u32,
+    sky_size: vec2u, blurred_offset: u32,
+    // The number of vectors for each pixel of the output.
+    stride: u32,
+    // 0 none, 1 linear, 2 squared.
+    fog_color: vec3f, fog: u32,
+    // Near, far and density, and how far behind its middle a particle is found.
+    fog_range: vec3f, reach: f32,
+    // The first triangle of the shadow catchers, and the number of particles.
+    solid: u32, particles: u32,
+    // The first sample, in `x`.
+    pad: vec2u,
 };
 
 struct Vertex { position: vec3f, u: f32, normal: vec3f, v: f32, color: vec4f };
@@ -39,10 +50,15 @@ struct Material {
     sheen: vec3f, sheen_roughness: f32,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
-const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u;
+const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u;
 
 struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f };
 struct Emitter { triangle: u32, area: f32, probability: f32, cumulative: f32 };
+struct Particle {
+    position: vec3f, size: f32,
+    color: vec3f, opacity: f32,
+    probability: f32, cumulative: f32, additive: u32, pad: u32,
+};
 struct Light {
     color: vec3f, kind: u32,
     position: vec3f, cutoff: f32,
@@ -66,8 +82,13 @@ struct Light {
 @group(0) @binding(11) var<storage, read> sky_cells: array<vec2f>;
 // The table of `albedo`, and after it that of `glass_albedo` in pairs.
 @group(0) @binding(12) var<storage, read> albedos: array<vec2f>;
-// Light and coverage, albedo, normal and the surface in the middle of each pixel.
+// Light and coverage, albedo, normal and the surface in the middle of each pixel. With shadow
+// catchers also what a full shadow adds, and the light on them with and without shadows.
 @group(0) @binding(13) var<storage, read_write> output: array<vec4f>;
+@group(0) @binding(14) var<storage, read> particles: array<Particle>;
+
+// Fog, particles and shadow catchers. Without them the shader is faster.
+override EFFECTS: bool = true;
 
 const PI = 3.14159265358979;
 const TAU = 6.28318530717959;
@@ -525,38 +546,62 @@ fn surface(p: Point, base: vec3f, entering: bool) -> Bsdf {
 struct Hit { t: f32, triangle: u32, w1: f32, w2: f32 };
 // naga writes invalid Metal code for a ray query that is declared in a loop, so all of them
 // are in functions of their own.
-fn nearest(origin: vec3f, direction: vec3f, start: f32, end: f32) -> Hit {
+const SURFACES = 1u; const PARTICLES = 2u; const CATCHERS = 4u;
+fn nearest_in(which: u32, origin: vec3f, direction: vec3f, start: f32, end: f32) -> Hit {
     var query: ray_query;
-    rayQueryInitialize(&query, scene, RayDesc(0u, 0xffu, start, end, origin, direction));
+    rayQueryInitialize(&query, scene, RayDesc(0u, which, start, end, origin, direction));
     while rayQueryProceed(&query) {}
     let hit = rayQueryGetCommittedIntersection(&query);
     if hit.kind == RAY_QUERY_INTERSECTION_NONE { return Hit(end, NONE, 0.0, 0.0); }
     return Hit(hit.t, hit.primitive_index, hit.barycentrics.x, hit.barycentrics.y);
 }
+fn nearest(origin: vec3f, direction: vec3f, start: f32, end: f32) -> Hit {
+    return nearest_in(SURFACES, origin, direction, start, end);
+}
 fn is_blocked(origin: vec3f, direction: vec3f, end: f32) -> bool {
     var query: ray_query;
-    rayQueryInitialize(&query, scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xffu, 0.0, end, origin, direction));
+    rayQueryInitialize(&query, scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, SURFACES, 0.0, end, origin, direction));
     while rayQueryProceed(&query) {}
     return rayQueryGetCommittedIntersection(&query).kind != RAY_QUERY_INTERSECTION_NONE;
 }
 fn beyond(t: f32) -> f32 { return t * 1.000002 + 1e-6; }
 
+fn is_culled(triangle: u32, direction: vec3f) -> bool {
+    let t = triangles[triangle];
+    let side = materials[t.w].side;
+    let a = vertices[t.x].position;
+    let n = cross(vertices[t.y].position - a, vertices[t.z].position - a);
+    return side != 2u && (dot(n, direction) < 0.0) != (side == 0u);
+}
+/// The shadow catcher that the camera sees on the ray.
+fn find_catcher(origin: vec3f, direction: vec3f, end: f32) -> Hit {
+    var start = 0.0;
+    for (var i = 0u; i < 64u; i++) {
+        var hit = nearest_in(CATCHERS, origin, direction, start, end);
+        if hit.triangle == NONE { break; }
+        hit.triangle += u.solid;
+        if !is_culled(hit.triangle, direction) { return hit; }
+        start = beyond(hit.t);
+    }
+    return Hit(end, NONE, 0.0, 0.0);
+}
 /// The nearest surface that a ray stops at.
 fn find(origin: vec3f, direction: vec3f, end: f32, camera_ray: bool) -> Hit {
     var hit = nearest(origin, direction, 0.0, end);
     if !camera_ray || (u.flags & 8u) == 0u { return hit; }
     for (var i = 0u; i < 256u && hit.triangle != NONE; i++) {
-        let t = triangles[hit.triangle];
-        let side = materials[t.w].side;
-        let a = vertices[t.x].position;
-        let n = cross(vertices[t.y].position - a, vertices[t.z].position - a);
-        if side == 2u || (dot(n, direction) < 0.0) == (side == 0u) { break; }
+        if !is_culled(hit.triangle, direction) { break; }
         hit = nearest(origin, direction, beyond(hit.t), end);
     }
     return hit;
 }
 /// The part of the light that gets through what lies on the ray.
 fn visibility(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
+    let light = through_surfaces(origin, direction, end);
+    if !EFFECTS || (u.flags & 16u) == 0u || all(light == vec3f(0.0)) { return light; }
+    return light * clearness(origin, direction, end);
+}
+fn through_surfaces(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
     if (u.flags & 4u) == 0u { return vec3f(select(1.0, 0.0, is_blocked(origin, direction, end))); }
     var light = vec3f(1.0); var start = 0.0;
     for (var i = 0u; i < 256u; i++) {
@@ -577,6 +622,66 @@ fn visibility(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
     }
     return light;
 }
+
+// ---- particles, `haze.rs`
+
+struct Met { index: u32, along: f32, past: f32, part: f32, exit: f32 };
+fn particle_glow(x: f32) -> f32 {
+    let falloff = 1.0 - clamp((x - 0.3) / 0.7, 0.0, 1.0);
+    return falloff * falloff;
+}
+/// The next particle whose middle the ray passes before `end`.
+fn next_particle(origin: vec3f, direction: vec3f, after: f32, end: f32) -> Met {
+    var start = after;
+    for (var i = 0u; i < 2048u; i++) {
+        let hit = nearest_in(PARTICLES, origin, direction, start, end + u.reach);
+        if hit.triangle == NONE { break; }
+        start = beyond(hit.t);
+        // The sides of an octahedron. The ray leaves through this one, or enters.
+        let side = select(vec3f(1.0), vec3f(-1.0), (vec3u(hit.triangle) & vec3u(1u, 2u, 4u)) != vec3u(0u));
+        if dot(side, direction) <= 0.0 { continue; }
+        let index = hit.triangle / 8u;
+        let p = particles[index];
+        let to = p.position - origin;
+        let along = dot(to, direction);
+        let past = length(to - direction * along);
+        let part = particle_glow(past / p.size);
+        if along > 0.0 && along < end && part > 0.0 { return Met(index, along, past, part, start); }
+    }
+    return Met(NONE, 0.0, 0.0, 0.0, 0.0);
+}
+fn particle_density(p: Particle, along: f32, past: f32) -> f32 {
+    let distance2 = along * along + past * past;
+    let distance = sqrt(distance2);
+    if along <= 1e-6 * distance || distance * past > p.size * along { return 0.0; }
+    let far = distance2 / along;
+    return p.probability / (PI * p.size * p.size) * far * far / (along / distance);
+}
+/// The light of the particles before `end`, and what gets through them.
+fn haze(origin: vec3f, direction: vec3f, end: f32, travelled: f32, density: f32) -> vec4f {
+    var light = vec3f(0.0); var clear = 1.0; var start = 0.0;
+    for (var i = 0u; i < 1024u; i++) {
+        let met = next_particle(origin, direction, start, end);
+        if met.index == NONE { break; }
+        start = met.exit;
+        let p = particles[met.index];
+        light += p.color * (met.part * clear
+            * mis(density, particle_density(p, met.along + travelled, met.past)));
+        if p.additive == 0u { clear *= 1.0 - met.part * p.opacity; }
+    }
+    return vec4f(light, clear);
+}
+fn clearness(origin: vec3f, direction: vec3f, end: f32) -> f32 {
+    var clear = 1.0; var start = 0.0;
+    for (var i = 0u; i < 1024u; i++) {
+        let met = next_particle(origin, direction, start, end);
+        if met.index == NONE { break; }
+        start = met.exit;
+        let p = particles[met.index];
+        if p.additive == 0u { clear *= 1.0 - met.part * p.opacity; }
+    }
+    return clear;
+}
 /// Moves a point off its surface to the side that `direction` goes.
 fn offset_point(p: vec3f, face: vec3f, direction: vec3f) -> vec3f {
     let n = select(face, -face, dot(face, direction) < 0.0);
@@ -589,7 +694,10 @@ fn offset_point(p: vec3f, face: vec3f, direction: vec3f) -> vec3f {
 
 struct Frame { t: vec3f, b: vec3f, n: vec3f, face: vec3f, wo: vec3f, bsdf: Bsdf };
 fn to_local(f: Frame, v: vec3f) -> vec3f { return vec3f(dot(v, f.t), dot(v, f.b), dot(v, f.n)); }
+// A shadow catcher takes light as white paper does.
+var<private> is_paper: bool;
 fn scatter_world(f: Frame, wi: vec3f) -> Scattered {
+    if EFFECTS && is_paper { return Scattered(vec3f(max(dot(f.face, wi), 0.0) / PI), 0.0); }
     let local = to_local(f, wi);
     if dot(wi, f.face) * local.z <= 0.0 { return Scattered(vec3f(0.0), 0.0); }
     return scatter(f.bsdf, f.wo, local);
@@ -627,13 +735,14 @@ fn lamp_density(lamp: Lamp) -> f32 {
     if lamp.height <= 0.0 { return CERTAIN; }
     return 1.0 / (TAU * lamp.height);
 }
-fn met_lamps(origin: vec3f, direction: vec3f, end: f32, density: f32) -> vec3f {
+fn met_lamps(origin: vec3f, direction: vec3f, travelled: f32, end: f32, density: f32) -> vec3f {
     var sum = vec3f(0.0);
     for (var i = 0u; i < u.lights; i++) {
         if lights[i].size <= 0.0 { continue; }
         let lamp = view_lamp(lights[i], origin);
         let away = direction - lamp.direction;
-        if lamp.distance <= end && lamp.height > 0.0 && dot(away, away) < 2.0 * lamp.height {
+        let near_end = lamp.distance >= 1e30 || lamp.distance > travelled;
+        if near_end && lamp.distance <= travelled + end && lamp.height > 0.0 && dot(away, away) < 2.0 * lamp.height {
             let p = lamp_density(lamp);
             sum += lamp.color * (p * mis(density, p));
         }
@@ -644,8 +753,11 @@ fn lit(origin: vec3f, f: Frame, direction: vec3f, distance: f32, shadows: bool) 
     if !shadows { return vec3f(1.0); }
     return visibility(offset_point(origin, f.face, direction), direction, distance);
 }
+// The light of `direct` without anything in the way.
+var<private> open_light: vec3f;
 fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
     var sum = vec3f(0.0);
+    open_light = vec3f(0.0);
     for (var i = 0u; i < u.lights; i++) {
         let lamp = view_lamp(lights[i], p.position);
         let axes = basis(lamp.direction);
@@ -653,6 +765,7 @@ fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
         let direction = axes.t * d.x + axes.b * d.y + lamp.direction * d.z;
         let s = scatter_world(f, direction);
         let c = s.f * lamp.color * mis(lamp_density(lamp), s.density);
+        if EFFECTS { open_light += c; }
         if any(c != vec3f(0.0)) { sum += c * lit(p.position, f, direction, lamp.distance, shadows); }
     }
     if u.emitters > 0u {
@@ -676,8 +789,36 @@ fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
             let s = scatter_world(f, direction);
             let light = s.f * emitted(target_point, base.xyz, direction)
                 * (base.w * mis(density, s.density) / density);
+            if EFFECTS { open_light += light; }
             if any(light != vec3f(0.0)) {
                 sum += light * lit(p.position, f, direction, distance * (1.0 - 1e-3), shadows);
+            }
+        }
+    }
+    if EFFECTS && (u.flags & 32u) != 0u {
+        let r = random(); let q = random2();
+        var low = 0u; var high = u.particles - 1u;
+        while low < high {
+            let middle = (low + high) / 2u;
+            if particles[middle].cumulative <= r { low = middle + 1u; } else { high = middle; }
+        }
+        let e = particles[low];
+        let to = e.position - p.position;
+        let distance = length(to);
+        if distance >= 1e-6 {
+            let axes = basis(to / distance);
+            let radius = sqrt(q.x) * e.size;
+            let direction = normalize(to + (axes.t * cos(q.y * TAU) + axes.b * sin(q.y * TAU)) * radius);
+            let along = dot(to, direction);
+            let past = length(to - direction * along);
+            let density = particle_density(e, along, past);
+            if density > 0.0 {
+                let s = scatter_world(f, direction);
+                let light = s.f * e.color * (particle_glow(past / e.size) * mis(density, s.density) / density);
+                open_light += light;
+                if any(light != vec3f(0.0)) {
+                    sum += light * lit(p.position, f, direction, along * (1.0 - 1e-3), shadows);
+                }
             }
         }
     }
@@ -686,6 +827,7 @@ fn direct(p: Point, f: Frame, shadows: bool, env_intensity: f32) -> vec3f {
         let s = scatter_world(f, d.xyz);
         if d.w > 0.0 && any(s.f != vec3f(0.0)) {
             let light = s.f * sky(d.xyz) * (env_intensity * mis(d.w, s.density) / d.w);
+            if EFFECTS { open_light += light; }
             sum += light * lit(p.position, f, d.xyz, 1e30, shadows);
         }
     }
@@ -759,6 +901,37 @@ fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
 var<private> guide_albedo: vec3f;
 var<private> guide_normal: vec3f;
 
+// The shadow that a path met: what it adds to the picture when no light is left, and the light on
+// the catcher with and without what is in the way.
+var<private> shade: vec4f;
+var<private> caught: vec2f;
+fn catch_shadow(hit: Hit, direction: vec3f) {
+    let p = point_at(hit.triangle, hit.w1, hit.w2);
+    var f: Frame;
+    f.face = select(p.face, -p.face, dot(p.face, direction) > 0.0);
+    is_paper = true;
+    var shadowed = direct(p, f, true, 1.0);
+    is_paper = false;
+    if (u.flags & 2u) == 0u {
+        let axes = basis(f.face);
+        let d = cosine(random2());
+        let toward = axes.t * d.x + axes.b * d.y + f.face * d.z;
+        let light = sky(toward);
+        if any(light != vec3f(0.0)) {
+            open_light += light;
+            shadowed += light * visibility(offset_point(p.position, f.face, toward), toward, 1e30);
+        }
+    }
+    caught = vec2f(dot(shadowed, vec3f(1.0)), dot(open_light, vec3f(1.0)));
+}
+fn fog_at(distance: f32) -> f32 {
+    switch u.fog {
+        case 1u: { return clamp((distance - u.fog_range.x) / max(u.fog_range.y - u.fog_range.x, 1e-6), 0.0, 1.0); }
+        case 2u: { let x = u.fog_range.z * distance; return 1.0 - exp(-x * x); }
+        default: { return 0.0; }
+    }
+}
+
 fn unit(c: vec3f) -> vec3f { return clamp(c, vec3f(0.0), vec3f(1.0)); }
 
 fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
@@ -768,12 +941,36 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     var bounce = 0u; var passed = 0u;
     var guided = false; var mirrors = vec3f(1.0);
     guide_albedo = vec3f(0.0); guide_normal = vec3f(0.0);
+    var open = 1.0; var travelled = 0.0; var start = origin;
+    var before = vec4f(0.0); var catch_opacity = -1.0;
+    is_paper = false; shade = vec4f(0.0); caught = vec2f(0.0);
     loop {
         if passed == 0u || bounce > 0u { rng_dimension = (bounce + 1u) << 16u; }
         let camera_ray = bounce == 0u;
         let hit = find(origin, direction, end, camera_ray);
+        var catcher = Hit(hit.t, NONE, 0.0, 0.0);
+        if EFFECTS && camera_ray && catch_opacity < 0.0 && u.solid != NONE {
+            catcher = find_catcher(origin, direction, hit.t);
+        }
+        if EFFECTS && u.particles > 0u {
+            let h = haze(origin, direction, catcher.t, travelled, density);
+            light += limited(throughput * h.xyz, bounce);
+            throughput *= h.w;
+            if camera_ray { coverage += open * (1.0 - h.w); open *= h.w; }
+        }
+        if EFFECTS && catcher.triangle != NONE {
+            before = vec4f(light, coverage);
+            catch_shadow(catcher, direction);
+            let p = point_at(catcher.triangle, catcher.w1, catcher.w2);
+            catch_opacity = clamp(materials[p.material].color.w, 0.0, 1.0);
+            origin = offset_point(p.position, p.face, direction);
+            end -= catcher.t;
+            travelled += catcher.t;
+            passed++;
+            continue;
+        }
         if !camera_ray {
-            light += limited(throughput * met_lamps(origin, direction, hit.t, density), bounce);
+            light += limited(throughput * met_lamps(start, direction, travelled, hit.t, density), bounce);
         }
         if hit.triangle == NONE {
             if !guided {
@@ -782,7 +979,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             }
             if camera_ray {
                 let b = background(direction);
-                light += throughput * b.xyz; coverage += b.w;
+                light += throughput * b.xyz; coverage += open * b.w;
             } else {
                 let weight = mis(density, sky_density(direction));
                 light += limited(throughput * sky(direction) * (env_intensity * weight), bounce);
@@ -798,14 +995,17 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             throughput *= exp(-m.absorption.xyz * hit.t);
         }
         let glow = emitted(p, base.xyz, direction);
+        let far = travelled + hit.t;
+        var fog = 0.0;
+        if EFFECTS && camera_ray && (m.bits & FOG) != 0u { fog = fog_at(distance(p.position, u.origin)); }
         if any(glow != vec3f(0.0)) {
             var other = 0.0;
             let index = emitter_of[hit.triangle];
             if index != NONE {
                 let e = emitters[index];
-                other = e.probability / e.area * hit.t * hit.t / max(abs(dot(p.face, direction)), 1e-6);
+                other = e.probability / e.area * far * far / max(abs(dot(p.face, direction)), 1e-6);
             }
-            light += limited(throughput * glow * (base.w * mis(density, other)), bounce);
+            light += limited(throughput * glow * (base.w * (1.0 - fog) * mis(density, other)), bounce);
         }
         var passes = (m.bits & ADDITIVE) != 0u;
         if !passes && (m.bits & BLENDED) != 0u { passes = random() >= base.w; }
@@ -817,11 +1017,14 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             passed++;
             origin = offset_point(p.position, p.face, direction);
             end -= hit.t;
+            travelled = far;
             continue;
         }
-        if camera_ray { coverage = 1.0; }
+        if camera_ray { coverage += open; }
+        let mist = u.fog_color * fog;
+        if fog > 0.0 { light += throughput * mist; throughput *= 1.0 - fog; }
         if m.shading != 0u {
-            if !guided { guide_albedo = mirrors * unit(base.xyz + glow); }
+            if !guided { guide_albedo = mirrors * unit((base.xyz + glow) * (1.0 - fog) + mist); }
             if m.shading == 2u { light += throughput * (p.normal * 0.5 + 0.5); }
             break;
         }
@@ -832,7 +1035,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         if dot(f.n, view) <= 1e-3 { f.n = f.face; }
         f.bsdf = surface(p, base.xyz, entering);
         if !guided {
-            mirrors *= unit(f.bsdf.base + glow);
+            mirrors *= unit((f.bsdf.base + glow) * (1.0 - fog) + mist);
             guide_albedo = mirrors; guide_normal = f.n;
             guided = max(f.bsdf.metalness, f.bsdf.transmission) <= 0.9 || f.bsdf.alpha >= 0.01;
         }
@@ -874,6 +1077,12 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         origin = offset_point(p.position, f.face, next);
         direction = next;
         end = 1e30;
+        travelled = 0.0; start = origin;
+    }
+    if EFFECTS && catch_opacity >= 0.0 {
+        let under = vec4f(light, coverage) - before;
+        shade = vec4f(-under.xyz, 1.0 - before.w - under.w) * catch_opacity;
+        if !is_finite(shade) { shade = vec4f(0.0); caught = vec2f(0.0); }
     }
     return vec4f(light, coverage);
 }
@@ -888,6 +1097,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.size.x || id.y >= u.size.y { return; }
     let index = id.y * u.size.x + id.x;
     var sum = vec4f(0.0); var albedo_sum = vec3f(0.0); var normal_sum = vec3f(0.0);
+    var shade_sum = vec4f(0.0); var caught_sum = vec2f(0.0);
     for (var i = 0u; i < u.run.y; i++) {
         rng_pixel = hash(index ^ hash(u.run.z));
         rng_sample = u.run.x + i;
@@ -912,11 +1122,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let light = radiance(origin + direction * (u.near * stretch), direction, (u.far - u.near) * stretch);
         if is_finite(light) { sum += light; }
         albedo_sum += guide_albedo; normal_sum += guide_normal;
+        if EFFECTS { shade_sum += shade; caught_sum += caught; }
     }
-    output[index * 4u] += sum;
-    output[index * 4u + 1u] += vec4f(albedo_sum, 0.0);
-    output[index * 4u + 2u] += vec4f(normal_sum, 0.0);
-    if u.run.x == 0u {
+    let at = index * u.stride;
+    output[at] += sum;
+    output[at + 1u] += vec4f(albedo_sum, 0.0);
+    output[at + 2u] += vec4f(normal_sum, 0.0);
+    if u.stride > 4u {
+        output[at + 4u] += shade_sum;
+        output[at + 5u] += vec4f(caught_sum, 0.0, 0.0);
+    }
+    if u.run.x == u.pad.x {
         let p = (vec2f(id.xy) + 0.5) / vec2f(u.size) * 2.0 - 1.0 - vec2f(u.shift.x, -u.shift.y);
         let across = u.right * p.x - u.up * p.y;
         let straight = (u.flags & 1u) != 0u;
@@ -924,8 +1140,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let toward = select(u.forward + across, u.forward, straight);
         let stretch = length(toward) / dot(toward, u.forward);
         let direction = normalize(toward);
-        let hit = find(origin + direction * (u.near * stretch), direction, (u.far - u.near) * stretch, true);
-        output[index * 4u + 3u] = vec4f(bitcast<f32>(hit.triangle & 0x3fffffffu), hit.w1, hit.w2,
+        let eye = origin + direction * (u.near * stretch);
+        var hit = find(eye, direction, (u.far - u.near) * stretch, true);
+        if EFFECTS && u.solid != NONE {
+            let catcher = find_catcher(eye, direction, hit.t);
+            if catcher.triangle != NONE { hit = catcher; }
+        }
+        output[at + 3u] = vec4f(bitcast<f32>(hit.triangle & 0x3fffffffu), hit.w1, hit.w2,
             select(hit.t, -1.0, hit.triangle == NONE));
     }
 }

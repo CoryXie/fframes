@@ -1,6 +1,7 @@
 //! The path tracer on GPUs with ray tracing hardware, through the ray queries of wgpu.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use wgpu::util::DeviceExt;
 use super::{Lens, PathTracing, Traced, Tracer, bsdf, film, sky};
 use crate::render::prepare::LightKind;
 use crate::scene::Background;
-use crate::{Blending, Camera, Scene, Shading, Side, Texture};
+use crate::{Blending, Camera, Fog, Scene, Shading, Side, Texture};
 
 const NONE: u32 = u32::MAX;
 /// Longer work on the GPU can stop the screen, or be stopped by the system.
@@ -38,6 +39,27 @@ struct Uniforms {
     ambient_up: [f32; 4],
     sky_size: [u32; 2],
     blurred_offset: u32,
+    stride: u32,
+    fog_color: [f32; 3],
+    fog: u32,
+    fog_range: [f32; 3],
+    reach: f32,
+    solid: u32,
+    particles: u32,
+    first_sample: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Particle {
+    position: [f32; 3],
+    size: f32,
+    color: [f32; 3],
+    opacity: f32,
+    probability: f32,
+    cumulative: f32,
+    additive: u32,
     pad: u32,
 }
 
@@ -106,7 +128,8 @@ struct Light {
 struct Device {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
+    /// Without and with fog, particles and shadow catchers.
+    pipelines: [wgpu::ComputePipeline; 2],
     albedos: wgpu::Buffer,
 }
 
@@ -137,15 +160,21 @@ pub(crate) fn render(
     width: usize,
     height: usize,
     settings: &PathTracing,
-    seed: u32,
+    samples: Range<u32>,
 ) -> Option<Traced> {
     let device = device()?;
     // The scene is prepared outside the lock, while another frame may use the GPU.
-    let tracer = Tracer::without_bvh(scene, settings);
+    let tracer = Tracer::without_bvh(scene, camera, settings);
     let data = SceneData::new(&tracer);
     let lens = Lens::new(camera, width, height);
     let device = device.lock().unwrap_or_else(PoisonError::into_inner);
-    match device.trace(&tracer, &data, &lens, (width as u32, height as u32), seed) {
+    match device.trace(
+        &tracer,
+        &data,
+        &lens,
+        (width as u32, height as u32),
+        samples,
+    ) {
         Ok(mut traced) => {
             (traced.positions, traced.triangles) = tracer.into_triangles();
             Some(traced)
@@ -167,6 +196,11 @@ struct SceneData {
     texels: Vec<[u8; 4]>,
     emitters: Vec<Emitter>,
     lights: Vec<Light>,
+    particles: Vec<Particle>,
+    /// The triangles that find the particles.
+    shells: Vec<[f32; 3]>,
+    /// The number of triangles before those of the shadow catchers.
+    solid: usize,
     sky_texels: Vec<[f32; 4]>,
     sky_size: [u32; 2],
     blurred_offset: u32,
@@ -212,6 +246,7 @@ impl SceneData {
                     draw.cast_shadow,
                     draw.receive_shadow,
                     pane,
+                    m.fog,
                 ];
                 let bits = (bits.iter().enumerate()).map(|(i, on)| u32::from(*on) << i);
                 Material {
@@ -260,6 +295,21 @@ impl SceneData {
             })
             .collect();
 
+        let haze = &tracer.haze;
+        let particles = (haze.items.iter())
+            .zip(haze.choice.table(haze.items.len()))
+            .map(|(p, chance)| Particle {
+                position: p.position.to_array(),
+                size: p.size,
+                color: p.color.to_array(),
+                opacity: p.opacity,
+                probability: chance.x,
+                cumulative: chance.y,
+                additive: u32::from(p.additive),
+                pad: 0,
+            })
+            .collect();
+
         let sky = &tracer.sky;
         let (sky_size, mut sky_texels) = sky.panorama().map_or(([0; 2], Vec::new()), |p| {
             let texels = p.2.iter().map(|c| c.extend(0.0).to_array()).collect();
@@ -300,6 +350,11 @@ impl SceneData {
             texels: images.texels,
             emitters,
             lights: tracer.lights.direct.iter().map(light).collect(),
+            particles,
+            shells: (tracer.haze.triangles().iter().flatten())
+                .map(Vec3::to_array)
+                .collect(),
+            solid: tracer.solid,
             sky_texels,
             sky_size,
             blurred_offset,
@@ -414,13 +469,50 @@ impl Device {
             .map_err(|e| e.to_string())?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::include_wgsl!("trace.wgsl"));
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("path tracer"),
-            layout: None,
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+        // Both take the same buffers, also those that one of them does not read.
+        let entries: Vec<_> = (0..15)
+            .map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: match binding {
+                    0 => wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                    _ => wgpu::BindingType::Buffer {
+                        ty: match binding {
+                            1 => wgpu::BufferBindingType::Uniform,
+                            _ => wgpu::BufferBindingType::Storage {
+                                read_only: binding != 13,
+                            },
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                },
+                count: None,
+            })
+            .collect();
+        let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &entries,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&group)],
+            immediate_size: 0,
+        });
+        let pipelines = [0.0, 1.0].map(|effects| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("path tracer"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("EFFECTS", effects)],
+                    ..Default::default()
+                },
+                cache: None,
+            })
         });
         if let Some(error) = scope.pop().await {
             return Err(error.to_string());
@@ -437,7 +529,7 @@ impl Device {
         Ok(Self {
             device,
             queue,
-            pipeline,
+            pipelines,
             albedos,
         })
     }
@@ -466,57 +558,77 @@ impl Device {
         &self,
         vertices: &wgpu::Buffer,
         indices: &wgpu::Buffer,
+        shells: &wgpu::Buffer,
         data: &SceneData,
     ) -> wgpu::Tlas {
         let fast = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
         let build = wgpu::AccelerationStructureUpdateMode::Build;
         let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: None,
-            max_instances: 1,
+            max_instances: 3,
             flags: fast,
             update_mode: build,
         });
+        // Each kind has a bit of its own, so that a ray can look for one of them.
+        let solid = data.solid as u32 * 3;
+        let surfaces = |range: Range<u32>| (vertices, data.vertices.len(), Some(indices), range);
+        let parts = [
+            surfaces(0..solid),
+            (shells, data.shells.len(), None, 0..data.shells.len() as u32),
+            surfaces(solid..data.indices.len() as u32),
+        ];
+        let parts: Vec<_> = (parts.into_iter().enumerate())
+            .filter(|(_, (.., range))| !range.is_empty())
+            .map(|(i, (vertices, count, indices, range))| {
+                let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+                    vertex_format: wgpu::VertexFormat::Float32x3,
+                    vertex_count: count as u32,
+                    index_format: indices.map(|_| wgpu::IndexFormat::Uint32),
+                    index_count: indices.map(|_| range.len() as u32),
+                    flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+                };
+                let blas = self.device.create_blas(
+                    &wgpu::CreateBlasDescriptor {
+                        label: None,
+                        flags: fast,
+                        update_mode: build,
+                    },
+                    wgpu::BlasGeometrySizeDescriptors::Triangles {
+                        descriptors: vec![size.clone()],
+                    },
+                );
+                let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                tlas[i] = Some(wgpu::TlasInstance::new(&blas, identity, 0, 1 << i));
+                (blas, size, vertices, indices, range.start)
+            })
+            .collect();
+        let entries: Vec<_> = (parts.iter())
+            .map(|(blas, size, vertices, indices, first)| {
+                let stride = if indices.is_some() {
+                    size_of::<Vertex>()
+                } else {
+                    size_of::<[f32; 3]>()
+                };
+                let geometry = wgpu::BlasTriangleGeometry {
+                    size,
+                    vertex_buffer: vertices,
+                    first_vertex: 0,
+                    vertex_stride: stride as u64,
+                    index_buffer: *indices,
+                    first_index: indices.map(|_| *first),
+                    transform_buffer: None,
+                    transform_buffer_offset: None,
+                };
+                wgpu::BlasBuildEntry {
+                    blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![geometry]),
+                }
+            })
+            .collect();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        if data.indices.is_empty() {
-            encoder.build_acceleration_structures([], [&tlas]);
-        } else {
-            let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: data.vertices.len() as u32,
-                index_format: Some(wgpu::IndexFormat::Uint32),
-                index_count: Some(data.indices.len() as u32),
-                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-            };
-            let blas = self.device.create_blas(
-                &wgpu::CreateBlasDescriptor {
-                    label: None,
-                    flags: fast,
-                    update_mode: build,
-                },
-                wgpu::BlasGeometrySizeDescriptors::Triangles {
-                    descriptors: vec![size.clone()],
-                },
-            );
-            let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-            tlas[0] = Some(wgpu::TlasInstance::new(&blas, identity, 0, 0xff));
-            let geometry = wgpu::BlasTriangleGeometry {
-                size: &size,
-                vertex_buffer: vertices,
-                first_vertex: 0,
-                vertex_stride: size_of::<Vertex>() as u64,
-                index_buffer: Some(indices),
-                first_index: Some(0),
-                transform_buffer: None,
-                transform_buffer_offset: None,
-            };
-            let entry = wgpu::BlasBuildEntry {
-                blas: &blas,
-                geometry: wgpu::BlasGeometries::TriangleGeometries(vec![geometry]),
-            };
-            encoder.build_acceleration_structures([&entry], [&tlas]);
-        }
+        encoder.build_acceleration_structures(&entries, [&tlas]);
         self.queue.submit([encoder.finish()]);
         tlas
     }
@@ -527,15 +639,18 @@ impl Device {
         data: &SceneData,
         lens: &Lens,
         (width, height): (u32, u32),
-        seed: u32,
+        range: Range<u32>,
     ) -> Result<Traced, String> {
         use wgpu::BufferUsages as Usage;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let vertices = self.buffer(&data.vertices, Usage::BLAS_INPUT);
         let indices = self.buffer(&data.indices, Usage::BLAS_INPUT);
-        let structure = self.structure(&vertices, &indices, data);
-        let size = u64::from(width) * u64::from(height) * 64;
+        let shells = self.buffer(&data.shells, Usage::BLAS_INPUT);
+        let structure = self.structure(&vertices, &indices, &shells, data);
+        let catches = data.solid < data.triangles.len();
+        let stride = if catches { 6 } else { 4 };
+        let size = u64::from(width) * u64::from(height) * 16 * stride as u64;
         let output = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light"),
             size,
@@ -575,24 +690,29 @@ impl Device {
         entries.extend(buffers.iter().map(wgpu::Buffer::as_entire_binding));
         entries.push(self.albedos.as_entire_binding());
         entries.push(output.as_entire_binding());
+        let particles = self.buffer(&data.particles, none);
+        entries.push(particles.as_entire_binding());
         let entries: Vec<_> = (entries.into_iter().enumerate())
             .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
                 resource,
             })
             .collect();
+        let effects = tracer.fog.is_some() || !data.particles.is_empty() || catches;
+        let pipeline = &self.pipelines[usize::from(effects)];
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.pipeline.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
 
-        let samples = tracer.settings.samples.max(1);
-        let (mut done, mut batch) = (0, 1);
-        while done < samples {
-            let count = batch.min(samples - done);
-            let run = [done, count, seed, tracer.settings.bounces];
-            let values = uniform_values(tracer, data, lens, [width, height], run);
+        let samples = range.len();
+        let (mut done, mut batch) = (range.start, 1);
+        while done < range.end {
+            let count = batch.min(range.end - done);
+            let run = [done, count, tracer.settings.seed, tracer.settings.bounces];
+            let mut values = uniform_values(tracer, data, lens, [width, height], run);
+            (values.first_sample, values.stride) = (range.start, stride as u32);
             self.queue
                 .write_buffer(&uniforms, 0, bytemuck::bytes_of(&values));
             let start = Instant::now();
@@ -601,7 +721,7 @@ impl Device {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
             }
@@ -638,13 +758,15 @@ impl Device {
             .slice(..)
             .get_mapped_range()
             .map_err(|e| e.to_string())?;
-        let pixels: &[[[f32; 4]; 4]] = bytemuck::cast_slice(&view);
-        let plane = |k: usize| {
-            (pixels.par_iter())
+        let values: &[[f32; 4]] = bytemuck::cast_slice(&view);
+        let pixels = values.par_chunks_exact(stride);
+        let plane = |k: usize| -> Vec<Vec4> {
+            (pixels.clone())
                 .map(|p| Vec4::from_array(p[k]) / samples as f32)
                 .collect()
         };
-        let hits = (pixels.par_iter())
+        let shadow = |k: usize| if catches { plane(k) } else { Vec::new() };
+        let hits = (pixels.clone())
             .map(|p| {
                 let [triangle, x, y, distance] = p[3];
                 if distance < 0.0 {
@@ -659,6 +781,8 @@ impl Device {
             .collect();
         Ok(Traced {
             light: plane(0),
+            shade: shadow(4),
+            caught: shadow(5),
             albedo: plane(1),
             normal: plane(2),
             hits,
@@ -686,7 +810,14 @@ fn uniform_values(
         tracer.sky.is_sampled(),
         data.blends,
         data.culls,
+        tracer.haze.dims,
+        !tracer.haze.choice.is_empty(),
     ];
+    let (fog, near, far, density) = match tracer.fog {
+        None => (0, 0.0, 0.0, 0.0),
+        Some(Fog::Linear { near, far, .. }) => (1, near, far, 0.0),
+        Some(Fog::Exp2 { density, .. }) => (2, 0.0, 0.0, density),
+    };
     let (intensity, turn) = tracer.sky.placement();
     let (ambient, ambient_up) = tracer.sky.ambient;
     Uniforms {
@@ -709,6 +840,18 @@ fn uniform_values(
         ambient_up: ambient_up.extend(intensity).to_array(),
         sky_size: data.sky_size,
         blurred_offset: data.blurred_offset,
+        stride: 4,
+        fog_color: tracer.fog.map_or(Vec3::ZERO, |f| f.color().0).to_array(),
+        fog,
+        fog_range: [near, far, density],
+        reach: tracer.haze.reach,
+        solid: if data.solid < data.triangles.len() {
+            data.solid as u32
+        } else {
+            NONE
+        },
+        particles: data.particles.len() as u32,
+        first_sample: 0,
         pad: 0,
     }
 }

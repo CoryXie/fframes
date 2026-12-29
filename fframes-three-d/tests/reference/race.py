@@ -1,6 +1,6 @@
 """The time and the grain of Cycles for the `speed` benchmark of tests/cycles.rs.
 
-    blender -b --factory-startup --python-exit-code 1 -P tests/reference/race.py -- DIR
+    blender -b --factory-startup --python-exit-code 1 -P tests/reference/race.py -- DIR [SCENE ...]
 
 DIR is the directory of the `export` test, see cycles.py.
 """
@@ -13,7 +13,7 @@ import sys
 import numpy as np
 
 here = os.path.dirname(os.path.abspath(__file__))
-folder = sys.argv[sys.argv.index("--") + 1]
+folder, *names = sys.argv[sys.argv.index("--") + 1 :]
 # The functions of cycles.py, without its scenes.
 sys.argv[sys.argv.index("--") + 1 :] = [here]
 cycles = runpy.run_path(os.path.join(here, "cycles.py"))
@@ -36,7 +36,7 @@ def run(name, size, samples, seed, denoise=False):
     return render(scene, spec)
 
 
-for name in ("room", "studio", "sunlight", "bulbs"):
+for name in names or ("room", "studio", "sunlight", "bulbs"):
     run(name, LARGE, 1, 0, True)
     exact, _ = run(name, SMALL, 4096, 2)
     for denoise, what in ((False, "grain"), (True, "denoised")):

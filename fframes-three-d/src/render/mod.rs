@@ -261,7 +261,7 @@ impl Renderer {
             width: self.width,
             height: self.height,
             rgba: self
-                .render_hdr(scene, camera, 0)
+                .render_hdr(scene, camera)
                 .into_iter()
                 .map(|p| p.to_array())
                 .collect(),
@@ -278,6 +278,9 @@ impl Renderer {
     /// ```rust,ignore
     /// let image = renderer.render_motion_blur(4, |offset| self.build(t + offset / 60.0));
     /// ```
+    ///
+    /// Path tracing shares its samples between the moments, so 16 of them
+    /// take about 1.5 times as long as one.
     pub fn render_motion_blur(
         &self,
         samples: usize,
@@ -297,6 +300,26 @@ impl Renderer {
         let moments: Vec<(Scene, Camera)> = shutter_offsets(samples).map(moment).collect();
         let moments: Vec<(&Scene, &Camera)> = moments.iter().map(|(s, c)| (s, c)).collect();
         self.pixels(&moments)
+    }
+
+    /// [`Renderer::render_motion_blur`] into the light before exposure, bloom and tone mapping,
+    /// see [`Renderer::render_linear`].
+    pub fn render_motion_blur_linear(
+        &self,
+        samples: usize,
+        moment: impl FnMut(f32) -> (Scene, Camera),
+    ) -> LinearPixels {
+        let moments: Vec<(Scene, Camera)> = shutter_offsets(samples).map(moment).collect();
+        let moments: Vec<(&Scene, &Camera)> = moments.iter().map(|(s, c)| (s, c)).collect();
+        LinearPixels {
+            width: self.width,
+            height: self.height,
+            rgba: self
+                .cpu_light(&moments)
+                .into_iter()
+                .map(|p| p.to_array())
+                .collect(),
+        }
     }
 
     /// The average of the moments as an image. It stays on the GPU when the backend shares
@@ -327,10 +350,18 @@ impl Renderer {
     /// The average of the moments as pixels of the CPU rasterizer. The moments render at
     /// the same time.
     fn cpu_pixels(&self, moments: &[(&Scene, &Camera)]) -> Pixels {
+        self.finish(self.cpu_light(moments))
+    }
+
+    /// The average of the moments before bloom and tone mapping.
+    fn cpu_light(&self, moments: &[(&Scene, &Camera)]) -> Vec<Vec4> {
+        if let Some(settings) = &self.path_tracing {
+            let size = (self.width as usize, self.height as usize);
+            return crate::trace::render(moments, size, settings, self.gpu);
+        }
         let mut hdr = moments
             .par_iter()
-            .enumerate()
-            .map(|(i, (scene, camera))| self.render_hdr(scene, camera, i as u32))
+            .map(|(scene, camera)| self.render_hdr(scene, camera))
             .collect::<Vec<_>>()
             .into_iter()
             .reduce(|mut sum, hdr| {
@@ -344,7 +375,7 @@ impl Renderer {
                 *p *= scale;
             }
         }
-        self.finish(hdr)
+        hdr
     }
 
     /// Bloom and tone mapping.
@@ -360,12 +391,11 @@ impl Renderer {
         }
     }
 
-    /// Premultiplied linear HDR pixels, before bloom and tone mapping. `moment` counts the
-    /// images that motion blur averages.
-    fn render_hdr(&self, scene: &Scene, camera: &Camera, moment: u32) -> Vec<Vec4> {
+    /// Premultiplied linear HDR pixels, before bloom and tone mapping.
+    fn render_hdr(&self, scene: &Scene, camera: &Camera) -> Vec<Vec4> {
         let (width, height) = (self.width as usize, self.height as usize);
         if let Some(settings) = &self.path_tracing {
-            return crate::trace::render(scene, camera, width, height, settings, moment, self.gpu);
+            return crate::trace::render(&[(scene, camera)], (width, height), settings, self.gpu);
         }
         let (mut world, lights) = prepare::build_world(scene);
         let shadows: Vec<Option<ShadowMap>> = lights
@@ -446,7 +476,7 @@ impl Renderer {
 }
 
 /// The moments of a shutter that is centered on the frame, in `-0.5..0.5`.
-fn shutter_offsets(samples: usize) -> impl Iterator<Item = f32> {
+pub(crate) fn shutter_offsets(samples: usize) -> impl Iterator<Item = f32> {
     let samples = samples.max(1);
     (0..samples).map(move |i| (i as f32 + 0.5) / samples as f32 - 0.5)
 }

@@ -272,8 +272,96 @@ fn cloth() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Balls near and far from what is sharp, and one that moves while the shutter is open.
+fn lens() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(gray(1.0), PI * 0.3)));
+    let sun = Light::sun(gray(1.0), 3.0, vec3(-0.6, 1.0, 0.8));
+    scene.add(Node::light(sun.softness(0.1)));
+    let matte = |r, g, b| Material::standard(Rgb::linear(r, g, b)).specular(0.0);
+    let ball = || Geometry::sphere(0.35, 128, 64);
+    for (x, z, material) in [
+        (-0.9, 1.6, matte(0.7, 0.2, 0.1)),
+        (-0.35, 0.0, Material::metal(gray(0.8), 0.25)),
+        (0.9, -2.5, matte(0.15, 0.3, 0.7)),
+        (-1.6, -4.5, matte(0.7, 0.7, 0.1)),
+    ] {
+        scene.add(Node::mesh(ball(), material).at(x, 0.35, z));
+    }
+    let mover = Node::mesh(ball(), matte(0.2, 0.6, 0.25)).at(0.75, 0.6, 0.3);
+    scene.add(mover.named("mover"));
+    for x in -4..4 {
+        for z in -8..4 {
+            let color = if (x + z) % 2 == 0 { 0.6 } else { 0.1 };
+            let tile = Geometry::cuboid(0.8, 0.02, 0.8);
+            let tile = Node::mesh(tile, matte(color, color, color));
+            scene.add(tile.at(x as f32 * 0.8 + 0.4, -0.01, z as f32 * 0.8 + 0.4));
+        }
+    }
+    let camera = Camera::perspective(32.0)
+        .at(0.2, 1.2, 4.6)
+        .look_at(vec3(0.0, 0.3, 0.0))
+        .focus(4.6, 40.0);
+    (scene, camera)
+}
+/// How far the node with the name `mover` goes while the shutter is open.
+const MOTION: Vec3 = vec3(0.6, 0.25, 0.0);
+
+/// Glowing particles that light a floor and show in a mirror.
+fn sparks() -> (Scene, Camera) {
+    let mut scene = Scene::new();
+    let floor = Material::standard(gray(0.6)).specular(0.0);
+    let floor = Node::mesh(Geometry::cuboid(8.0, 0.02, 8.0), floor);
+    scene.add(floor.at(0.0, -0.01, 0.0));
+    let mirror = Node::mesh(
+        Geometry::sphere(0.5, 128, 64),
+        Material::metal(gray(0.9), 0.1),
+    );
+    scene.add(mirror.at(0.0, 0.5, 0.0));
+    let items = (0..24)
+        .map(|i| {
+            let i = i as f32;
+            let (sin, cos) = (i * 2.4).sin_cos();
+            let far = 0.8 + 0.05 * i;
+            let at = vec3(cos * far, 0.35 + 0.05 * ((i * 7.0) % 24.0), sin * far);
+            let warm = (i * 5.0) % 24.0 / 24.0;
+            let color = Rgb::linear(3.0, 1.0 + warm, 0.3 + 2.0 * warm);
+            Particle::new(at, 0.08 + 0.004 * i, color)
+        })
+        .collect();
+    scene.add(Node::particles(items, Blending::Additive));
+    let camera = Camera::perspective(32.0)
+        .at(0.0, 1.6, 4.6)
+        .look_at(vec3(0.0, 0.5, 0.0));
+    (scene, camera)
+}
+
+/// Dark things on white paper that is not there. Light that they reflect would confuse the
+/// comparison: Cycles puts it on the paper too.
+fn catcher() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Color(gray(1.0)));
+    scene.add(Node::light(Light::ambient(gray(1.0), PI * 0.4)));
+    let sun = Light::sun(gray(1.0), 2.0, vec3(-0.8, 1.0, 0.3));
+    scene.add(Node::light(sun.softness(0.15)));
+    scene.add(Node::light(Light::point(gray(1.0), 1.5, 0.0).softness(0.1)).at(1.2, 1.5, 0.8));
+    let paper = Node::mesh(Geometry::floor(12.0, 12.0), Material::shadow_catcher(1.0));
+    scene.add(paper);
+    let black = || Material::standard(gray(0.0)).specular(0.0);
+    let box_ = Geometry::cuboid(0.6, 0.8, 0.6);
+    scene.add(Node::mesh(box_, black()).at(-0.6, 0.4, 0.0).rotate_y(0.5));
+    let ring = Geometry::torus(0.35, 0.1, 64, 128);
+    scene.add(Node::mesh(ring, black()).at(0.6, 0.7, 0.0).rotate_x(0.6));
+    let camera = Camera::perspective(32.0)
+        .at(0.0, 1.9, 4.4)
+        .look_at(vec3(0.0, 0.3, 0.0));
+    (scene, camera)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 7] = [
+const SCENES: [(&str, Build); 10] = [
+    ("lens", lens),
+    ("sparks", sparks),
+    ("catcher", catcher),
     ("room", room),
     ("studio", studio),
     ("sunlight", sunlight),
@@ -331,6 +419,19 @@ fn errors(found: &[Vec3], expected: &[Vec3]) -> (f32, f32) {
     (whole.max_element(), each[each.len() * 95 / 100])
 }
 
+/// The number of moments that a scene needs, and the scene at an offset in the shutter time.
+fn shutter(scene: &Scene, camera: Camera) -> (usize, impl Fn(f32) -> (Scene, Camera)) {
+    let mover = scene.find("mover");
+    let moment = move |offset: f32| {
+        let mut scene = scene.clone();
+        if let Some(mover) = mover {
+            scene[mover].position += MOTION * offset;
+        }
+        (scene, camera)
+    };
+    (if mover.is_some() { 32 } else { 1 }, moment)
+}
+
 fn compare(name: &str) {
     let (scene, camera) = SCENES.iter().find(|s| s.0 == name).unwrap().1();
     // Debug builds are about 50 times slower. They only look for large mistakes.
@@ -355,14 +456,15 @@ fn compare(name: &str) {
     };
     let renderer = Renderer::new(WIDTH, HEIGHT).path_traced(settings);
     let start = std::time::Instant::now();
-    let image = renderer.render_linear(&scene, &camera);
+    let (moments, moment) = shutter(&scene, camera);
+    let image = renderer.render_motion_blur_linear(moments, &moment);
     let seconds = start.elapsed();
     common::save(
         &format!("traced_{name}"),
         &renderer
             .clone()
             .path_traced(PathTracing::samples(samples / 4))
-            .render_pixels(&scene, &camera),
+            .render_motion_blur_pixels(moments, &moment),
     );
     let (whole, most) = errors(&blocks(&image), &reference(name));
     let device = if renderer.uses_gpu() { "GPU" } else { "CPU" };
@@ -409,9 +511,10 @@ fn speed() {
                 ..PathTracing::samples(samples)
             };
             let start = std::time::Instant::now();
+            let (moments, moment) = shutter(&scene, camera);
             let image = Renderer::new(w, h)
                 .path_traced(settings)
-                .render_linear(&scene, &camera);
+                .render_motion_blur_linear(moments, moment);
             (image, start.elapsed())
         };
         let (large, small) = ((1920, 1080), (960, 540));
@@ -479,6 +582,21 @@ fn cloth_matches_cycles() {
 }
 
 #[test]
+fn lens_and_motion_blur_match_cycles() {
+    compare("lens");
+}
+
+#[test]
+fn sparks_match_cycles() {
+    compare("sparks");
+}
+
+#[test]
+fn shadow_catchers_match_cycles() {
+    compare("catcher");
+}
+
+#[test]
 fn glass_matches_cycles() {
     compare("glass");
 }
@@ -500,6 +618,7 @@ fn export() {
     for (name, build) in SCENES {
         let (scene, camera) = build();
         let (mut meshes, mut lights) = (Vec::new(), Vec::new());
+        let mut particles = Vec::new();
         let mut ambient = Vec3::ZERO;
         for (_, node) in scene.nodes() {
             let m = node.local_matrix();
@@ -513,7 +632,9 @@ fn export() {
                     let s = &mesh.material;
                     let emissive = s.emissive.0 * s.emissive_intensity;
                     meshes.push(format!(
-                        r#"{{"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"transmission":{},"ior":{},"absorption":{},"subsurface":{},"radius":{},"sheen":{},"sheen_color":{},"sheen_roughness":{},"emissive":{}}}}}"#,
+                        r#"{{"motion":{},"catcher":{},"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"transmission":{},"ior":{},"absorption":{},"subsurface":{},"radius":{},"sheen":{},"sheen_color":{},"sheen_roughness":{},"emissive":{}}}}}"#,
+                        list(&[if node.name.as_deref() == Some("mover") { MOTION } else { Vec3::ZERO }]),
+                        s.shading == Shading::ShadowCatcher,
                         list(&positions),
                         list(&normals),
                         g.indices,
@@ -551,12 +672,31 @@ fn export() {
                     list(&[node.position]),
                     l.radius,
                 )),
+                Object::Particles(p) => particles.extend(p.items.iter().map(|p| {
+                    format!(
+                        r#"{{"position":{},"size":{},"color":{}}}"#,
+                        list(&[m.transform_point3(p.position)]),
+                        p.size,
+                        list(&[p.color.0 * p.opacity])
+                    )
+                })),
                 _ => {}
             }
         }
+        let backdrop = match scene.background {
+            Background::Color(color) => color.0,
+            _ => Vec3::ZERO,
+        };
+        // The radius of the lens, as in the documentation of `Focus::blur`.
+        let (aperture, focus) = camera.focus.map_or((0.0, 1.0), |f| {
+            let half = (camera.fov.to_radians() * 0.5).tan();
+            (f.blur / 540.0 * half * f.distance, f.distance)
+        });
         let json = format!(
-            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"lights":[{}],"camera":{{"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
+            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"particles":[{}],"backdrop":{},"lights":[{}],"camera":{{"aperture":{aperture},"focus":{focus},"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
             meshes.join(","),
+            particles.join(","),
+            list(&[backdrop]),
             lights.join(","),
             camera.fov,
             list(&[camera.position]),

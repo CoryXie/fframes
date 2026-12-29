@@ -56,6 +56,45 @@ def shader(material, spec):
         material.node_tree.links.new(volume.outputs["Volume"], output.inputs["Volume"])
 
 
+def spark(name, color):
+    """Light that depends on how near a ray passes to the middle of the ball."""
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+
+    def math_node(operation, *inputs, clamp=False):
+        node = tree.nodes.new("ShaderNodeMath")
+        node.operation, node.use_clamp = operation, clamp
+        for socket, value in zip(node.inputs, inputs):
+            if isinstance(value, (int, float)):
+                socket.default_value = value
+            else:
+                tree.links.new(value, socket)
+        return node.outputs[0]
+
+    geometry = tree.nodes.new("ShaderNodeNewGeometry")
+    dot = tree.nodes.new("ShaderNodeVectorMath")
+    dot.operation = "DOT_PRODUCT"
+    tree.links.new(geometry.outputs["Normal"], dot.inputs[0])
+    tree.links.new(geometry.outputs["Incoming"], dot.inputs[1])
+    cos = dot.outputs["Value"]
+    past = math_node("SQRT", math_node("SUBTRACT", 1, math_node("MULTIPLY", cos, cos), clamp=True))
+    x = math_node("DIVIDE", math_node("SUBTRACT", past, 0.3), 0.7, clamp=True)
+    falloff = math_node("SUBTRACT", 1, x)
+    front = math_node("SUBTRACT", 1, geometry.outputs["Backfacing"])
+    light = math_node("MULTIPLY", math_node("MULTIPLY", falloff, falloff), front)
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.inputs["Color"].default_value = (*color, 1)
+    tree.links.new(light, emission.inputs["Strength"])
+    add = tree.nodes.new("ShaderNodeAddShader")
+    tree.links.new(emission.outputs[0], add.inputs[0])
+    tree.links.new(tree.nodes.new("ShaderNodeBsdfTransparent").outputs[0], add.inputs[1])
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    tree.links.new(add.outputs[0], output.inputs["Surface"])
+    return material
+
+
 def load(spec):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -70,7 +109,29 @@ def load(spec):
         material = bpy.data.materials.new(f"material{i}")
         shader(material, item["material"])
         mesh.materials.append(material)
-        scene.collection.objects.link(bpy.data.objects.new(f"mesh{i}", mesh))
+        thing = bpy.data.objects.new(f"mesh{i}", mesh)
+        thing.is_shadow_catcher = item["catcher"]
+        scene.collection.objects.link(thing)
+        if any(item["motion"]):
+            # The shutter is open from half a frame before frame 1 to half a frame after it.
+            for frame, part in ((0, -1), (2, 1)):
+                thing.location = Vector(item["motion"]) * part
+                thing.keyframe_insert("location", frame=frame)
+            for bag in thing.animation_data.action.layers[0].strips[0].channelbags:
+                for curve in bag.fcurves:
+                    for key in curve.keyframe_points:
+                        key.interpolation = "LINEAR"
+            scene.render.use_motion_blur = True
+            scene.render.motion_blur_shutter = 1.0
+            scene.render.motion_blur_position = "CENTER"
+    for i, item in enumerate(spec["particles"]):
+        bpy.ops.mesh.primitive_uv_sphere_add(
+            segments=96, ring_count=48, radius=item["size"], location=item["position"]
+        )
+        thing = bpy.context.object
+        thing.data.polygons.foreach_set("use_smooth", [True] * len(thing.data.polygons))
+        thing.data.materials.append(spark(f"spark{i}", item["color"]))
+    scene.frame_set(1)
 
     for i, item in enumerate(spec["lights"]):
         light = bpy.data.lights.new(f"light{i}", item["kind"])
@@ -90,6 +151,10 @@ def load(spec):
     camera = bpy.data.cameras.new("camera")
     camera.sensor_fit = "VERTICAL"
     camera.angle = math.radians(spec["camera"]["fov"])
+    if spec["camera"]["aperture"] > 0:
+        camera.dof.use_dof = True
+        camera.dof.focus_distance = spec["camera"]["focus"]
+        camera.dof.aperture_fstop = camera.lens * 1e-3 / (2 * spec["camera"]["aperture"])
     thing = bpy.data.objects.new("camera", camera)
     right, up, forward, at = (Vector(spec["camera"][k]) for k in ("right", "up", "forward", "at"))
     thing.matrix_world = Matrix((right, up, -forward)).transposed().to_4x4()
@@ -136,11 +201,15 @@ def render(scene, spec):
         c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
         c.denoising_prefilter = "ACCURATE"
     c.max_bounces = c.diffuse_bounces = c.glossy_bounces = c.transmission_bounces = 12
+    c.transparent_max_bounces = 128
     c.sample_clamp_direct = c.sample_clamp_indirect = 0
     c.blur_glossy = 0
     c.pixel_filter_type = "BOX"
     c.filter_width = 1.0
     r = scene.render
+    catches = any(item["catcher"] for item in spec["meshes"])
+    r.film_transparent = catches
+    r.image_settings.color_mode = "RGBA"
     r.resolution_x, r.resolution_y, r.resolution_percentage = spec["width"], spec["height"], 100
     r.image_settings.file_format = "OPEN_EXR"
     r.image_settings.color_depth = "32"
@@ -150,7 +219,10 @@ def render(scene, spec):
     seconds = time.time() - start
     image = bpy.data.images.load(r.filepath)
     pixels = np.array(image.pixels[:], dtype=np.float32).reshape(r.resolution_y, -1, 4)
-    return pixels[::-1, :, :3], seconds
+    light = pixels[::-1, :, :3]
+    if catches:
+        light = light + (1 - pixels[::-1, :, 3:]) * np.array(spec["backdrop"], dtype=np.float32)
+    return light, seconds
 
 
 for file in sorted(os.listdir(folder)):

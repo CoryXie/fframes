@@ -11,6 +11,7 @@ use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
 use super::{Lens, Traced};
+use crate::render::shutter_offsets;
 use crate::{Camera, Renderer, Scene};
 
 /// How many frames before and after a frame help it.
@@ -114,7 +115,28 @@ impl TracedShot {
         index: usize,
         pose: impl Fn(usize) -> (Scene, Camera),
     ) -> fframes_media::ImageData<'static> {
-        self.renderer.finish(self.light(index, &pose)).into_image()
+        let light = self.light(index, &|index| vec![pose(index)]);
+        self.renderer.finish(light).into_image()
+    }
+
+    /// [`TracedShot::render`] with motion blur, see [`Renderer::render_motion_blur`]. `pose`
+    /// makes the frame `index` at `offset` in the shutter time, `-0.5..0.5`. The moments share
+    /// the samples of the frame.
+    ///
+    /// ```rust,ignore
+    /// // The shutter is open for half of the time of a frame.
+    /// let image = shot.render_motion_blur(frame.index, 16, |index, offset| {
+    ///     self.pose((index as f32 + offset * 0.5) / 24.0)
+    /// });
+    /// ```
+    pub fn render_motion_blur(
+        &self,
+        index: usize,
+        moments: usize,
+        pose: impl Fn(usize, f32) -> (Scene, Camera),
+    ) -> fframes_media::ImageData<'static> {
+        let light = self.blurred(index, moments, pose);
+        self.renderer.finish(light).into_image()
     }
 
     /// [`TracedShot::render`] into linear light, before exposure, bloom and tone mapping.
@@ -123,18 +145,41 @@ impl TracedShot {
         index: usize,
         pose: impl Fn(usize) -> (Scene, Camera),
     ) -> crate::LinearPixels {
+        self.linear(self.light(index, &|index| vec![pose(index)]))
+    }
+
+    /// [`TracedShot::render_motion_blur`] into linear light, before exposure, bloom and tone
+    /// mapping.
+    pub fn render_motion_blur_linear(
+        &self,
+        index: usize,
+        moments: usize,
+        pose: impl Fn(usize, f32) -> (Scene, Camera),
+    ) -> crate::LinearPixels {
+        self.linear(self.blurred(index, moments, pose))
+    }
+
+    fn blurred(
+        &self,
+        index: usize,
+        moments: usize,
+        pose: impl Fn(usize, f32) -> (Scene, Camera),
+    ) -> Vec<Vec4> {
+        self.light(index, &|index| {
+            let moment = |offset| pose(index, offset);
+            shutter_offsets(moments).map(moment).collect()
+        })
+    }
+
+    fn linear(&self, light: Vec<Vec4>) -> crate::LinearPixels {
         crate::LinearPixels {
             width: self.renderer.width,
             height: self.renderer.height,
-            rgba: self
-                .light(index, &pose)
-                .into_iter()
-                .map(|p| p.to_array())
-                .collect(),
+            rgba: light.into_iter().map(|p| p.to_array()).collect(),
         }
     }
 
-    fn light(&self, index: usize, pose: &impl Fn(usize) -> (Scene, Camera)) -> Vec<Vec4> {
+    fn light(&self, index: usize, pose: &impl Fn(usize) -> Vec<(Scene, Camera)>) -> Vec<Vec4> {
         let still = self.still(index, pose);
         let first = index.saturating_sub(REACH).max(self.frames.start);
         let last = (index + REACH).min(self.frames.end.saturating_sub(1));
@@ -159,7 +204,7 @@ impl TracedShot {
     fn still(
         &self,
         index: usize,
-        pose: &impl Fn(usize) -> (Scene, Camera),
+        pose: &impl Fn(usize) -> Vec<(Scene, Camera)>,
     ) -> Arc<OnceLock<Still>> {
         let entry = {
             let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -175,7 +220,10 @@ impl TracedShot {
         };
         // Other threads that need the frame wait here. The cache is free in the meantime.
         entry.get_or_init(|| {
-            let (scene, camera) = pose(index);
+            let moments = pose(index);
+            // The surfaces are followed from the middle of the time that the shutter is open.
+            let camera = moments[moments.len() / 2].1;
+            let moments: Vec<(&Scene, &Camera)> = moments.iter().map(|(s, c)| (s, c)).collect();
             let r = &self.renderer;
             let mut settings = r.path_tracing.unwrap_or_default();
             settings.seed ^= (index as u32).wrapping_mul(0x9e37_79b9);
@@ -187,7 +235,7 @@ impl TracedShot {
                 positions,
                 triangles,
                 ..
-            } = super::trace(&scene, &camera, width, height, &settings, 0, r.gpu);
+            } = super::trace(&moments, (width, height), &settings, r.gpu);
             (light.par_iter_mut().zip(&mut color)).for_each(|(light, color)| {
                 // Reflections do not have the color of a dark surface.
                 *color = (color.truncate().max(Vec3::ZERO) + 0.05).extend(1.0);

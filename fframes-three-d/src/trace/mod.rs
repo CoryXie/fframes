@@ -11,19 +11,24 @@ mod denoise;
 pub(crate) mod film;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) mod gpu;
+mod haze;
 mod lamp;
 mod sampler;
 mod sky;
 
+use std::f32::consts::PI;
+use std::ops::Range;
+
 use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
-use crate::render::prepare::{self, Lights, World};
+use crate::render::prepare::{self, Lights, World, WorldTri};
 use crate::render::shade::{bend, uv_directions};
 use crate::scene::Background;
-use crate::{Blending, Camera, Scene, Shading, Side};
+use crate::{Blending, Camera, Fog, Scene, Shading, Side};
 use bsdf::{Bsdf, fresnel};
 use bvh::{Bvh, Hit, Ray};
+use haze::Haze;
 use lamp::View;
 use sampler::{Distribution, Rng, basis, mis, triangle};
 use sky::Sky;
@@ -40,9 +45,13 @@ use sky::Sky;
 /// Glass bends light, see [`Material::glass`](crate::Material::glass). Lamps and suns with a size
 /// make bright spots behind it.
 ///
-/// Not supported yet: fog, particles, [`Material::shadow_catcher`](crate::Material::shadow_catcher)
-/// (it is invisible), the `Reflector` (reflections need none) and `ao_map` (corners darken by
-/// themselves).
+/// [`Fog`] and [`Material::shadow_catcher`](crate::Material::shadow_catcher) are effects of the
+/// picture and not of the light: only the camera sees them, not mirrors and glass. Particles
+/// light what is near them. [`Renderer::render_motion_blur`](crate::Renderer::render_motion_blur)
+/// shares the samples between the moments, so 16 moments take about 1.5 times as long as one.
+///
+/// Not supported yet: fog that catches light, the `Reflector` (reflections need none) and
+/// `ao_map` (corners darken by themselves).
 ///
 /// With the `wgpu` feature of fframes it uses the ray tracing hardware of the GPU, and the CPU
 /// where there is none. Both make the same picture, the CPU about a hundred times slower.
@@ -103,14 +112,20 @@ impl PathTracing {
 }
 
 /// The sums or means over the samples of each pixel.
+#[derive(Default)]
 pub(crate) struct Traced {
-    /// Premultiplied linear light and coverage.
+    /// Premultiplied linear light and coverage, without the shadows on shadow catchers.
     pub light: Vec<Vec4>,
+    /// What to add to the light where a shadow catcher is all in shadow.
+    pub shade: Vec<Vec4>,
+    /// The light on shadow catchers, and what it is without anything in the way. Empty, like
+    /// `shade`, in a scene without them.
+    pub caught: Vec<Vec4>,
     /// The color of the surface without light. It guides the denoiser.
     pub albedo: Vec<Vec4>,
     /// The direction of the surface. It guides the denoiser.
     pub normal: Vec<Vec4>,
-    /// The surface in the middle of each pixel.
+    /// The surface in the middle of each pixel. Shadow catchers come after the other triangles.
     pub hits: Vec<film::Hit>,
     /// The triangles of the scene in world space, to follow the surfaces to other frames.
     pub positions: Vec<Vec3>,
@@ -124,47 +139,103 @@ struct Guide {
     normal: Vec3,
 }
 
-/// Premultiplied linear HDR pixels of the scene.
+/// Premultiplied linear HDR pixels of the scene, the mean of its moments while the shutter is
+/// open.
 pub(crate) fn render(
-    scene: &Scene,
-    camera: &Camera,
-    width: usize,
-    height: usize,
+    moments: &[(&Scene, &Camera)],
+    size: (usize, usize),
     settings: &PathTracing,
-    moment: u32,
     gpu: bool,
 ) -> Vec<Vec4> {
-    trace(scene, camera, width, height, settings, moment, gpu).light
+    trace(moments, size, settings, gpu).light
 }
 
+/// The moments share the samples, so motion blur takes little extra time.
 fn trace(
-    scene: &Scene,
-    camera: &Camera,
-    width: usize,
-    height: usize,
+    moments: &[(&Scene, &Camera)],
+    (width, height): (usize, usize),
     settings: &PathTracing,
-    moment: u32,
     gpu: bool,
 ) -> Traced {
-    let seed = settings.seed ^ moment.wrapping_mul(0x9e37_79b9);
-    let cpu = || on_cpu(scene, camera, width, height, settings, seed);
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    let mut traced = gpu
-        .then(|| gpu::render(scene, camera, width, height, settings, seed))
-        .flatten()
-        .unwrap_or_else(cpu);
-    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-    let mut traced = {
-        let _ = gpu;
-        cpu()
+    let count = moments.len().max(1) as u32;
+    let samples = settings.samples.max(count);
+    let one = |i: u32, (scene, camera): (&Scene, &Camera)| {
+        let at = |i: u32| (u64::from(samples) * u64::from(i) / u64::from(count)) as u32;
+        let range = at(i)..at(i + 1);
+        let weight = range.len() as f32 / samples as f32;
+        let cpu = || on_cpu(scene, camera, width, height, settings, range.clone());
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        let traced = gpu
+            .then(|| gpu::render(scene, camera, width, height, settings, range.clone()))
+            .flatten()
+            .unwrap_or_else(cpu);
+        #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+        let traced = {
+            let _ = gpu;
+            cpu()
+        };
+        (traced, weight)
     };
+    let mut sum: Option<Traced> = None;
+    for (i, moment) in moments.iter().enumerate() {
+        let (traced, weight) = one(i as u32, *moment);
+        if count == 1 {
+            sum = Some(traced);
+        } else {
+            let middle = i == moments.len() / 2;
+            sum.get_or_insert_default().add(traced, weight, middle);
+        }
+    }
+    let mut traced = sum.unwrap_or_default();
     #[cfg(not(target_arch = "wasm32"))]
-    if settings.denoise {
+    if settings.denoise && !traced.light.is_empty() {
         denoise::denoise(&mut traced, width, height);
     }
+    traced.add_shadows();
     // The guides have done their work.
     traced.normal = Vec::new();
     traced
+}
+
+impl Traced {
+    /// Adds the part `weight` of another moment. The surfaces are those of the `middle` one.
+    fn add(&mut self, other: Self, weight: f32, middle: bool) {
+        let add = |sum: &mut Vec<Vec4>, more: Vec<Vec4>| {
+            sum.resize(sum.len().max(more.len()), Vec4::ZERO);
+            sum.par_iter_mut()
+                .zip(more)
+                .for_each(|(a, b)| *a += b * weight);
+        };
+        add(&mut self.light, other.light);
+        add(&mut self.shade, other.shade);
+        add(&mut self.caught, other.caught);
+        add(&mut self.albedo, other.albedo);
+        add(&mut self.normal, other.normal);
+        if middle {
+            self.hits = other.hits;
+            self.positions = other.positions;
+            self.triangles = other.triangles;
+        }
+    }
+
+    /// The part of the light that arrives at the shadow catcher of a pixel, 1 without one.
+    fn lit(&self, pixel: usize) -> f32 {
+        let caught = self.caught[pixel];
+        if caught.y > 0.0 {
+            (caught.x / caught.y).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Puts the shadows on the shadow catchers into the light.
+    fn add_shadows(&mut self) {
+        for i in 0..self.caught.len() {
+            let shadow = self.shade[i] * (1.0 - self.lit(i));
+            self.light[i] += shadow;
+        }
+        (self.shade, self.caught) = (Vec::new(), Vec::new());
+    }
 }
 
 fn on_cpu(
@@ -173,33 +244,37 @@ fn on_cpu(
     width: usize,
     height: usize,
     settings: &PathTracing,
-    seed: u32,
+    samples: Range<u32>,
 ) -> Traced {
-    let mut tracer = Tracer::without_bvh(scene, settings);
+    let mut tracer = Tracer::without_bvh(scene, camera, settings);
     tracer.build_bvh();
     let lens = Lens::new(camera, width, height);
-    let samples = settings.samples.max(1);
+    let count = samples.len() as f32;
     let trace = |i: usize| {
-        let mut sums = [Vec4::ZERO; 3];
+        let mut sums = [Vec4::ZERO; 5];
         let position = Vec2::new((i % width) as f32, (i / width) as f32);
-        for sample in 0..samples {
-            let mut rng = Rng::new(i as u32, sample, seed);
+        for sample in samples.clone() {
+            let mut rng = Rng::new(i as u32, sample, settings.seed);
             let ray = lens.ray(position + rng.next2(), &mut rng);
-            let (light, guide) = tracer.radiance(ray, &mut rng);
+            let (light, guide, shadow) = tracer.radiance(ray, &mut rng);
             if light.is_finite() {
                 sums[0] += light;
+            }
+            if let Some(shadow) = shadow {
+                sums[3] += shadow.shade;
+                sums[4] += shadow.light.extend(0.0).extend(0.0);
             }
             sums[1] += guide.albedo.extend(0.0);
             sums[2] += guide.normal.extend(0.0);
         }
-        sums.map(|sum| sum / samples as f32)
+        sums.map(|sum| sum / count)
     };
-    let pixels: Vec<[Vec4; 3]> = (0..width * height).into_par_iter().map(trace).collect();
+    let pixels: Vec<[Vec4; 5]> = (0..width * height).into_par_iter().map(trace).collect();
     let plane = |k: usize| pixels.iter().map(|p| p[k]).collect();
     let surface = |i: usize| {
         let pixel = Vec2::new((i % width) as f32, (i / width) as f32) + 0.5;
         let ray = lens.center_ray(pixel);
-        let hit = (tracer.bvh).intersect(&ray, |t| !tracer.is_culled(t, ray.direction));
+        let hit = tracer.surface(&ray);
         hit.map_or(film::Hit::NONE, |hit| film::Hit {
             triangle: hit.triangle,
             weights: hit.uv,
@@ -207,9 +282,14 @@ fn on_cpu(
         })
     };
     let hits = (0..width * height).into_par_iter().map(surface).collect();
+    let catches = tracer.solid < tracer.world.tris.len();
+    let shadow = |k: usize| if catches { plane(k) } else { Vec::new() };
+    let (shade, caught) = (shadow(3), shadow(4));
     let (positions, triangles) = tracer.into_triangles();
     Traced {
         light: plane(0),
+        shade,
+        caught,
         albedo: plane(1),
         normal: plane(2),
         hits,
@@ -332,9 +412,16 @@ struct Emitter {
 }
 
 struct Tracer<'s> {
+    /// The triangles of the shadow catchers come after the first `solid` ones.
     world: World<'s>,
+    solid: usize,
     lights: Lights,
     bvh: Bvh,
+    catchers: Bvh,
+    haze: Haze,
+    fog: Option<Fog>,
+    /// Where the camera is.
+    eye: Vec3,
     emitters: Vec<Emitter>,
     /// The emitters by power.
     emitter_choice: Distribution,
@@ -343,6 +430,14 @@ struct Tracer<'s> {
     sky: Sky<'s>,
     background: &'s Background,
     settings: &'s PathTracing,
+}
+
+/// The shadow on a shadow catcher.
+struct Shadow {
+    /// The light on it, and what it is without anything in the way.
+    light: Vec2,
+    /// What to add to the picture when no light is left.
+    shade: Vec4,
 }
 
 /// A point on a triangle.
@@ -357,12 +452,15 @@ struct Point {
 
 impl<'s> Tracer<'s> {
     /// Everything except the structure that the CPU needs to find triangles.
-    fn without_bvh(scene: &'s Scene, settings: &'s PathTracing) -> Self {
+    fn without_bvh(scene: &'s Scene, camera: &Camera, settings: &'s PathTracing) -> Self {
         let (mut world, lights) = prepare::build_world(scene);
         let World { tris, draws, .. } = &mut world;
-        tris.retain(|t| draws[t.draw as usize].material.shading != Shading::ShadowCatcher);
-        let corners: Vec<[Vec3; 3]> = world
-            .tris
+        let catches =
+            |t: &WorldTri| draws[t.draw as usize].material.shading == Shading::ShadowCatcher;
+        let caught: Vec<WorldTri> = tris.extract_if(.., |t| catches(t)).collect();
+        let solid = tris.len();
+        tris.extend(caught);
+        let corners: Vec<[Vec3; 3]> = world.tris[..solid]
             .iter()
             .map(|t| t.v.map(|i| world.streams.pos[i as usize]))
             .collect();
@@ -388,6 +486,11 @@ impl<'s> Tracer<'s> {
         }
         Self {
             bvh: Bvh::new(&[]),
+            catchers: Bvh::new(&[]),
+            haze: Haze::new(std::mem::take(&mut world.sprites)),
+            fog: scene.fog,
+            eye: camera.position,
+            solid,
             emitter_choice: Distribution::new(power),
             emitters,
             emitter_of,
@@ -411,14 +514,69 @@ impl<'s> Tracer<'s> {
             .iter()
             .map(|t| t.v.map(|i| streams.pos[i as usize]))
             .collect();
-        self.bvh = Bvh::new(&corners);
+        self.bvh = Bvh::new(&corners[..self.solid]);
+        self.catchers = Bvh::new(&corners[self.solid..]);
+        self.haze.build_bvh();
     }
 
-    /// The premultiplied light and the coverage that a camera ray sees.
-    fn radiance(&self, mut ray: Ray, rng: &mut Rng) -> (Vec4, Guide) {
+    /// The shadow catcher that the camera sees on the ray, if any.
+    fn catcher(&self, ray: &Ray) -> Option<Hit> {
+        let index = |triangle: u32| triangle + self.solid as u32;
+        let seen = |triangle: u32| !self.is_culled(index(triangle), ray.direction);
+        self.catchers.intersect(ray, seen).map(|hit| Hit {
+            triangle: index(hit.triangle),
+            ..hit
+        })
+    }
+
+    /// What the camera sees on the ray.
+    fn surface(&self, ray: &Ray) -> Option<Hit> {
+        let hit = (self.bvh).intersect(ray, |t| !self.is_culled(t, ray.direction));
+        let max = hit.map_or(ray.max, |hit| hit.t);
+        self.catcher(&Ray { max, ..*ray }).or(hit)
+    }
+
+    /// The light on the shadow catcher at `hit`, and what it is without anything in the way.
+    fn catch(&self, hit: &Hit, direction: Vec3, rng: &mut Rng) -> Vec2 {
+        let point = self.point_at(hit);
+        let face = if point.face.dot(direction) > 0.0 {
+            -point.face
+        } else {
+            point.face
+        };
+        // As white paper.
+        let scatter = |wi: Vec3| (Vec3::splat(face.dot(wi).max(0.0) / PI), 0.0);
+        let [mut lit, mut open] = self.direct(&point, face, true, 1.0, scatter, rng);
+        if !self.sky.is_sampled() {
+            let (t, b) = basis(face);
+            let d = sampler::cosine_hemisphere(rng.next2());
+            let direction = t * d.x + b * d.y + face * d.z;
+            let sky = self.sky.radiance(direction);
+            if sky != Vec3::ZERO {
+                open += sky;
+                lit += sky
+                    * self.visibility(&Ray {
+                        origin: offset(point.position, face, direction),
+                        direction,
+                        max: f32::INFINITY,
+                    });
+            }
+        }
+        Vec2::new(lit.element_sum(), open.element_sum())
+    }
+
+    /// The premultiplied light and the coverage that a camera ray sees, and the shadow on a
+    /// shadow catcher in front of it.
+    fn radiance(&self, mut ray: Ray, rng: &mut Rng) -> (Vec4, Guide, Option<Shadow>) {
         let mut light = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
         let mut coverage = 0.0;
+        // The part of the picture that nothing has covered yet.
+        let mut open = 1.0;
+        // The way that the ray came from the camera or the last bounce, and where that was.
+        let (mut travelled, mut start) = (0.0, ray.origin);
+        let mut shadow: Option<Shadow> = None;
+        let mut before = Vec4::ZERO;
         // The density of the direction of the ray, infinite for a camera ray.
         let mut density = f32::INFINITY;
         let mut env_intensity = 1.0;
@@ -446,9 +604,39 @@ impl<'s> Tracer<'s> {
                 // its wall. For light every wall is solid.
                 !camera_ray || !self.is_culled(triangle, ray.direction)
             });
+            let end = hit.map_or(ray.max, |hit| hit.t);
+            let catcher = if camera_ray && shadow.is_none() {
+                self.catcher(&Ray { max: end, ..ray })
+            } else {
+                None
+            };
+            let end = catcher.map_or(end, |hit| hit.t);
+            if !self.haze.items.is_empty() {
+                let (glow, clear) = self.haze.along(&ray, end, travelled, density);
+                light += limit(throughput * glow);
+                throughput *= clear;
+                if camera_ray {
+                    coverage += open * (1.0 - clear);
+                    open *= clear;
+                }
+            }
+            if let Some(hit) = catcher {
+                // The rest of the path is what is under the shadow.
+                before = light.extend(coverage);
+                let point = self.point_at(&hit);
+                let opacity = self.world.draws[point.draw].material.opacity;
+                shadow = Some(Shadow {
+                    light: self.catch(&hit, ray.direction, rng),
+                    shade: Vec4::splat(opacity.clamp(0.0, 1.0)),
+                });
+                ray.origin = offset(point.position, point.face, ray.direction);
+                ray.max -= hit.t;
+                travelled += hit.t;
+                passed += 1;
+                continue;
+            }
             if !camera_ray {
-                let end = hit.map_or(f32::INFINITY, |hit| hit.t);
-                light += limit(throughput * self.lamps(&ray, end, density));
+                light += limit(throughput * self.lamps(&ray, start, travelled, end, density));
             }
             let Some(hit) = hit else {
                 if let Some(color) = mirrors {
@@ -462,7 +650,7 @@ impl<'s> Tracer<'s> {
                 if camera_ray {
                     let (color, alpha) = self.background(ray.direction);
                     light += throughput * color;
-                    coverage += alpha;
+                    coverage += open * alpha;
                 } else {
                     let weight = mis(density, self.sky.density(ray.direction));
                     let sky = self.sky.radiance(ray.direction) * env_intensity;
@@ -479,9 +667,16 @@ impl<'s> Tracer<'s> {
                 throughput *= (-material.absorption() * hit.t).exp();
             }
             let emitted = self.emitted(&point, base, ray.direction);
+            let far = travelled + hit.t;
+            let fog = if camera_ray && material.fog {
+                let distance = (point.position - self.eye).length();
+                self.fog.map_or(0.0, |fog| fog.factor(distance))
+            } else {
+                0.0
+            };
             if emitted != Vec3::ZERO {
-                let p = self.emitter_density(&hit, &point, ray.direction);
-                light += limit(throughput * emitted * alpha * mis(density, p));
+                let p = self.emitter_density(&hit, far, &point, ray.direction);
+                light += limit(throughput * emitted * (alpha * (1.0 - fog) * mis(density, p)));
             }
             // A blended surface lets a part of the paths through.
             let mut passes = material.blending == Blending::Additive
@@ -498,14 +693,21 @@ impl<'s> Tracer<'s> {
                 let origin = offset(point.position, point.face, ray.direction);
                 ray.max -= hit.t;
                 ray.origin = origin;
+                travelled = far;
                 continue;
             }
             if camera_ray {
-                coverage = 1.0;
+                coverage += open;
             }
+            let mist = self.fog.map_or(Vec3::ZERO, |f| f.color().0) * fog;
+            if fog > 0.0 {
+                light += throughput * mist;
+                throughput *= 1.0 - fog;
+            }
+            let behind = |c: Vec3| (c * (1.0 - fog) + mist).clamp(Vec3::ZERO, Vec3::ONE);
             if material.shading != Shading::Standard {
                 if let Some(color) = mirrors {
-                    guide.albedo = color * (base + emitted).clamp(Vec3::ZERO, Vec3::ONE);
+                    guide.albedo = color * behind(base + emitted);
                 }
                 if material.shading == Shading::Normals {
                     light += throughput * (self.normal(&hit, &point) * 0.5 + 0.5);
@@ -530,7 +732,7 @@ impl<'s> Tracer<'s> {
             let mut face = face;
             let mut bsdf = self.bsdf(&point, base, entering);
             if let Some(color) = mirrors {
-                let color = color * (bsdf.base + emitted).clamp(Vec3::ZERO, Vec3::ONE);
+                let color = color * behind(bsdf.base + emitted);
                 (guide.albedo, guide.normal) = (color, normal);
                 // A mirror shows the surfaces in it.
                 mirrors = bsdf.is_mirror().then_some(color);
@@ -567,7 +769,8 @@ impl<'s> Tracer<'s> {
             };
 
             let shadows = self.world.draws[point.draw].receive_shadow;
-            let direct = self.direct(&point, face, shadows, material.env_intensity, scatter, rng);
+            let [direct, _] =
+                self.direct(&point, face, shadows, material.env_intensity, scatter, rng);
             light += limit(throughput * direct);
 
             if bounce >= self.settings.bounces {
@@ -597,11 +800,23 @@ impl<'s> Tracer<'s> {
                 direction,
                 max: f32::INFINITY,
             };
+            (travelled, start) = (0.0, ray.origin);
         }
-        (light.extend(coverage), guide)
+        let light = light.extend(coverage);
+        // Black over what is under the shadow.
+        let shadow = shadow.map(|shadow| {
+            let under = light - before;
+            let opacity = shadow.shade.x;
+            Shadow {
+                shade: (-under.truncate()).extend(1.0 - before.w - under.w) * opacity,
+                ..shadow
+            }
+        });
+        (light, guide, shadow.filter(|s| s.shade.is_finite()))
     }
 
-    /// The light that comes straight from the lamps and the sky, scattered to the viewer.
+    /// The light that comes straight from the lamps and the sky, scattered to the viewer, and
+    /// what it is without anything in the way.
     /// `scatter` gives `f · cos` for a direction and its density in the other strategy.
     fn direct(
         &self,
@@ -611,8 +826,8 @@ impl<'s> Tracer<'s> {
         env_intensity: f32,
         scatter: impl Fn(Vec3) -> (Vec3, f32),
         rng: &mut Rng,
-    ) -> Vec3 {
-        let mut sum = Vec3::ZERO;
+    ) -> [Vec3; 2] {
+        let mut sum = [Vec3::ZERO; 2];
         let visible = |direction: Vec3, distance: f32| {
             if !shadows {
                 return Vec3::ONE;
@@ -623,14 +838,18 @@ impl<'s> Tracer<'s> {
                 max: distance,
             })
         };
+        let mut add = |lit: Vec3, direction: Vec3, distance: f32| {
+            if lit != Vec3::ZERO {
+                sum[0] += lit * visible(direction, distance);
+                sum[1] += lit;
+            }
+        };
         for light in &self.lights.direct {
             let lamp = View::new(light, point.position);
             let direction = lamp.sample(rng.next2());
             let (f, other) = scatter(direction);
             let lit = f * lamp.color * mis(lamp.density(), other);
-            if lit != Vec3::ZERO {
-                sum += lit * visible(direction, lamp.distance);
-            }
+            add(lit, direction, lamp.distance);
         }
 
         if !self.emitter_choice.is_empty() {
@@ -652,9 +871,19 @@ impl<'s> Tracer<'s> {
                 let emitted = self.emitted(&target, base, direction) * alpha;
                 let (f, other) = scatter(direction);
                 let lit = f * emitted * (mis(p, other) / p);
-                if lit != Vec3::ZERO {
-                    sum += lit * visible(direction, distance * (1.0 - 1e-3));
-                }
+                add(lit, direction, distance * (1.0 - 1e-3));
+            }
+        }
+
+        if !self.haze.choice.is_empty() {
+            let (which, u) = (rng.next(), rng.next2());
+            if let Some((direction, along, light, p)) = self.haze.sample(point.position, which, u) {
+                let (f, other) = scatter(direction);
+                add(
+                    f * light * (mis(p, other) / p),
+                    direction,
+                    along * (1.0 - 1e-3),
+                );
             }
         }
 
@@ -664,13 +893,14 @@ impl<'s> Tracer<'s> {
             if f != Vec3::ZERO && p > 0.0 {
                 let sky = self.sky.radiance(direction) * env_intensity;
                 let lit = f * sky * (mis(p, other) / p);
-                sum += lit * visible(direction, f32::INFINITY);
+                add(lit, direction, f32::INFINITY);
             }
         }
         sum
     }
 
-    /// Follows light under the surface until it comes out of the same mesh (Chiang 2016). Returns where that is, and the part of each color that is left.
+    /// Follows light under the surface until it comes out of the same mesh (Chiang 2016). Returns
+    /// where that is, and the part of each color that is left.
     fn walk(
         &self,
         point: &Point,
@@ -725,13 +955,18 @@ impl<'s> Tracer<'s> {
         None
     }
 
-    /// The light of the lamps that a bounced ray meets before `end`. `density` is that of the
-    /// ray.
-    fn lamps(&self, ray: &Ray, end: f32, density: f32) -> Vec3 {
+    /// The light of the lamps that a bounced ray meets before `end`. The ray bounced at `start`
+    /// with `density`, and came `travelled` meters since.
+    fn lamps(&self, ray: &Ray, start: Vec3, travelled: f32, end: f32, density: f32) -> Vec3 {
         let mut sum = Vec3::ZERO;
         for light in &self.lights.direct {
-            let lamp = View::new(light, ray.origin);
-            if lamp.distance <= end && lamp.is_met(ray.direction) {
+            let lamp = View::new(light, start);
+            let within = if lamp.distance.is_finite() {
+                lamp.distance > travelled && lamp.distance <= travelled + end
+            } else {
+                end == f32::INFINITY
+            };
+            if within && lamp.is_met(ray.direction) {
                 let p = lamp.density();
                 sum += lamp.color * (p * mis(density, p));
             }
@@ -741,7 +976,8 @@ impl<'s> Tracer<'s> {
 
     /// The part of the light that gets through what lies on the ray.
     fn visibility(&self, ray: &Ray) -> Vec3 {
-        let mut light = Vec3::ONE;
+        let clear = self.haze.clearness(ray, ray.max);
+        let mut light = Vec3::splat(clear);
         self.bvh.traverse(ray, |hit| {
             let draw = &self.world.draws[self.world.tris[hit.triangle as usize].draw as usize];
             let material = draw.material;
@@ -846,14 +1082,15 @@ impl<'s> Tracer<'s> {
         if shines { light } else { Vec3::ZERO }
     }
 
-    /// The density with which [`Tracer::direct`] picks the emitter at a hit.
-    fn emitter_density(&self, hit: &Hit, point: &Point, direction: Vec3) -> f32 {
+    /// The density with which [`Tracer::direct`] picks the emitter at a hit from a point at
+    /// `distance`.
+    fn emitter_density(&self, hit: &Hit, distance: f32, point: &Point, direction: Vec3) -> f32 {
         let index = self.emitter_of[hit.triangle as usize];
         let Some(emitter) = self.emitters.get(index as usize) else {
             return 0.0;
         };
         let cos = point.face.dot(direction).abs().max(1e-6);
-        self.emitter_choice.probability(index as usize) / emitter.area * hit.t * hit.t / cos
+        self.emitter_choice.probability(index as usize) / emitter.area * distance * distance / cos
     }
 
     /// The shading normal with the normal map.

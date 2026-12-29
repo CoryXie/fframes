@@ -313,14 +313,56 @@ pub(crate) fn is_available() -> bool {
     denoiser().is_ok()
 }
 
+/// Removes the grain of the shadows on the shadow catchers. They are a picture of their own,
+/// because the opacity of the image has them too.
+fn denoise_shadows(
+    denoiser: &mut Denoiser,
+    traced: &mut Traced,
+    size: (usize, usize),
+) -> Result<(), String> {
+    if traced.caught.is_empty() {
+        return Ok(());
+    }
+    let gray = |v: f32| glam::Vec3::splat(v).extend(1.0);
+    let mut shadows = Traced {
+        light: (0..traced.caught.len())
+            .map(|i| gray(traced.lit(i)))
+            .collect(),
+        // Where a catcher is, to keep the edges of what stands on it.
+        albedo: (traced.caught.iter())
+            .map(|c| gray(if c.y > 0.0 { 1.0 } else { 0.5 }))
+            .collect(),
+        normal: vec![glam::Vec4::Y; traced.caught.len()],
+        ..Traced::default()
+    };
+    denoiser.denoise(&mut shadows, size)?;
+    for (caught, lit) in traced.caught.iter_mut().zip(shadows.light) {
+        if caught.y > 0.0 {
+            caught.x = lit.x.clamp(0.0, 1.0) * caught.y;
+        }
+    }
+    Ok(())
+}
+
 /// Removes the grain of the light and of the albedo. It stays when the library is missing.
 pub(crate) fn denoise(traced: &mut Traced, width: usize, height: usize) {
     static WARNING: std::sync::Once = std::sync::Once::new();
     let result = match denoiser() {
-        Ok(denoiser) => denoiser
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .denoise(traced, (width, height)),
+        Ok(denoiser) => {
+            let mut denoiser = denoiser.lock().unwrap_or_else(PoisonError::into_inner);
+            let shadows = denoise_shadows(&mut denoiser, traced, (width, height));
+            shadows.and_then(|()| {
+                let grainy = traced.light.clone();
+                denoiser.denoise(traced, (width, height))?;
+                // What a shadow takes away follows the clean light.
+                for (i, shade) in traced.shade.iter_mut().enumerate() {
+                    let part = -*shade / grainy[i].max(glam::Vec4::splat(1e-6));
+                    let part = part.truncate().clamp(glam::Vec3::ZERO, glam::Vec3::ONE);
+                    *shade = (-part * traced.light[i].truncate()).extend(shade.w);
+                }
+                Ok(())
+            })
+        }
         Err(error) => Err(error.to_owned()),
     };
     if let Err(error) = result {

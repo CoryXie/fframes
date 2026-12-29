@@ -328,3 +328,154 @@ fn light_shines_through_thin_wax_only() {
     );
     assert!(thin.x > thin.z, "red goes further: {thin}");
 }
+
+/// Unlit color that fills the view of `above`, at a distance of 6.
+fn sheet(color: Rgb) -> Node {
+    Node::mesh(Geometry::floor(9.0, 9.0), Material::unlit(color))
+}
+
+#[test]
+fn fog_covers_what_is_far() {
+    let fog = Rgb::linear(0.2, 0.4, 0.8);
+    let look = |node: Node| {
+        let mut scene = Scene::new().fog(Fog::Linear {
+            color: fog,
+            near: 4.0,
+            far: 8.0,
+        });
+        scene.add(node);
+        middle(&scene, &above(), exact(64))
+    };
+    let half = (Vec3::splat(0.6) + fog.0) / 2.0;
+    assert_close(look(sheet(Rgb::linear(0.6, 0.6, 0.6))), half, 0.01);
+    let mut clear = Material::unlit(Rgb::linear(0.6, 0.6, 0.6));
+    clear = clear.no_fog();
+    let clear = Node::mesh(Geometry::floor(9.0, 9.0), clear);
+    assert_close(look(clear), Vec3::splat(0.6), 0.01);
+}
+
+/// A particle of the radius 1 at the origin, in the middle of 32 x 32 pixels.
+fn dot(blending: Blending) -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Color(Rgb::linear(0.3, 0.2, 0.1)));
+    let color = Rgb::linear(2.0, 1.0, 0.5);
+    let dot = Particle::new(Vec3::ZERO, 1.0, color).opacity(0.7);
+    scene.add(Node::particles(vec![dot], blending));
+    (scene, Camera::orthographic(2.2).at(0.0, 0.0, 5.0))
+}
+
+#[test]
+fn particles_look_as_in_the_default_renderer() {
+    for blending in [Blending::Additive, Blending::Normal] {
+        let (scene, camera) = dot(blending);
+        // Many pixels, because the default renderer adds half a pixel to the edge.
+        let raster = Renderer::new(256, 256).cpu().render_linear(&scene, &camera);
+        let traced = Renderer::new(256, 256)
+            .path_traced(exact(32))
+            .render_linear(&scene, &camera);
+        for (i, (a, b)) in raster.rgba.iter().zip(&traced.rgba).enumerate() {
+            for k in 0..4 {
+                assert!((a[k] - b[k]).abs() < 0.04, "{i}: {a:?} {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sparks_light_the_floor() {
+    let mut scene = Scene::new();
+    scene.add(Node::mesh(Geometry::floor(9.0, 9.0), matte(0.5)));
+    let (size, height) = (0.05, 2.0);
+    // It is 1.5 to the side, to stay out of the picture.
+    let spark = Particle::new(
+        vec3(1.5, height, 0.0),
+        size,
+        Rgb::linear(400.0, 400.0, 400.0),
+    );
+    scene.add(Node::particles(vec![spark], Blending::Additive));
+    // The light of the whole disk with its soft edge.
+    let intensity = 400.0 * size * size * 0.97913;
+    let d2 = height * height + 1.5 * 1.5;
+    let expected = 0.5 / PI * intensity / d2 * height / d2.sqrt();
+    let found = middle(&scene, &above(), exact(4096));
+    assert_close(found, Vec3::splat(expected), 0.03);
+}
+
+#[test]
+fn a_shadow_catcher_shows_only_shadows() {
+    let suns = |roof: bool| {
+        let mut scene = Scene::new();
+        scene.add(Node::mesh(
+            Geometry::floor(9.0, 9.0),
+            Material::shadow_catcher(0.8),
+        ));
+        // Two suns with the same light on the floor. The roof is in the way of one of them.
+        for x in [-1.0, 1.0] {
+            scene.add(Node::light(Light::sun(Rgb::WHITE, 2.0, vec3(x, 1.0, 0.0))));
+        }
+        if roof {
+            let roof = Node::mesh(Geometry::cuboid(2.0, 0.1, 4.0), matte(0.0));
+            scene.add(roof.at(3.0, 3.0, 0.0));
+        }
+        scene
+    };
+    let look = |scene: &Scene| {
+        let image = Renderer::new(32, 32)
+            .path_traced(exact(256))
+            .render_linear(scene, &above());
+        Vec4::from_array(image.rgba[16 * 32 + 16])
+    };
+    assert!(look(&suns(false)).length() < 1e-4);
+    let half = look(&suns(true));
+    assert!(
+        (half - vec3(0.0, 0.0, 0.0).extend(0.4)).length() < 0.01,
+        "{half}"
+    );
+    let paper = suns(true).background(Background::Color(Rgb::linear(1.0, 0.5, 0.2)));
+    let found = look(&paper);
+    assert!(
+        (found - vec3(0.6, 0.3, 0.12).extend(1.0)).length() < 0.01,
+        "{found}"
+    );
+}
+
+#[test]
+fn a_shadow_catcher_does_not_light_the_scene() {
+    let look = |catcher: bool| {
+        let mut scene = Scene::new();
+        scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
+        scene.add(Node::mesh(Geometry::floor(1.0, 1.0), matte(0.5)));
+        if catcher {
+            let floor = Geometry::floor(20.0, 20.0);
+            let node = Node::mesh(floor, Material::shadow_catcher(1.0).double_sided());
+            scene.add(node.at(0.0, 7.0, 0.0));
+        }
+        middle(&scene, &above(), exact(64))
+    };
+    assert_eq!(look(true), look(false));
+}
+
+#[test]
+fn motion_blur_shares_the_samples() {
+    // A sheet that covers the right half on average.
+    let moment = |offset: f32| {
+        let mut scene = Scene::new();
+        scene.add(sheet(Rgb::WHITE).at(4.5 + offset * 4.0, 0.0, 0.0));
+        let mut camera = above();
+        camera.ortho_height = Some(4.0);
+        (scene, camera)
+    };
+    let start = std::time::Instant::now();
+    let image = Renderer::new(64, 64)
+        .exposure(1.0)
+        .tone_mapping(ToneMapping::Linear)
+        .path_traced(exact(64))
+        .render_motion_blur_pixels(16, moment);
+    let blurred = start.elapsed();
+    let alpha = |x: usize| f32::from(image.rgba[(32 * 64 + x) * 4 + 3]) / 255.0;
+    for x in [8, 24, 40, 56] {
+        // The edge passes the picture from its right side to its left side.
+        let expected = (x as f32 + 0.5) / 64.0;
+        assert!((alpha(x) - expected).abs() < 0.04, "{x}: {}", alpha(x));
+    }
+    eprintln!("motion blur: {blurred:?}");
+}

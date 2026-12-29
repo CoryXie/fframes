@@ -111,7 +111,7 @@ Each one ends with its tests green and a picture to look at.
 | M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | Works. Equal to the CPU; 0.7 to 3.0 s. Instances are still copied, and nothing is cached between frames |
 | M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | Done, except adaptive sampling. G3 is met; G2 in time, see below |
 | M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | Done, see below. Left out: anisotropy, and `KHR_materials_sheen` in glTF files (set `sheen` in code) |
-| M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | |
+| M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | Done, see below. Fog is that of the rasterizer, without beams of light, which are part of M6 |
 | M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | |
 | M7 | Command line and preview (progressive), Skia layer without read back, documentation, example film | An example film renders with one command | |
 
@@ -129,16 +129,20 @@ Each one ends with its tests green and a picture to look at.
 | glass (clear, frosted, water, tinted) | 0.23 % | 1.8 % |
 | skin (skin, wax, a glossy solid, light from behind) | 0.18 % | 2.8 % |
 | cloth (velvet, matte cloth) | 0.23 % | 1.4 % |
+| lens (lens blur and motion blur) | 0.03 % | 0.5 % |
+| sparks (particles that light a floor) | 0.19 % | 1.1 % |
+| catcher (shadows on paper) | 0.01 % | 0.2 % |
 
 With `--features gpu` the same scenes run on the GPU, in the order of the table: 0.15 %, 0.20 %,
-0.05 %, 0.59 %, 0.21 %, 0.18 % and 0.23 % for the mean, and 1.0 %, 2.0 %, 0.4 %, 1.1 %, 1.5 %,
-3.0 % and 1.2 % for the blocks. The CPU and the GPU take the same random
+0.05 %, 0.59 %, 0.21 %, 0.18 %, 0.23 %, 0.04 %, 0.20 % and 0.01 % for the mean, and 1.0 %, 2.0 %,
+0.4 %, 1.1 %, 1.5 %, 3.0 %, 1.2 %, 0.3 %, 0.6 % and 0.1 % for the blocks. The CPU and the GPU take the same random
 numbers, and `tests/path_tracing_gpu.rs` finds a difference of 0.001 % between them.
 
 Skin follows `RANDOM_WALK` of Cycles: light bends on its way in, wanders under the surface and
 leaves in all directions. As in Cycles, a surface comes out a little darker than its
 color: 0.76, 0.44, 0.16 for 0.8, 0.5, 0.2.
-Speed and flicker (G2, G3) are not measured yet for glass, skin and cloth.
+
+Motion blur is the mean of moments, 32 in the scene `lens`. They share the samples.
 
 ### Results of G2
 
@@ -153,8 +157,16 @@ between frames (`use_persistent_data`), fframes includes everything. Both use Op
 | studio | 2.1 s | 5.1 s | 0.015 | 0.012 | 0.075 and 0.060 |
 | sunlight | 1.4 s | 4.9 s | 0.008 | 0.008 | 0.040 and 0.047 |
 | bulbs | 1.8 s | 4.4 s | 0.010 | 0.010 | 0.044 and 0.047 |
+| glass | 2.9 s | 6.7 s | 0.017 | 0.016 | 0.079 and 0.076 |
+| skin | 6.4 s | 6.9 s | 0.026 | 0.028 | 0.168 and 0.188 |
+| cloth | 1.8 s | 4.3 s | 0.004 | 0.005 | 0.010 and 0.011 |
+| lens (32 moments) | 2.9 s | 4.3 s | 0.010 | 0.010 | 0.046 and 0.052 |
+| sparks | 2.3 s | 5.7 s | 0.007 | 0.008 | 0.046 and 0.066 |
+| catcher | 1.9 s | 6.9 s | 0.005 | 0.004 | 0.007 and 0.009 |
 
-Every frame takes less than half the time of Cycles. In the studio Cycles still gets more out of
+Most frames take less than half the time of Cycles. The exceptions are `lens`, at two thirds, and
+skin, which takes about as long as in Cycles: the walk under the surface needs many short rays.
+In the studio Cycles still gets more out of
 each sample, so at the same error the lead there is below 2.
 
 ### Results of G3
@@ -168,6 +180,12 @@ the square root of 2. `flicker` in `tests/cycles.rs` measures it with a moving c
 | studio | 0.011 | 0.008 | 0.009 |
 | sunlight | 0.005 | 0.003 | 0.005 |
 | bulbs | 0.006 | 0.004 | 0.006 |
+| glass | 0.011 | 0.008 | 0.009 |
+| skin | 0.012 | 0.008 | 0.012 |
+| cloth | 0.003 | 0.002 | 0.003 |
+| lens | 0.006 | 0.004 | 0.005 |
+| sparks | 0.004 | 0.003 | 0.004 |
+| catcher | 0.003 | 0.003 | 0.004 |
 
 `TracedShot` takes the mean over up to five frames along the surfaces. What moves over a surface,
 such as a reflection, only mixes where it looks the same, and flickers as before.

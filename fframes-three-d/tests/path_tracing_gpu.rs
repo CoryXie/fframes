@@ -245,3 +245,73 @@ fn the_denoiser_removes_the_grain_and_keeps_the_picture() {
     let alpha = |image: &LinearPixels| image.rgba.iter().map(|p| p[3]).collect::<Vec<_>>();
     assert_eq!(alpha(&grain), alpha(&clean));
 }
+
+#[test]
+fn a_shot_flickers_less_than_its_frames() {
+    if !PathTracing::can_denoise()
+        || !Renderer::new(1, 1)
+            .path_traced(PathTracing::default())
+            .uses_gpu()
+    {
+        eprintln!("no denoiser or no GPU with ray tracing, skipped");
+        return;
+    }
+    // The camera moves, a cube turns, and its shadow and its reflections go with it.
+    let (scene, camera) = everything();
+    let pose = |index: usize| {
+        let t = index as f32 / 24.0;
+        let mut scene = scene.clone();
+        let cube = Node::mesh(
+            Geometry::cuboid(0.6, 0.6, 0.6),
+            Material::standard(0xdd9933),
+        );
+        scene.add(cube.at(0.0, 1.0, 1.0).rotate_y(t * 2.0));
+        let mut camera = camera.at(0.8 + t, 1.9, 4.6);
+        camera.focus = None;
+        (scene, camera)
+    };
+    let settings = |samples, seed, denoise| PathTracing {
+        seed,
+        denoise,
+        ..PathTracing::samples(samples)
+    };
+    let renderer = Renderer::new(384, 256);
+    let (now, view) = pose(2);
+    let render = |s| renderer.clone().path_traced(s).render_linear(&now, &view);
+    let exact = render(settings(4096, 1, false));
+    // What changes between two renders of one moment is what flickers in a film.
+    let measure = |name: &str, images: [LinearPixels; 2]| {
+        common::save(&format!("shot_{name}"), &to_pixels(&images[0]));
+        let flicker = common::error(&images[0], &images[1]) / 2f64.sqrt();
+        let error = common::error(&images[0], &exact);
+        eprintln!("{name}: error {error:.4}, flicker {flicker:.4}");
+        (error, flicker)
+    };
+    let single = measure(
+        "single",
+        [100, 200].map(|seed| render(settings(16, seed, true))),
+    );
+    let even = measure(
+        "even",
+        [100, 200].map(|seed| {
+            let renderer = renderer.clone().path_traced(settings(16, seed, true));
+            TracedShot::new(renderer, 0..5).render_linear(2, pose)
+        }),
+    );
+    common::save("shot_exact", &to_pixels(&exact));
+    // The scene is small and full of edges, which only more samples make calmer. `flicker` in
+    // tests/cycles.rs measures pictures of a film.
+    assert!(even.1 < single.1 * 0.85);
+    assert!(even.0 < single.0);
+}
+
+fn to_pixels(image: &LinearPixels) -> Pixels {
+    let byte = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+    Pixels {
+        width: image.width,
+        height: image.height,
+        rgba: (image.rgba.iter())
+            .flat_map(|p| [byte(p[0]), byte(p[1]), byte(p[2]), 255])
+            .collect(),
+    }
+}

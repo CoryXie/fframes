@@ -24,6 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.22"
 # Runs on the current thread in wasm.
 rayon = "1.10"
+half = "2"
 ttf-parser = "0.25.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

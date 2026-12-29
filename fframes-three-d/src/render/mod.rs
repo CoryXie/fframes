@@ -344,6 +344,11 @@ impl Renderer {
                 *p *= scale;
             }
         }
+        self.finish(hdr)
+    }
+
+    /// Bloom and tone mapping.
+    pub(crate) fn finish(&self, mut hdr: Vec<Vec4>) -> Pixels {
         let (width, height) = (self.width as usize, self.height as usize);
         if let Some(bloom) = &self.bloom {
             post::bloom(&mut hdr, width, height, bloom);

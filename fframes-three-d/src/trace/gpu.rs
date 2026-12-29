@@ -9,7 +9,7 @@ use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
-use super::{Lens, PathTracing, Traced, Tracer, bsdf, sky};
+use super::{Lens, PathTracing, Traced, Tracer, bsdf, film, sky};
 use crate::render::prepare::LightKind;
 use crate::scene::Background;
 use crate::{Blending, Camera, Scene, Shading, Side, Texture};
@@ -138,7 +138,10 @@ pub(crate) fn render(
     let lens = Lens::new(camera, width, height);
     let device = device.lock().unwrap_or_else(PoisonError::into_inner);
     match device.trace(&tracer, &data, &lens, (width as u32, height as u32), seed) {
-        Ok(pixels) => Some(pixels),
+        Ok(mut traced) => {
+            (traced.positions, traced.triangles) = tracer.into_triangles();
+            Some(traced)
+        }
         Err(error) => {
             eprintln!("path tracing on the GPU failed, the CPU renders: {error}");
             None
@@ -515,7 +518,7 @@ impl Device {
         let vertices = self.buffer(&data.vertices, Usage::BLAS_INPUT);
         let indices = self.buffer(&data.indices, Usage::BLAS_INPUT);
         let structure = self.structure(&vertices, &indices, data);
-        let size = u64::from(width) * u64::from(height) * 48;
+        let size = u64::from(width) * u64::from(height) * 64;
         let output = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light"),
             size,
@@ -618,16 +621,32 @@ impl Device {
             .slice(..)
             .get_mapped_range()
             .map_err(|e| e.to_string())?;
-        let pixels: &[[[f32; 4]; 3]] = bytemuck::cast_slice(&view);
+        let pixels: &[[[f32; 4]; 4]] = bytemuck::cast_slice(&view);
         let plane = |k: usize| {
             (pixels.par_iter())
                 .map(|p| Vec4::from_array(p[k]) / samples as f32)
                 .collect()
         };
+        let hits = (pixels.par_iter())
+            .map(|p| {
+                let [triangle, x, y, distance] = p[3];
+                if distance < 0.0 {
+                    return film::Hit::NONE;
+                }
+                film::Hit {
+                    triangle: triangle.to_bits(),
+                    weights: Vec2::new(x, y),
+                    distance,
+                }
+            })
+            .collect();
         Ok(Traced {
             light: plane(0),
             albedo: plane(1),
             normal: plane(2),
+            hits,
+            positions: Vec::new(),
+            triangles: Vec::new(),
         })
     }
 }

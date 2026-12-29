@@ -297,6 +297,48 @@ fn speed() {
     }
 }
 
+/// How much the pictures of a shot with a moving camera differ between two sets of random
+/// numbers, which is what flickers. 960 x 540 with 64 samples.
+#[test]
+#[ignore = "a benchmark"]
+fn flicker() {
+    for (name, build) in SCENES {
+        let (scene, camera) = build();
+        let pose = |index: usize| {
+            let mut camera = camera;
+            camera.position.x += 0.02 * (index as f32 - 2.0);
+            (scene.clone(), camera)
+        };
+        let renderer = |seed| {
+            Renderer::new(960, 540).path_traced(PathTracing {
+                clamp: 0.0,
+                seed,
+                ..PathTracing::samples(64)
+            })
+        };
+        let exact = PathTracing {
+            clamp: 0.0,
+            denoise: false,
+            ..PathTracing::samples(4096)
+        };
+        let exact = renderer(0)
+            .path_traced(exact)
+            .render_linear(&scene, &camera);
+        let single = [1, 9].map(|seed| renderer(seed).render_linear(&scene, &camera));
+        let start = std::time::Instant::now();
+        let shot = [1, 9].map(|seed| TracedShot::new(renderer(seed), 0..5).render_linear(2, pose));
+        let time = start.elapsed() / 10;
+        for (what, [a, b]) in [("single frames", single), ("a shot", shot)] {
+            println!(
+                "{name}, {what}: error {:.4}, flicker {:.4}",
+                common::error(&a, &exact),
+                common::error(&a, &b) / 2f64.sqrt()
+            );
+        }
+        println!("{name}: {time:.2?} for each frame of the shot");
+    }
+}
+
 /// Writes the scenes for `tests/reference/cycles.py`.
 #[test]
 #[ignore = "writes the scenes for Blender"]

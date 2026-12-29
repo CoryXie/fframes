@@ -277,6 +277,16 @@ impl Denoiser {
         for (light, clean) in traced.light.iter_mut().zip(clean) {
             *light = clean.truncate().max(glam::Vec3::ZERO).extend(light.w);
         }
+        // SAFETY: as above.
+        unsafe {
+            (api.read_buffer)(
+                setup.buffers[1],
+                0,
+                bytes,
+                traced.albedo.as_mut_ptr().cast(),
+            );
+        }
+        self.error()?;
         Ok(())
     }
 }
@@ -303,7 +313,7 @@ pub(crate) fn is_available() -> bool {
     denoiser().is_ok()
 }
 
-/// Removes the grain of the light. It stays when the library is missing.
+/// Removes the grain of the light and of the albedo. It stays when the library is missing.
 pub(crate) fn denoise(traced: &mut Traced, width: usize, height: usize) {
     static WARNING: std::sync::Once = std::sync::Once::new();
     let result = match denoiser() {

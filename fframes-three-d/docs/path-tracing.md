@@ -73,8 +73,9 @@ Scene ──build_world──► World (triangles, materials, lights)       shar
 - **Lights.** Alias tables over emissive triangles by power, and over the texels of the
   environment by radiance.
 - **Denoising.** Intel Open Image Denoise has Metal support, an Apache license, and takes
-  albedo and normals. It is a C++ library, so it is an optional feature that is loaded at run
-  time. A built-in temporal filter covers builds without it.
+  albedo and normals. It is a C++ library, so it is loaded at run time when
+  `scripts/install-oidn.sh` has installed it. Without it the grain stays. `TracedShot` filters
+  over time after it.
 
 ### Choices that were rejected
 
@@ -108,7 +109,7 @@ Each one ends with its tests green and a picture to look at.
 | M0 | Reference harness: scene export, Cycles script, block metric | Cycles against itself with other seeds passes G1 | Done: 0.02 % and 0.9 % |
 | M1 | CPU tracer: BVH, diffuse, metal, plastic, coat, sun, lamps, emissive meshes, environment, textures, opacity | Math and closed form tests, G1 on 4 scenes | Done, see below |
 | M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | Works. Equal to the CPU; 0.7 to 3.0 s. Instances are still copied, and nothing is cached between frames |
-| M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | |
+| M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | Done, except adaptive sampling. G3 is met; G2 in time, see below |
 | M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | |
 | M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | |
 | M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | |
@@ -130,21 +131,37 @@ With `--features gpu` the same scenes run on the GPU: 0.19 %, 0.19 %, 0.05 % and
 mean, and 1.1 %, 1.9 %, 0.4 % and 1.3 % for the blocks. The CPU and the GPU take the same random
 numbers, and `tests/path_tracing_gpu.rs` finds a difference of 0.001 % between them.
 
-### Results of G2, before denoising
+### Results of G2
 
-1080p, 64 samples, M3 Pro, everything included that happens for a frame (`speed` in
-`tests/cycles.rs`, `tests/reference/race.py`). Grain is the relative error against 4096
-samples. It halves with four times the samples, which gives the last column.
+1080p, 64 samples, M3 Pro. The times are those of a frame of a film: Cycles keeps its data
+between frames (`use_persistent_data`), fframes includes everything. Both use Open Image Denoise
+2 with albedo and normals. The error is relative to 4096 samples, at 960 x 540. `speed` in
+`tests/cycles.rs` and `tests/reference/race.py` measure it, one run each.
 
-| Scene | fframes | Cycles | Grain of fframes | Grain of Cycles | Speed at the same grain |
+| Scene | fframes | Cycles | Error of fframes | Error of Cycles | Before denoising |
 | --- | --- | --- | --- | --- | --- |
-| room | 2.98 s | 8.39 s | 0.235 | 0.206 | 2.2 times |
-| studio | 1.32 s | 4.61 s | 0.099 | 0.059 | 1.2 times |
-| sunlight | 0.73 s | 4.52 s | 0.047 | 0.048 | 6 times |
-| bulbs | 1.11 s | 3.60 s | 0.047 | 0.048 | 3.5 times |
+| room | 3.9 s | 9.2 s | 0.029 | 0.027 | 0.216 and 0.206 |
+| studio | 2.1 s | 5.1 s | 0.015 | 0.012 | 0.075 and 0.060 |
+| sunlight | 1.4 s | 4.9 s | 0.008 | 0.008 | 0.040 and 0.047 |
+| bulbs | 1.8 s | 4.4 s | 0.010 | 0.010 | 0.044 and 0.047 |
 
-The studio misses the target of 2. Its softboxes are sampled with plain random numbers, where
-Cycles has a low discrepancy sequence. M3 starts there.
+Every frame takes less than half the time of Cycles. In the studio Cycles still gets more out of
+each sample, so at the same error the lead there is below 2.
+
+### Results of G3
+
+Flicker is the difference between two renders of one moment with other random numbers, divided by
+the square root of 2. `flicker` in `tests/cycles.rs` measures it with a moving camera.
+
+| Scene | One by one | `TracedShot` | Cycles |
+| --- | --- | --- | --- |
+| room | 0.011 | 0.006 | 0.010 |
+| studio | 0.011 | 0.008 | 0.009 |
+| sunlight | 0.005 | 0.003 | 0.005 |
+| bulbs | 0.006 | 0.004 | 0.006 |
+
+`TracedShot` takes the mean over up to five frames along the surfaces. What moves over a surface,
+such as a reflection, only mixes where it looks the same, and flickers as before.
 
 M4 and M6 hold the most work and the most risk, hair above all.
 

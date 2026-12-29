@@ -46,3 +46,8 @@ for name in ("room", "studio", "sunlight", "bulbs"):
         error = ((image - exact) ** 2).mean(axis=2) / (light**2 + 0.01)
         value = np.sqrt(np.minimum(error, 10).mean())
         print(f"RACE {name}: {seconds:.2f} s, {what} {value:.4f}", flush=True)
+    other, _ = run(name, SMALL, 64, 9, True)
+    light = other.mean(axis=2)
+    error = ((image - other) ** 2).mean(axis=2) / (light**2 + 0.01)
+    value = np.sqrt(np.minimum(error, 10).mean() / 2)
+    print(f"RACE {name}: flicker {value:.4f}", flush=True)

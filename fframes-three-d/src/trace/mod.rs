@@ -8,6 +8,7 @@ mod bsdf;
 mod bvh;
 #[cfg(not(target_arch = "wasm32"))]
 mod denoise;
+pub(crate) mod film;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) mod gpu;
 mod sampler;
@@ -46,6 +47,8 @@ use sky::Sky;
 /// let draft = Renderer::new(1920, 1080);
 /// let film = draft.clone().path_traced(PathTracing::default());
 /// ```
+///
+/// For a film use [`TracedShot`](crate::TracedShot), which removes flicker.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PathTracing {
     /// The number of light paths for each pixel. Default 128.
@@ -103,6 +106,11 @@ pub(crate) struct Traced {
     pub albedo: Vec<Vec4>,
     /// The direction of the surface. It guides the denoiser.
     pub normal: Vec<Vec4>,
+    /// The surface in the middle of each pixel.
+    pub hits: Vec<film::Hit>,
+    /// The triangles of the scene in world space, to follow the surfaces to other frames.
+    pub positions: Vec<Vec3>,
+    pub triangles: Vec<[u32; 3]>,
 }
 
 /// What the denoiser needs to know about the surface that a path shows.
@@ -122,20 +130,37 @@ pub(crate) fn render(
     moment: u32,
     gpu: bool,
 ) -> Vec<Vec4> {
+    trace(scene, camera, width, height, settings, moment, gpu).light
+}
+
+fn trace(
+    scene: &Scene,
+    camera: &Camera,
+    width: usize,
+    height: usize,
+    settings: &PathTracing,
+    moment: u32,
+    gpu: bool,
+) -> Traced {
     let seed = settings.seed ^ moment.wrapping_mul(0x9e37_79b9);
+    let cpu = || on_cpu(scene, camera, width, height, settings, seed);
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    let traced = gpu
+    let mut traced = gpu
         .then(|| gpu::render(scene, camera, width, height, settings, seed))
-        .flatten();
+        .flatten()
+        .unwrap_or_else(cpu);
     #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-    let traced = None;
-    let _ = gpu;
-    let mut traced = traced.unwrap_or_else(|| on_cpu(scene, camera, width, height, settings, seed));
+    let mut traced = {
+        let _ = gpu;
+        cpu()
+    };
     #[cfg(not(target_arch = "wasm32"))]
     if settings.denoise {
         denoise::denoise(&mut traced, width, height);
     }
-    std::mem::take(&mut traced.light)
+    // The guides have done their work.
+    traced.normal = Vec::new();
+    traced
 }
 
 fn on_cpu(
@@ -167,14 +192,30 @@ fn on_cpu(
     };
     let pixels: Vec<[Vec4; 3]> = (0..width * height).into_par_iter().map(trace).collect();
     let plane = |k: usize| pixels.iter().map(|p| p[k]).collect();
+    let surface = |i: usize| {
+        let pixel = Vec2::new((i % width) as f32, (i / width) as f32) + 0.5;
+        let ray = lens.center_ray(pixel);
+        let hit = (tracer.bvh).intersect(&ray, |t| !tracer.is_culled(t, ray.direction));
+        hit.map_or(film::Hit::NONE, |hit| film::Hit {
+            triangle: hit.triangle,
+            weights: hit.uv,
+            distance: hit.t,
+        })
+    };
+    let hits = (0..width * height).into_par_iter().map(surface).collect();
+    let (positions, triangles) = tracer.into_triangles();
     Traced {
         light: plane(0),
         albedo: plane(1),
         normal: plane(2),
+        hits,
+        positions,
+        triangles,
     }
 }
 
 /// The camera as a thin lens.
+#[derive(Debug)]
 struct Lens {
     origin: Vec3,
     forward: Vec3,
@@ -198,14 +239,16 @@ impl Lens {
             Some(height) => height * 0.5,
             None => (camera.fov.to_radians() * 0.5).tan(),
         };
+        let up = camera.up_vector();
         let focus = camera
             .focus
             .filter(|f| f.blur > 0.0 && camera.ortho_height.is_none());
         Self {
             origin: camera.position,
             forward: camera.forward(),
-            right: camera.right() * half * size.x / size.y,
-            up: camera.up_vector() * half,
+            // `Camera::right` leaves out the roll.
+            right: camera.forward().cross(up) * half * size.x / size.y,
+            up: up * half,
             size,
             shift: camera.shift,
             orthographic: camera.ortho_height.is_some(),
@@ -231,6 +274,42 @@ impl Lens {
         } else {
             (self.origin, self.forward + offset)
         };
+        self.clipped(origin, direction)
+    }
+
+    /// The ray through the middle of the lens.
+    fn center_ray(&self, pixel: Vec2) -> Ray {
+        let p = pixel / self.size * 2.0 - 1.0 - Vec2::new(self.shift.x, -self.shift.y);
+        let offset = self.right * p.x - self.up * p.y;
+        if self.orthographic {
+            self.clipped(self.origin + offset, self.forward)
+        } else {
+            self.clipped(self.origin, self.forward + offset)
+        }
+    }
+
+    /// The pixel that shows `point`, `None` when it is behind the camera.
+    fn project(&self, point: Vec3) -> Option<Vec2> {
+        let to = point - self.origin;
+        if self.orthographic {
+            return Some(self.pixel(to));
+        }
+        self.project_direction(to)
+    }
+
+    /// The pixel that shows what is infinitely far in `direction`.
+    fn project_direction(&self, direction: Vec3) -> Option<Vec2> {
+        let depth = direction.dot(self.forward);
+        (depth > 1e-6).then(|| self.pixel(direction / depth))
+    }
+
+    fn pixel(&self, offset: Vec3) -> Vec2 {
+        let along = |axis: Vec3| offset.dot(axis) / axis.length_squared();
+        let p = Vec2::new(along(self.right), -along(self.up));
+        (p + Vec2::new(self.shift.x, -self.shift.y) + 1.0) * 0.5 * self.size
+    }
+
+    fn clipped(&self, origin: Vec3, direction: Vec3) -> Ray {
         // The clip planes are flat, so the distance along the ray depends on its angle.
         let stretch = direction.length() / direction.dot(self.forward);
         let direction = direction.normalize();
@@ -314,6 +393,12 @@ impl<'s> Tracer<'s> {
             lights,
             settings,
         }
+    }
+
+    /// The corners of the triangles in world space.
+    fn into_triangles(self) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let triangles = self.world.tris.iter().map(|t| t.v).collect();
+        (self.world.streams.pos, triangles)
     }
 
     fn build_bvh(&mut self) {

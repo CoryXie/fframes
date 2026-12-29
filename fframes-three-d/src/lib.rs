@@ -129,3 +129,4 @@ pub use scene::{
 };
 pub use texture::Texture;
 pub use trace::PathTracing;
+pub use trace::film::TracedShot;

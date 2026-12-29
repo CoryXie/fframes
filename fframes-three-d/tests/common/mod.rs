@@ -221,6 +221,7 @@ pub fn studs() -> (Scene, Camera) {
 }
 
 /// The relative error of the pixels, as `tests/reference/race.py` measures it for Cycles.
+#[allow(dead_code)] // Not every test file measures errors.
 pub fn error(image: &LinearPixels, exact: &LinearPixels) -> f64 {
     let sum: f64 = (image.rgba.iter().zip(&exact.rgba))
         .map(|(a, b)| {

@@ -60,7 +60,7 @@ struct Light {
 // Probability and running sum: the rows, then the cells of each row.
 @group(0) @binding(11) var<storage, read> sky_cells: array<vec2f>;
 @group(0) @binding(12) var<storage, read> albedos: array<vec2f>;
-// Light and coverage, albedo, normal of each pixel.
+// Light and coverage, albedo, normal and the surface in the middle of each pixel.
 @group(0) @binding(13) var<storage, read_write> output: array<vec4f>;
 
 const PI = 3.14159265358979;
@@ -655,7 +655,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         if is_finite(light) { sum += light; }
         albedo_sum += guide_albedo; normal_sum += guide_normal;
     }
-    output[index * 3u] += sum;
-    output[index * 3u + 1u] += vec4f(albedo_sum, 0.0);
-    output[index * 3u + 2u] += vec4f(normal_sum, 0.0);
+    output[index * 4u] += sum;
+    output[index * 4u + 1u] += vec4f(albedo_sum, 0.0);
+    output[index * 4u + 2u] += vec4f(normal_sum, 0.0);
+    if u.run.x == 0u {
+        let p = (vec2f(id.xy) + 0.5) / vec2f(u.size) * 2.0 - 1.0 - vec2f(u.shift.x, -u.shift.y);
+        let across = u.right * p.x - u.up * p.y;
+        let straight = (u.flags & 1u) != 0u;
+        let origin = select(u.origin, u.origin + across, straight);
+        let toward = select(u.forward + across, u.forward, straight);
+        let stretch = length(toward) / dot(toward, u.forward);
+        let direction = normalize(toward);
+        let hit = find(origin + direction * (u.near * stretch), direction, (u.far - u.near) * stretch, true);
+        output[index * 4u + 3u] = vec4f(bitcast<f32>(hit.triangle & 0x3fffffffu), hit.w1, hit.w2,
+            select(hit.t, -1.0, hit.triangle == NONE));
+    }
 }

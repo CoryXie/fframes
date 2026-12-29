@@ -1403,6 +1403,7 @@ dependencies = [
  "fframes-media",
  "glam",
  "gltf",
+ "half",
  "image",
  "libloading",
  "lru",

@@ -1,0 +1,351 @@
+//! Compares the path tracer with Blender Cycles. The reference values are in
+//! `tests/reference`, so the comparison needs no Blender. `tests/reference/cycles.py` says
+//! how to make them again.
+#![allow(clippy::unreadable_literal)]
+
+use std::f32::consts::{PI, TAU};
+use std::fmt::Write;
+
+use fframes_three_d::*;
+
+#[allow(dead_code)]
+mod common;
+
+const WIDTH: u32 = 256;
+const HEIGHT: u32 = 144;
+
+fn gray(value: f32) -> Rgb {
+    Rgb::linear(value, value, value)
+}
+
+/// A room with a lamp in the ceiling: light that bounces, and colors that spill.
+fn room() -> (Scene, Camera) {
+    let mut scene = Scene::new();
+    let matte = |color: Rgb| Material::standard(color).specular(0.0);
+    let mut wall = |at: Vec3, size: Vec3, color: Rgb| {
+        let geometry = Geometry::cuboid(size.x, size.y, size.z);
+        scene.add(Node::mesh(geometry, matte(color)).with_position(at));
+    };
+    let white = gray(0.73);
+    wall(vec3(0.0, -0.05, 0.0), vec3(3.4, 0.1, 2.2), white);
+    wall(vec3(0.0, 2.05, 0.0), vec3(3.4, 0.1, 2.2), white);
+    wall(vec3(0.0, 1.0, -1.05), vec3(3.4, 2.2, 0.1), white);
+    wall(
+        vec3(-1.65, 1.0, 0.0),
+        vec3(0.1, 2.2, 2.2),
+        Rgb::linear(0.65, 0.05, 0.05),
+    );
+    wall(
+        vec3(1.65, 1.0, 0.0),
+        vec3(0.1, 2.2, 2.2),
+        Rgb::linear(0.12, 0.45, 0.15),
+    );
+    let lamp = Material::standard(gray(0.0))
+        .specular(0.0)
+        .emissive(Rgb::linear(1.0, 0.85, 0.6), 12.0);
+    scene.add(Node::mesh(Geometry::cuboid(0.9, 0.02, 0.5), lamp).at(0.0, 1.985, 0.0));
+    scene.add(
+        Node::mesh(
+            Geometry::sphere(0.42, 64, 32),
+            Material::metal(Rgb::linear(0.95, 0.7, 0.35), 0.2),
+        )
+        .at(-0.75, 0.42, -0.2),
+    );
+    scene.add(
+        Node::mesh(
+            Geometry::sphere(0.35, 64, 32),
+            Material::standard(Rgb::linear(0.1, 0.25, 0.7)).roughness(0.25),
+        )
+        .at(0.75, 0.35, 0.25),
+    );
+    scene.add(
+        Node::mesh(Geometry::cuboid(0.5, 0.9, 0.5), matte(white))
+            .at(0.15, 0.45, -0.5)
+            .rotate_y(0.4),
+    );
+    let camera = Camera::perspective(40.0)
+        .at(0.0, 1.0, 3.6)
+        .look_at(vec3(0.0, 0.95, 0.0));
+    (scene, camera)
+}
+
+/// Products in the studio: sharp and wide reflections of softboxes.
+fn studio() -> (Scene, Camera) {
+    let mut scene = Scene::new()
+        .environment(Environment::studio().intensity(1.5))
+        .background(Background::Environment { blur: 0.0 });
+    let materials = [
+        Material::metal(gray(0.9), 0.1),
+        Material::metal(Rgb::linear(0.9, 0.5, 0.25), 0.45),
+        Material::standard(Rgb::linear(0.6, 0.04, 0.03))
+            .roughness(0.5)
+            .clearcoat(1.0),
+        Material::standard(gray(0.8)).roughness(0.9),
+    ];
+    for (i, material) in materials.into_iter().enumerate() {
+        let x = (i as f32 - 1.5) * 1.05;
+        scene.add(Node::mesh(Geometry::sphere(0.48, 64, 32), material).at(x, 0.48, 0.0));
+    }
+    scene.add(Node::mesh(
+        Geometry::cuboid(12.0, 0.02, 12.0).translate(0.0, -0.01, 0.0),
+        Material::standard(gray(0.35)).roughness(0.4),
+    ));
+    let camera = Camera::perspective(28.0)
+        .at(0.6, 1.3, 5.2)
+        .look_at(vec3(0.0, 0.4, 0.0));
+    (scene, camera)
+}
+
+/// Outside in the sun.
+fn sunlight() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(
+        Rgb::linear(0.35, 0.5, 0.8),
+        PI * 0.6,
+    )));
+    let sun = Light::sun(Rgb::linear(1.0, 0.92, 0.8), 6.0, vec3(2.0, 2.5, 1.5));
+    scene.add(Node::light(sun.softness(3f32.to_radians())));
+    scene.add(Node::mesh(
+        Geometry::cuboid(20.0, 0.02, 20.0).translate(0.0, -0.01, 0.0),
+        Material::standard(Rgb::linear(0.45, 0.4, 0.3)).specular(0.0),
+    ));
+    scene.add(
+        Node::mesh(
+            Geometry::torus(0.5, 0.2, 32, 64),
+            Material::standard(Rgb::linear(0.8, 0.2, 0.05)).roughness(0.35),
+        )
+        .at(-0.9, 0.7, 0.0)
+        .rotate_y(0.5),
+    );
+    scene.add(
+        Node::mesh(
+            Geometry::cylinder(0.4, 0.4, 1.4, 48),
+            Material::metal(Rgb::linear(0.6, 0.65, 0.7), 0.35),
+        )
+        .at(0.6, 0.7, -0.3),
+    );
+    let camera = Camera::perspective(34.0)
+        .at(0.0, 1.8, 5.0)
+        .look_at(vec3(0.0, 0.6, 0.0));
+    (scene, camera)
+}
+
+/// Two bulbs over a row of materials from smooth to rough.
+fn bulbs() -> (Scene, Camera) {
+    let mut scene = Scene::new();
+    let warm = Light::point(Rgb::linear(1.0, 0.75, 0.5), 5.0, 0.0).softness(0.12);
+    let cold = Light::point(Rgb::linear(0.5, 0.7, 1.0), 4.0, 0.0).softness(0.05);
+    scene.add(Node::light(warm).at(-1.4, 1.9, 1.0));
+    scene.add(Node::light(cold).at(1.6, 1.5, 0.8));
+    for i in 0..5 {
+        let roughness = 0.2 + 0.2 * i as f32;
+        let x = (i as f32 - 2.0) * 0.8;
+        for (z, y, material) in [
+            (0.35, 0.3, Material::standard(gray(0.5))),
+            (-0.5, 0.3, Material::metal(gray(0.8), 0.0)),
+        ] {
+            let ball = Geometry::sphere(0.3, 48, 24);
+            scene.add(Node::mesh(ball, material.roughness(roughness)).at(x, y, z));
+        }
+    }
+    scene.add(Node::mesh(
+        Geometry::cuboid(12.0, 0.02, 12.0).translate(0.0, -0.01, 0.0),
+        Material::standard(gray(0.5)).specular(0.0),
+    ));
+    let camera = Camera::perspective(32.0)
+        .at(0.0, 2.2, 5.0)
+        .look_at(vec3(0.0, 0.25, 0.0));
+    (scene, camera)
+}
+
+type Build = fn() -> (Scene, Camera);
+const SCENES: [(&str, Build); 4] = [
+    ("room", room),
+    ("studio", studio),
+    ("sunlight", sunlight),
+    ("bulbs", bulbs),
+];
+
+/// The means of the 8 x 8 pixel blocks.
+fn blocks(image: &LinearPixels) -> Vec<Vec3> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    let mut sums = vec![Vec3::ZERO; w / 8 * (h / 8)];
+    for (i, [r, g, b, _]) in image.rgba.iter().enumerate() {
+        sums[(i / w) / 8 * (w / 8) + (i % w) / 8] += vec3(*r, *g, *b) / 64.0;
+    }
+    sums
+}
+
+fn reference(name: &str) -> Vec<Vec3> {
+    let path = format!("{}/tests/reference/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    text.lines()
+        .skip(1)
+        .map(|line| {
+            let mut v = line.split(' ').map(|v| v.parse().unwrap());
+            vec3(v.next().unwrap(), v.next().unwrap(), v.next().unwrap())
+        })
+        .collect()
+}
+
+/// The error of the mean of the picture, and the error that 95 % of the blocks stay below.
+/// Both are relative; `+ 0.01` keeps black blocks from counting.
+fn errors(found: &[Vec3], expected: &[Vec3]) -> (f32, f32) {
+    assert_eq!(found.len(), expected.len());
+    let mean = |v: &[Vec3]| v.iter().sum::<Vec3>() / v.len() as f32;
+    let whole = ((mean(found) - mean(expected)) / mean(expected)).abs();
+    let mut each: Vec<f32> = found
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| (*a - *b).abs().element_sum() / (b.element_sum() + 0.01))
+        .collect();
+    each.sort_by(f32::total_cmp);
+    (whole.max_element(), each[each.len() * 95 / 100])
+}
+
+fn compare(name: &str) {
+    let (scene, camera) = SCENES.iter().find(|s| s.0 == name).unwrap().1();
+    // Debug builds are about 50 times slower. They only look for large mistakes.
+    let (samples, limit) = if cfg!(debug_assertions) {
+        (48, 0.12)
+    } else {
+        (1024, 0.05)
+    };
+    let settings = PathTracing {
+        clamp: 0.0,
+        ..PathTracing::samples(samples)
+    };
+    let renderer = Renderer::new(WIDTH, HEIGHT).path_traced(settings);
+    let start = std::time::Instant::now();
+    let image = renderer.render_linear(&scene, &camera);
+    let seconds = start.elapsed();
+    common::save(
+        &format!("traced_{name}"),
+        &renderer
+            .clone()
+            .path_traced(PathTracing::samples(samples / 4))
+            .render_pixels(&scene, &camera),
+    );
+    let (whole, most) = errors(&blocks(&image), &reference(name));
+    eprintln!(
+        "{name}: mean {:.2} %, 95 % of the blocks {:.2} %, {seconds:.1?}",
+        whole * 100.0,
+        most * 100.0
+    );
+    assert!(whole < 0.02 && most < limit, "{name}: {whole} {most}");
+}
+
+#[test]
+fn room_matches_cycles() {
+    compare("room");
+}
+
+#[test]
+fn studio_matches_cycles() {
+    compare("studio");
+}
+
+#[test]
+fn sunlight_matches_cycles() {
+    compare("sunlight");
+}
+
+#[test]
+fn bulbs_match_cycles() {
+    compare("bulbs");
+}
+
+/// Writes the scenes for `tests/reference/cycles.py`.
+#[test]
+#[ignore = "writes the scenes for Blender"]
+fn export() {
+    let dir = std::env::temp_dir().join("fframes_cycles");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = |v: &[Vec3]| {
+        let mut text = String::from("[");
+        for (i, p) in v.iter().enumerate() {
+            let comma = if i > 0 { "," } else { "" };
+            write!(text, "{comma}{},{},{}", p.x, p.y, p.z).unwrap();
+        }
+        text + "]"
+    };
+    for (name, build) in SCENES {
+        let (scene, camera) = build();
+        let (mut meshes, mut lights) = (Vec::new(), Vec::new());
+        let mut ambient = Vec3::ZERO;
+        for (_, node) in scene.nodes() {
+            let m = node.local_matrix();
+            match &node.object {
+                Object::Mesh(mesh) => {
+                    let g = &mesh.geometry;
+                    let place = |p: &Vec3| m.transform_point3(*p);
+                    let turn = |n: &Vec3| m.transform_vector3(*n).normalize();
+                    let positions: Vec<Vec3> = g.positions.iter().map(place).collect();
+                    let normals: Vec<Vec3> = g.normals.iter().map(turn).collect();
+                    let s = &mesh.material;
+                    let emissive = s.emissive.0 * s.emissive_intensity;
+                    meshes.push(format!(
+                        r#"{{"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"emissive":{}}}}}"#,
+                        list(&positions),
+                        list(&normals),
+                        g.indices,
+                        list(&[s.color.0]),
+                        s.metalness,
+                        s.roughness,
+                        s.specular,
+                        s.clearcoat,
+                        s.clearcoat_roughness,
+                        list(&[emissive]),
+                    ));
+                }
+                Object::Light(Light::Ambient { color, intensity }) => {
+                    ambient += color.0 * *intensity / PI;
+                }
+                Object::Light(Light::Directional(l)) => lights.push(format!(
+                    r#"{{"kind":"SUN","color":{},"intensity":{},"direction":{},"angle":{}}}"#,
+                    list(&[l.color.0]),
+                    l.intensity,
+                    list(&[l.direction]),
+                    l.angle,
+                )),
+                Object::Light(Light::Point(l)) => lights.push(format!(
+                    r#"{{"kind":"POINT","color":{},"intensity":{},"position":{},"radius":{}}}"#,
+                    list(&[l.color.0]),
+                    l.intensity,
+                    list(&[node.position]),
+                    l.radius,
+                )),
+                _ => {}
+            }
+        }
+        let json = format!(
+            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"lights":[{}],"camera":{{"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
+            meshes.join(","),
+            lights.join(","),
+            camera.fov,
+            list(&[camera.position]),
+            list(&[camera.right()]),
+            list(&[camera.up_vector()]),
+            list(&[camera.forward()]),
+        );
+        std::fs::write(dir.join(format!("{name}.json")), json).unwrap();
+
+        // The sky in the panorama layout of Blender, whose up is +Z, from the bottom row up.
+        let (w, h) = (2048, 1024);
+        let mut sky = Vec::with_capacity(w * h * 12);
+        for i in 0..w * h {
+            let u = ((i % w) as f32 + 0.5) / w as f32;
+            let v = ((i / w) as f32 + 0.5) / h as f32;
+            let (azimuth, height) = ((0.5 - u) * TAU, (v - 0.5) * PI);
+            let dir = vec3(
+                height.cos() * azimuth.cos(),
+                height.cos() * azimuth.sin(),
+                height.sin(),
+            );
+            let color = scene.environment.radiance(dir, 0.0) + ambient;
+            sky.extend(color.to_array().iter().flat_map(|c| c.to_le_bytes()));
+        }
+        std::fs::write(dir.join(format!("{name}.sky")), sky).unwrap();
+    }
+    println!("{}", dir.display());
+}

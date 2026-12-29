@@ -1,0 +1,147 @@
+"""Renders the scenes of tests/cycles.rs with Blender Cycles and writes the reference values.
+
+    cargo test -p fframes_three_d --release --test cycles -- --ignored export
+    blender -b --factory-startup --python-exit-code 1 -P tests/reference/cycles.py -- DIR [SEED]
+
+DIR is the directory that the first command prints. The result, the mean light of each
+8 x 8 pixel block, goes to DIR/<scene>.txt. Copy it to tests/reference.
+"""
+
+import json
+import math
+import os
+import sys
+import time
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+
+args = sys.argv[sys.argv.index("--") + 1 :]
+folder, seed = args[0], int(args[1]) if len(args) > 1 else 0
+
+
+def shader(material, spec):
+    material.use_nodes = True
+    node = material.node_tree.nodes["Principled BSDF"]
+    node.distribution = "MULTI_GGX"
+    values = {
+        "Base Color": (*spec["color"], 1),
+        "Metallic": spec["metalness"],
+        "Roughness": spec["roughness"],
+        "IOR": 1.5,
+        "Specular IOR Level": 0.5 * spec["specular"],
+        "Coat Weight": spec["clearcoat"],
+        "Coat Roughness": spec["clearcoat_roughness"],
+        "Coat IOR": 1.5,
+        "Emission Color": (*spec["emissive"], 1),
+        "Emission Strength": 1.0 if any(spec["emissive"]) else 0.0,
+    }
+    for name, value in values.items():
+        node.inputs[name].default_value = value
+
+
+def load(spec):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    for i, item in enumerate(spec["meshes"]):
+        mesh = bpy.data.meshes.new(f"mesh{i}")
+        points = np.array(item["positions"]).reshape(-1, 3)
+        faces = np.array(item["indices"]).reshape(-1, 3)
+        mesh.from_pydata(points.tolist(), [], faces.tolist())
+        mesh.polygons.foreach_set("use_smooth", [True] * len(faces))
+        normals = np.array(item["normals"]).reshape(-1, 3)
+        mesh.normals_split_custom_set(normals[faces.reshape(-1)].tolist())
+        material = bpy.data.materials.new(f"material{i}")
+        shader(material, item["material"])
+        mesh.materials.append(material)
+        scene.collection.objects.link(bpy.data.objects.new(f"mesh{i}", mesh))
+
+    for i, item in enumerate(spec["lights"]):
+        light = bpy.data.lights.new(f"light{i}", item["kind"])
+        light.color = item["color"]
+        thing = bpy.data.objects.new(f"light{i}", light)
+        if item["kind"] == "SUN":
+            light.energy, light.angle = item["intensity"], item["angle"]
+            thing.rotation_mode = "QUATERNION"
+            thing.rotation_quaternion = Vector(item["direction"]).to_track_quat("-Z", "Y")
+        else:
+            # From candela to watts of a sphere that shines in all directions.
+            light.energy = item["intensity"] * 4 * math.pi
+            light.shadow_soft_size = item["radius"]
+            thing.location = item["position"]
+        scene.collection.objects.link(thing)
+
+    camera = bpy.data.cameras.new("camera")
+    camera.sensor_fit = "VERTICAL"
+    camera.angle = math.radians(spec["camera"]["fov"])
+    thing = bpy.data.objects.new("camera", camera)
+    right, up, forward, at = (Vector(spec["camera"][k]) for k in ("right", "up", "forward", "at"))
+    thing.matrix_world = Matrix((right, up, -forward)).transposed().to_4x4()
+    thing.location = at
+    scene.collection.objects.link(thing)
+    scene.camera = thing
+
+    world = bpy.data.worlds.new("world")
+    scene.world = world
+    world.use_nodes = True
+    background = world.node_tree.nodes["Background"]
+    sky = np.fromfile(os.path.join(folder, spec["name"] + ".sky"), dtype=np.float32)
+    height = int(math.sqrt(len(sky) / 6))
+    image = bpy.data.images.new("sky", 2 * height, height, float_buffer=True, is_data=True)
+    texels = np.ones((2 * height * height, 4), dtype=np.float32)
+    texels[:, :3] = sky.reshape(-1, 3)
+    image.pixels.foreach_set(texels.reshape(-1))
+    node = world.node_tree.nodes.new("ShaderNodeTexEnvironment")
+    node.image = image
+    world.node_tree.links.new(node.outputs["Color"], background.inputs["Color"])
+    return scene
+
+
+def render(scene, spec):
+    preferences = bpy.context.preferences.addons["cycles"].preferences
+    for kind in ("METAL", "OPTIX", "CUDA", "HIP"):
+        try:
+            preferences.compute_device_type = kind
+        except TypeError:
+            continue
+        preferences.get_devices()
+        for device in preferences.devices:
+            device.use = device.type == kind
+        scene.cycles.device = "GPU"
+        break
+    scene.render.engine = "CYCLES"
+    c = scene.cycles
+    c.samples, c.seed = spec["samples"], seed
+    c.use_adaptive_sampling = c.use_denoising = False
+    c.max_bounces = c.diffuse_bounces = c.glossy_bounces = c.transmission_bounces = 8
+    c.sample_clamp_direct = c.sample_clamp_indirect = 0
+    c.blur_glossy = 0
+    c.pixel_filter_type = "BOX"
+    c.filter_width = 1.0
+    r = scene.render
+    r.resolution_x, r.resolution_y, r.resolution_percentage = spec["width"], spec["height"], 100
+    r.image_settings.file_format = "OPEN_EXR"
+    r.image_settings.color_depth = "32"
+    r.filepath = os.path.join(folder, spec["name"] + ".exr")
+    start = time.time()
+    bpy.ops.render.render(write_still=True)
+    seconds = time.time() - start
+    image = bpy.data.images.load(r.filepath)
+    pixels = np.array(image.pixels[:], dtype=np.float32).reshape(r.resolution_y, -1, 4)
+    return pixels[::-1, :, :3], seconds
+
+
+for file in sorted(os.listdir(folder)):
+    if not file.endswith(".json"):
+        continue
+    with open(os.path.join(folder, file)) as f:
+        spec = json.load(f)
+    pixels, seconds = render(load(spec), spec)
+    h, w, _ = pixels.shape
+    blocks = pixels.reshape(h // 8, 8, w // 8, 8, 3).mean(axis=(1, 3))
+    with open(os.path.join(folder, spec["name"] + ".txt"), "w") as f:
+        f.write(f"{w // 8} {h // 8}\n")
+        for r, g, b in blocks.reshape(-1, 3):
+            f.write(f"{r:.6g} {g:.6g} {b:.6g}\n")
+    print(f"REFERENCE {spec['name']}: mean {pixels.mean():.5f}, {seconds:.1f} s")

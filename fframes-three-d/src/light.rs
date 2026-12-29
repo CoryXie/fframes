@@ -39,6 +39,9 @@ pub struct DirectionalLight {
     pub direction: Vec3,
     /// The shadow settings. `None` casts no shadows.
     pub shadow: Option<Shadow>,
+    /// The width of the light in the sky, in radians. It softens the shadows of path tracing.
+    /// [`Light::sun`] sets that of the sun, 0.53 degrees. 0 gives hard shadows.
+    pub angle: f32,
 }
 
 /// The shadow map settings of a [`DirectionalLight`], three.js `light.shadow`.
@@ -79,6 +82,8 @@ pub struct PointLight {
     pub distance: f32,
     /// The exponent of the falloff. 2 is physically correct.
     pub decay: f32,
+    /// The size of the bulb in meters. It softens the shadows of path tracing. Default 0.
+    pub radius: f32,
 }
 
 /// A cone of light, three.js `SpotLight`.
@@ -96,6 +101,8 @@ pub struct SpotLight {
     pub penumbra: f32,
     /// The unit direction of the cone axis, in the space of the node.
     pub direction: Vec3,
+    /// The size of the bulb in meters. It softens the shadows of path tracing. Default 0.
+    pub radius: f32,
 }
 
 impl Light {
@@ -126,12 +133,15 @@ impl Light {
             intensity,
             direction: (-from).normalize_or(Vec3::NEG_Y),
             shadow: None,
+            angle: 0.0,
         })
     }
 
     /// A directional light that casts soft shadows, see [`Light::directional`].
     pub fn sun(color: impl Into<Rgb>, intensity: f32, from: Vec3) -> Self {
-        Self::directional(color, intensity, from).with_shadow(Shadow::default())
+        Self::directional(color, intensity, from)
+            .with_shadow(Shadow::default())
+            .softness(0.53f32.to_radians())
     }
 
     /// A point light with decay 2. `distance` is the range in meters, 0 for no limit.
@@ -141,6 +151,7 @@ impl Light {
             intensity,
             distance,
             decay: 2.0,
+            radius: 0.0,
         })
     }
 
@@ -157,6 +168,7 @@ impl Light {
             angle,
             penumbra,
             direction: Vec3::NEG_Y,
+            radius: 0.0,
         })
     }
 
@@ -164,6 +176,19 @@ impl Light {
     pub fn with_shadow(mut self, shadow: Shadow) -> Self {
         if let Light::Directional(light) = &mut self {
             light.shadow = Some(shadow);
+        }
+        self
+    }
+
+    /// Sets the size of the light source, which softens the shadows of path tracing: the angle
+    /// in the sky in radians for a directional light, the radius in meters for a point or
+    /// spot light.
+    pub fn softness(mut self, size: f32) -> Self {
+        match &mut self {
+            Light::Directional(light) => light.angle = size,
+            Light::Point(light) => light.radius = size,
+            Light::Spot(light) => light.radius = size,
+            Light::Ambient { .. } | Light::Hemisphere { .. } => {}
         }
         self
     }

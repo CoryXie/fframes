@@ -127,7 +127,9 @@ pub(crate) fn shade(ctx: &ShadeContext, draw: &Draw, s: &Surface) -> Vec4 {
         Shading::ShadowCatcher => {
             let mut lit = 1.0;
             for light in &ctx.lights.direct {
-                if let LightKind::Directional { direction, shadow } = &light.kind
+                if let LightKind::Directional {
+                    direction, shadow, ..
+                } = &light.kind
                     && let Some(map) = ctx.shadow(*shadow)
                 {
                     lit *= map.visibility(s.position, face, face.dot(-*direction));
@@ -161,7 +163,7 @@ pub(crate) fn shade(ctx: &ShadeContext, draw: &Draw, s: &Surface) -> Vec4 {
 
 /// The normal `n` bent by the normal map `texel`. `dpdu` and `dpdv` are the directions of
 /// +U and +V. Green points up in the image, that is to -V.
-fn bend(n: Vec3, dpdu: Vec3, dpdv: Vec3, texel: Vec4, scale: f32) -> Vec3 {
+pub(crate) fn bend(n: Vec3, dpdu: Vec3, dpdv: Vec3, texel: Vec4, scale: f32) -> Vec3 {
     let m = texel.truncate() * 2.0 - 1.0;
     let t = (dpdu - n * n.dot(dpdu)).normalize_or_zero();
     let b = (dpdv - n * n.dot(dpdv)).normalize_or_zero();
@@ -224,7 +226,9 @@ fn standard(
     let mut direct = Vec3::ZERO;
     for light in &ctx.lights.direct {
         let (l, radiance) = match &light.kind {
-            LightKind::Directional { direction, shadow } => {
+            LightKind::Directional {
+                direction, shadow, ..
+            } => {
                 let l = -*direction;
                 let mut radiance = light.color;
                 let n_dot_l = face.dot(l);
@@ -240,6 +244,7 @@ fn standard(
                 position,
                 distance,
                 decay,
+                ..
             } => {
                 let d = *position - s.position;
                 let dist = d.length();
@@ -255,6 +260,7 @@ fn standard(
                 decay,
                 cos_outer,
                 cos_inner,
+                ..
             } => {
                 let d = *position - s.position;
                 let dist = d.length();

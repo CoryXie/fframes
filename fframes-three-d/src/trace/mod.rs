@@ -1,0 +1,656 @@
+//! The path tracer on the CPU. `docs/path-tracing.md` has the design.
+//!
+//! Each sample follows light backwards from the camera. At each surface it asks the lights
+//! directly, and it also follows one bounce. Multiple importance sampling joins the two, so
+//! both small bright lights and sharp reflections are clean.
+
+mod bsdf;
+mod bvh;
+mod sampler;
+mod sky;
+
+use glam::{Vec2, Vec3, Vec4};
+use rayon::prelude::*;
+
+use crate::math::smoothstep;
+use crate::render::prepare::{self, LightInfo, LightKind, Lights, World};
+use crate::render::shade::{attenuation, bend, uv_directions};
+use crate::scene::Background;
+use crate::{Blending, Camera, Scene, Shading, Side};
+use bsdf::Bsdf;
+use bvh::{Bvh, Hit, Ray};
+use sampler::{Distribution, Rng, basis, cone, mis, sphere, triangle};
+use sky::Sky;
+
+/// The settings of [`Renderer::path_traced`](crate::Renderer::path_traced).
+///
+/// Path tracing follows light as it bounces between the objects: shadows are soft, colors
+/// spill onto what is near, and everything reflects everything. Any mesh with an emissive
+/// material is a lamp. The scene is the same as for the default renderer.
+///
+/// Too few samples show as grain. Twice the samples need twice the time and leave about 70 %
+/// of it.
+///
+/// Not supported yet: fog, particles, [`Material::shadow_catcher`](crate::Material::shadow_catcher)
+/// (it is invisible), the `Reflector` (reflections need none) and `ao_map` (corners darken by
+/// themselves). Everything renders on the CPU.
+///
+/// ```rust,ignore
+/// let draft = Renderer::new(1920, 1080);
+/// let film = draft.clone().path_traced(PathTracing::default());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PathTracing {
+    /// The number of light paths for each pixel. Default 128.
+    pub samples: u32,
+    /// How often light bounces before it is lost. Default 8.
+    pub bounces: u32,
+    /// The brightest that light can be after a bounce. It removes stray white pixels, and
+    /// takes a little light from reflected lamps. 0 has no limit. Default 10.
+    pub clamp: f32,
+    /// Another number gives other grain. Change it in each frame of a film, so that the grain
+    /// does not stick to the screen. Default 0.
+    pub seed: u32,
+}
+
+impl Default for PathTracing {
+    fn default() -> Self {
+        Self {
+            samples: 128,
+            bounces: 8,
+            clamp: 10.0,
+            seed: 0,
+        }
+    }
+}
+
+impl PathTracing {
+    /// The default settings with another number of samples.
+    pub fn samples(samples: u32) -> Self {
+        Self {
+            samples,
+            ..Self::default()
+        }
+    }
+}
+
+/// Premultiplied linear HDR pixels of the scene.
+pub(crate) fn render(
+    scene: &Scene,
+    camera: &Camera,
+    width: usize,
+    height: usize,
+    settings: &PathTracing,
+    moment: u32,
+) -> Vec<Vec4> {
+    let tracer = Tracer::new(scene, settings);
+    let lens = Lens::new(camera, width, height);
+    let samples = settings.samples.max(1);
+    let seed = settings.seed ^ moment.wrapping_mul(0x9e37_79b9);
+    let mut pixels = vec![Vec4::ZERO; width * height];
+    pixels.par_iter_mut().enumerate().for_each(|(i, pixel)| {
+        let position = Vec2::new((i % width) as f32, (i / width) as f32);
+        for sample in 0..samples {
+            let mut rng = Rng::new(i as u32, sample, seed);
+            let ray = lens.ray(position + rng.next2(), &mut rng);
+            let light = tracer.radiance(ray, &mut rng);
+            if light.is_finite() {
+                *pixel += light;
+            }
+        }
+        *pixel /= samples as f32;
+    });
+    pixels
+}
+
+/// The camera as a thin lens.
+struct Lens {
+    origin: Vec3,
+    forward: Vec3,
+    /// The vectors from the middle of the image plane at distance 1 to its right and top edge.
+    right: Vec3,
+    up: Vec3,
+    size: Vec2,
+    shift: Vec2,
+    orthographic: bool,
+    /// The radius of the lens and the distance that is sharp.
+    aperture: f32,
+    focus: f32,
+    near: f32,
+    far: f32,
+}
+
+impl Lens {
+    fn new(camera: &Camera, width: usize, height: usize) -> Self {
+        let size = Vec2::new(width as f32, height as f32);
+        let half = match camera.ortho_height {
+            Some(height) => height * 0.5,
+            None => (camera.fov.to_radians() * 0.5).tan(),
+        };
+        let focus = camera
+            .focus
+            .filter(|f| f.blur > 0.0 && camera.ortho_height.is_none());
+        Self {
+            origin: camera.position,
+            forward: camera.forward(),
+            right: camera.right() * half * size.x / size.y,
+            up: camera.up_vector() * half,
+            size,
+            shift: camera.shift,
+            orthographic: camera.ortho_height.is_some(),
+            // The blur is given for the far background, in pixels of a frame of 1080 lines.
+            aperture: focus.map_or(0.0, |f| f.blur / 540.0 * half * f.distance),
+            focus: focus.map_or(1.0, |f| f.distance),
+            near: camera.near,
+            far: camera.far,
+        }
+    }
+
+    fn ray(&self, pixel: Vec2, rng: &mut Rng) -> Ray {
+        let p = pixel / self.size * 2.0 - 1.0 - Vec2::new(self.shift.x, -self.shift.y);
+        let offset = self.right * p.x - self.up * p.y;
+        let (origin, direction) = if self.orthographic {
+            (self.origin + offset, self.forward)
+        } else if self.aperture > 0.0 {
+            let (sin, cos) = (rng.next() * std::f32::consts::TAU).sin_cos();
+            let radius = rng.next().sqrt() * self.aperture;
+            let on_lens = (self.right.normalize() * cos + self.up.normalize() * sin) * radius;
+            let sharp = (self.forward + offset) * self.focus;
+            (self.origin + on_lens, sharp - on_lens)
+        } else {
+            (self.origin, self.forward + offset)
+        };
+        // The clip planes are flat, so the distance along the ray depends on its angle.
+        let stretch = direction.length() / direction.dot(self.forward);
+        let direction = direction.normalize();
+        Ray {
+            origin: origin + direction * (self.near * stretch),
+            direction,
+            max: (self.far - self.near) * stretch,
+        }
+    }
+}
+
+/// A triangle that shines.
+struct Emitter {
+    triangle: u32,
+    area: f32,
+}
+
+struct Tracer<'s> {
+    world: World<'s>,
+    lights: Lights,
+    bvh: Bvh,
+    emitters: Vec<Emitter>,
+    /// The emitters by power.
+    emitter_choice: Distribution,
+    /// The index in `emitters` of each triangle, `u32::MAX` for the others.
+    emitter_of: Vec<u32>,
+    sky: Sky<'s>,
+    background: &'s Background,
+    settings: &'s PathTracing,
+}
+
+/// A point on a triangle.
+struct Point {
+    position: Vec3,
+    /// The normal of the triangle, on the side of its front.
+    face: Vec3,
+    uv: Vec2,
+    color: Vec4,
+    draw: usize,
+}
+
+impl<'s> Tracer<'s> {
+    fn new(scene: &'s Scene, settings: &'s PathTracing) -> Self {
+        let (mut world, lights) = prepare::build_world(scene);
+        let World { tris, draws, .. } = &mut world;
+        tris.retain(|t| draws[t.draw as usize].material.shading != Shading::ShadowCatcher);
+        let corners: Vec<[Vec3; 3]> = world
+            .tris
+            .iter()
+            .map(|t| t.v.map(|i| world.streams.pos[i as usize]))
+            .collect();
+        let mut emitters = Vec::new();
+        let mut power = Vec::new();
+        let mut emitter_of = vec![u32::MAX; corners.len()];
+        for (i, [a, b, c]) in corners.iter().enumerate() {
+            let material = world.draws[world.tris[i].draw as usize].material;
+            let mut light = material.emissive.0 * material.emissive_intensity;
+            if material.shading == Shading::Unlit {
+                light += material.color.0;
+            }
+            let area = (*b - *a).cross(*c - *a).length() * 0.5;
+            let strength = light.element_sum() * area * material.opacity;
+            if strength > 0.0 && strength.is_finite() {
+                emitter_of[i] = emitters.len() as u32;
+                emitters.push(Emitter {
+                    triangle: i as u32,
+                    area,
+                });
+                power.push(strength);
+            }
+        }
+        Self {
+            bvh: Bvh::new(&corners),
+            emitter_choice: Distribution::new(power),
+            emitters,
+            emitter_of,
+            sky: Sky::new(scene, &lights),
+            background: &scene.background,
+            world,
+            lights,
+            settings,
+        }
+    }
+
+    /// The premultiplied light and the coverage that a camera ray sees.
+    fn radiance(&self, mut ray: Ray, rng: &mut Rng) -> Vec4 {
+        let mut light = Vec3::ZERO;
+        let mut throughput = Vec3::ONE;
+        let mut coverage = 0.0;
+        // The density of the direction of the ray, infinite for a camera ray.
+        let mut density = f32::INFINITY;
+        let mut env_intensity = 1.0;
+        let mut bounce = 0;
+        let mut passed = 0;
+        loop {
+            let limit = |c: Vec3| {
+                let clamp = self.settings.clamp;
+                let max = c.max_element();
+                if bounce > 0 && clamp > 0.0 && max > clamp {
+                    c * (clamp / max)
+                } else {
+                    c
+                }
+            };
+            let camera_ray = bounce == 0;
+            let hit = self.bvh.intersect(&ray, |triangle| {
+                // The camera does not see the culled side, so a room can be filmed through
+                // its wall. For light every wall is solid.
+                !camera_ray || !self.is_culled(triangle, ray.direction)
+            });
+            let Some(hit) = hit else {
+                if camera_ray {
+                    let (color, alpha) = self.background(ray.direction);
+                    light += throughput * color;
+                    coverage += alpha;
+                } else {
+                    let weight = mis(density, self.sky.density(ray.direction));
+                    let sky = self.sky.radiance(ray.direction) * env_intensity;
+                    light += limit(throughput * sky * weight);
+                }
+                break;
+            };
+
+            let point = self.point_at(&hit);
+            let material = self.world.draws[point.draw].material;
+            let (base, alpha) = self.base(&point);
+            let emitted = self.emitted(&point, base, ray.direction);
+            if emitted != Vec3::ZERO {
+                let p = self.emitter_density(&hit, &point, ray.direction);
+                light += limit(throughput * emitted * alpha * mis(density, p));
+            }
+            // A blended surface lets a part of the paths through.
+            let passes = material.blending == Blending::Additive
+                || (material.is_blended() && rng.next() >= alpha);
+            if passes && passed < 64 {
+                passed += 1;
+                let origin = offset(point.position, point.face, ray.direction);
+                ray.max -= hit.t;
+                ray.origin = origin;
+                continue;
+            }
+            if camera_ray {
+                coverage = 1.0;
+            }
+            if material.shading != Shading::Standard {
+                if material.shading == Shading::Normals {
+                    light += throughput * (self.normal(&hit, &point) * 0.5 + 0.5);
+                }
+                break;
+            }
+
+            // The rest is in the frame of the shading normal.
+            let wo = -ray.direction;
+            let face = if point.face.dot(wo) < 0.0 {
+                -point.face
+            } else {
+                point.face
+            };
+            let mut normal = self.normal(&hit, &point);
+            if normal.dot(face) < 0.0 {
+                normal = -normal;
+            }
+            if normal.dot(wo) <= 1e-3 {
+                normal = face;
+            }
+            let (t, b) = basis(normal);
+            let local = |v: Vec3| Vec3::new(v.dot(t), v.dot(b), v.dot(normal));
+            let bsdf = self.bsdf(&point, base);
+            let local_wo = local(wo);
+            let scatter = |wi: Vec3| {
+                if wi.dot(face) <= 0.0 {
+                    (Vec3::ZERO, 0.0)
+                } else {
+                    bsdf.eval(local_wo, local(wi))
+                }
+            };
+
+            let shadows = self.world.draws[point.draw].receive_shadow;
+            let direct = self.direct(&point, face, shadows, material.env_intensity, scatter, rng);
+            light += limit(throughput * direct);
+
+            if bounce >= self.settings.bounces {
+                break;
+            }
+            let Some(sample) = bsdf.sample(local_wo, rng) else {
+                break;
+            };
+            let direction = t * sample.wi.x + b * sample.wi.y + normal * sample.wi.z;
+            if direction.dot(face) <= 0.0 {
+                break;
+            }
+            throughput *= sample.weight;
+            density = sample.density;
+            env_intensity = material.env_intensity;
+            bounce += 1;
+            // Paths that carry little light end early, and the others make up for them.
+            if bounce > 2 {
+                let survival = throughput.max_element().min(0.95);
+                if rng.next() >= survival {
+                    break;
+                }
+                throughput /= survival;
+            }
+            ray = Ray {
+                origin: offset(point.position, face, direction),
+                direction,
+                max: f32::INFINITY,
+            };
+        }
+        light.extend(coverage)
+    }
+
+    /// The light that comes straight from the lamps and the sky, scattered to the viewer.
+    /// `scatter` gives `f · cos` for a direction and its density in the other strategy.
+    fn direct(
+        &self,
+        point: &Point,
+        face: Vec3,
+        shadows: bool,
+        env_intensity: f32,
+        scatter: impl Fn(Vec3) -> (Vec3, f32),
+        rng: &mut Rng,
+    ) -> Vec3 {
+        let mut sum = Vec3::ZERO;
+        let visible = |direction: Vec3, distance: f32| {
+            if !shadows {
+                return 1.0;
+            }
+            self.visibility(&Ray {
+                origin: offset(point.position, face, direction),
+                direction,
+                max: distance,
+            })
+        };
+        for light in &self.lights.direct {
+            let (direction, distance, color) = arriving(light, point.position, rng.next2());
+            let (f, _) = scatter(direction);
+            let lit = f * color;
+            if lit != Vec3::ZERO {
+                sum += lit * visible(direction, distance);
+            }
+        }
+
+        if !self.emitter_choice.is_empty() {
+            let (index, p, _) = self.emitter_choice.sample(rng.next());
+            let emitter = &self.emitters[index];
+            let hit = Hit {
+                t: 0.0,
+                triangle: emitter.triangle,
+                uv: triangle(rng.next2()),
+            };
+            let target = self.point_at(&hit);
+            let to = target.position - point.position;
+            let distance = to.length();
+            let direction = to / distance.max(1e-12);
+            let cos = target.face.dot(direction).abs();
+            if cos > 1e-6 && distance > 1e-6 {
+                let p = p / emitter.area * distance * distance / cos;
+                let (base, alpha) = self.base(&target);
+                let emitted = self.emitted(&target, base, direction) * alpha;
+                let (f, other) = scatter(direction);
+                let lit = f * emitted * (mis(p, other) / p);
+                if lit != Vec3::ZERO {
+                    sum += lit * visible(direction, distance * (1.0 - 1e-3));
+                }
+            }
+        }
+
+        if self.sky.is_sampled() {
+            let (direction, p) = self.sky.sample(rng.next2());
+            let (f, other) = scatter(direction);
+            if f != Vec3::ZERO && p > 0.0 {
+                let sky = self.sky.radiance(direction) * env_intensity;
+                let lit = f * sky * (mis(p, other) / p);
+                sum += lit * visible(direction, f32::INFINITY);
+            }
+        }
+        sum
+    }
+
+    /// The part of the light that gets through what lies on the ray.
+    fn visibility(&self, ray: &Ray) -> f32 {
+        let mut light = 1.0;
+        self.bvh.traverse(ray, |hit| {
+            let draw = &self.world.draws[self.world.tris[hit.triangle as usize].draw as usize];
+            let material = draw.material;
+            if !draw.cast_shadow || material.blending == Blending::Additive {
+                return None;
+            }
+            if material.is_blended() {
+                light *= 1.0 - self.base(&self.point_at(&hit)).1;
+                if light > 1e-3 {
+                    return None;
+                }
+            }
+            light = 0.0;
+            Some(0.0)
+        });
+        light
+    }
+
+    fn background(&self, direction: Vec3) -> (Vec3, f32) {
+        match self.background {
+            Background::Transparent => (Vec3::ZERO, 0.0),
+            Background::Color(color) => (color.0, 1.0),
+            Background::Environment { blur } if *blur > 0.0 => {
+                (self.sky.blurred(direction, *blur), 1.0)
+            }
+            Background::Environment { .. } => (self.sky.radiance(direction), 1.0),
+        }
+    }
+
+    fn is_culled(&self, triangle: u32, direction: Vec3) -> bool {
+        let tri = &self.world.tris[triangle as usize];
+        let side = self.world.draws[tri.draw as usize].material.side;
+        if side == Side::Double {
+            return false;
+        }
+        let [a, b, c] = tri.v.map(|i| self.world.streams.pos[i as usize]);
+        let front = (b - a).cross(c - a).dot(direction) < 0.0;
+        front != (side == Side::Front)
+    }
+
+    /// The point of a hit, exactly on its triangle.
+    fn point_at(&self, hit: &Hit) -> Point {
+        let tri = &self.world.tris[hit.triangle as usize];
+        let [a, b, c] = tri.v.map(|i| i as usize);
+        let s = &self.world.streams;
+        let w = Vec3::new(1.0 - hit.uv.x - hit.uv.y, hit.uv.x, hit.uv.y);
+        let (pa, pb, pc) = (s.pos[a], s.pos[b], s.pos[c]);
+        Point {
+            position: pa * w.x + pb * w.y + pc * w.z,
+            face: (pb - pa).cross(pc - pa).normalize_or(Vec3::Y),
+            uv: s.uv[a] * w.x + s.uv[b] * w.y + s.uv[c] * w.z,
+            color: s.col[a] * w.x + s.col[b] * w.y + s.col[c] * w.z,
+            draw: tri.draw as usize,
+        }
+    }
+
+    /// The base color and the opacity.
+    fn base(&self, point: &Point) -> (Vec3, f32) {
+        let draw = &self.world.draws[point.draw];
+        let material = draw.material;
+        let mut color = material.color.0.extend(material.opacity);
+        if draw.has_color {
+            color *= point.color;
+        }
+        if draw.has_uv
+            && let Some(map) = &material.map
+        {
+            color *= map.sample(point.uv);
+        }
+        let alpha = if material.is_blended() { color.w } else { 1.0 };
+        (color.truncate(), alpha.clamp(0.0, 1.0))
+    }
+
+    /// The light that the point sends against `direction`.
+    fn emitted(&self, point: &Point, base: Vec3, direction: Vec3) -> Vec3 {
+        let draw = &self.world.draws[point.draw];
+        let material = draw.material;
+        let mut light = material.emissive.0 * material.emissive_intensity;
+        if draw.has_uv
+            && light != Vec3::ZERO
+            && let Some(map) = &material.emissive_map
+        {
+            light *= map.sample(point.uv).truncate();
+        }
+        if material.shading == Shading::Unlit {
+            light += base;
+        }
+        let front = point.face.dot(direction) < 0.0;
+        let shines = match material.side {
+            Side::Double => true,
+            Side::Front => front,
+            Side::Back => !front,
+        };
+        if shines { light } else { Vec3::ZERO }
+    }
+
+    /// The density with which [`Tracer::direct`] picks the emitter at a hit.
+    fn emitter_density(&self, hit: &Hit, point: &Point, direction: Vec3) -> f32 {
+        let index = self.emitter_of[hit.triangle as usize];
+        let Some(emitter) = self.emitters.get(index as usize) else {
+            return 0.0;
+        };
+        let cos = point.face.dot(direction).abs().max(1e-6);
+        self.emitter_choice.probability(index as usize) / emitter.area * hit.t * hit.t / cos
+    }
+
+    /// The shading normal with the normal map.
+    fn normal(&self, hit: &Hit, point: &Point) -> Vec3 {
+        let draw = &self.world.draws[point.draw];
+        let material = draw.material;
+        let [a, b, c] = self.world.tris[hit.triangle as usize].v.map(|i| i as usize);
+        let s = &self.world.streams;
+        let normal = if material.flat_shading {
+            point.face
+        } else {
+            let w = Vec3::new(1.0 - hit.uv.x - hit.uv.y, hit.uv.x, hit.uv.y);
+            (s.nrm[a] * w.x + s.nrm[b] * w.y + s.nrm[c] * w.z).normalize_or(point.face)
+        };
+        if draw.has_uv
+            && let Some(map) = &material.normal_map
+        {
+            let (du, dv) = uv_directions(
+                s.pos[b] - s.pos[a],
+                s.pos[c] - s.pos[a],
+                s.uv[b] - s.uv[a],
+                s.uv[c] - s.uv[a],
+            );
+            return bend(normal, du, dv, map.sample(point.uv), material.normal_scale);
+        }
+        normal
+    }
+
+    fn bsdf(&self, point: &Point, base: Vec3) -> Bsdf {
+        let draw = &self.world.draws[point.draw];
+        let material = draw.material;
+        let (mut metalness, mut roughness) = (material.metalness, material.roughness);
+        if draw.has_uv
+            && let Some(map) = &material.metal_rough_map
+        {
+            let texel = map.sample(point.uv);
+            roughness *= texel.y;
+            metalness *= texel.z;
+        }
+        Bsdf::new(
+            base,
+            metalness,
+            roughness,
+            material.specular,
+            material.clearcoat,
+            material.clearcoat_roughness,
+        )
+    }
+}
+
+/// The direction to a lamp, its distance, and the light that arrives from it.
+fn arriving(light: &LightInfo, from: Vec3, u: Vec2) -> (Vec3, f32, Vec3) {
+    let lamp = |position: Vec3, radius: f32, cutoff: f32, decay: f32| {
+        let to = position + sphere(u) * radius - from;
+        let distance = to.length();
+        let direction = to / distance.max(1e-6);
+        let color = light.color * attenuation(distance, cutoff, decay);
+        (direction, distance, color)
+    };
+    match &light.kind {
+        LightKind::Directional {
+            direction, angle, ..
+        } => {
+            let (t, b) = basis(-*direction);
+            let d = cone(u, (angle * 0.5).cos());
+            let to = t * d.x + b * d.y - *direction * d.z;
+            (to, f32::INFINITY, light.color)
+        }
+        LightKind::Point {
+            position,
+            distance,
+            decay,
+            radius,
+        } => lamp(*position, *radius, *distance, *decay),
+        LightKind::Spot {
+            position,
+            direction,
+            distance,
+            decay,
+            cos_outer,
+            cos_inner,
+            radius,
+        } => {
+            let (to, length, color) = lamp(*position, *radius, *distance, *decay);
+            let edge = smoothstep(*cos_outer, *cos_inner, (-to).dot(*direction));
+            (to, length, color * edge)
+        }
+    }
+}
+
+/// Moves a point off its surface to the side that `direction` goes, by more than the error of
+/// its position (Wächter and Binder 2019).
+fn offset(p: Vec3, face: Vec3, direction: Vec3) -> Vec3 {
+    let n = if face.dot(direction) < 0.0 {
+        -face
+    } else {
+        face
+    };
+    let shift = |p: f32, n: f32| {
+        if p.abs() < 1.0 / 32.0 {
+            return p + n / 65536.0;
+        }
+        let steps = (256.0 * n) as i32;
+        f32::from_bits((p.to_bits() as i32 + if p < 0.0 { -steps } else { steps }) as u32)
+    };
+    Vec3::new(shift(p.x, n.x), shift(p.y, n.y), shift(p.z, n.z))
+}

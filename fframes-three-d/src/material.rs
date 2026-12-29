@@ -76,6 +76,9 @@ pub struct Material {
     pub clearcoat: f32,
     /// The roughness of the clearcoat. Default 0.05.
     pub clearcoat_roughness: f32,
+    /// How strong the mirror layer of plastic, paint or skin is, `0..1`. 0 is perfectly matte.
+    /// Metals do not use it. Default 1. Only path tracing reads it.
+    pub specular: f32,
     /// How much of the [`Reflector`](crate::Reflector) of the scene the surface shows instead
     /// of the environment reflection, `0..1`. Default 0. Roughness blurs it. Only surfaces on
     /// the plane of the reflector can use it.
@@ -123,6 +126,7 @@ impl Default for Material {
             emissive_intensity: 1.0,
             clearcoat: 0.0,
             clearcoat_roughness: 0.05,
+            specular: 1.0,
             reflection: 0.0,
             env_intensity: 1.0,
             flat_shading: false,
@@ -223,6 +227,12 @@ impl Material {
     /// Sets the glossy top layer, `0..1`.
     pub fn clearcoat(mut self, amount: f32) -> Self {
         self.clearcoat = amount;
+        self
+    }
+
+    /// Sets the strength of the mirror layer, `0..1`, see [`Material::specular`].
+    pub fn specular(mut self, amount: f32) -> Self {
+        self.specular = amount;
         self
     }
 

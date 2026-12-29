@@ -51,12 +51,15 @@ pub(crate) enum LightKind {
         direction: Vec3,
         /// The index of the light in [`Lights::shadow_casters`].
         shadow: Option<usize>,
+        /// The width in the sky in radians.
+        angle: f32,
     },
     Point {
         position: Vec3,
         /// The distance at which the light stops, 0 for no limit.
         distance: f32,
         decay: f32,
+        radius: f32,
     },
     Spot {
         position: Vec3,
@@ -67,6 +70,7 @@ pub(crate) enum LightKind {
         cos_outer: f32,
         /// The cosine of the angle at which the soft edge of the cone starts.
         cos_inner: f32,
+        radius: f32,
     },
 }
 
@@ -165,7 +169,11 @@ pub(crate) fn push_light(lights: &mut Lights, light: &Light, m: &Mat4) {
             });
             lights.direct.push(LightInfo {
                 color: l.color.0 * l.intensity,
-                kind: LightKind::Directional { direction, shadow },
+                kind: LightKind::Directional {
+                    direction,
+                    shadow,
+                    angle: l.angle,
+                },
             });
         }
         Light::Point(l) => lights.direct.push(LightInfo {
@@ -174,6 +182,7 @@ pub(crate) fn push_light(lights: &mut Lights, light: &Light, m: &Mat4) {
                 position,
                 distance: l.distance,
                 decay: l.decay,
+                radius: l.radius,
             },
         }),
         Light::Spot(l) => lights.direct.push(LightInfo {
@@ -185,6 +194,7 @@ pub(crate) fn push_light(lights: &mut Lights, light: &Light, m: &Mat4) {
                 decay: l.decay,
                 cos_outer: l.angle.cos(),
                 cos_inner: (l.angle * (1.0 - l.penumbra)).cos(),
+                radius: l.radius,
             },
         }),
     }

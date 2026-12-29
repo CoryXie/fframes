@@ -6,7 +6,7 @@ mod post;
 pub(crate) mod prepare;
 mod raster;
 pub(crate) mod reflection;
-mod shade;
+pub(crate) mod shade;
 pub(crate) mod shadow;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 pub use post::{Bloom, ToneMapping};
 
-use crate::{Camera, Scene};
+use crate::{Camera, PathTracing, Scene};
 use prepare::{Viewport, World};
 use raster::Blended;
 use reflection::ReflectionMap;
@@ -53,6 +53,17 @@ pub struct Renderer {
     pub bloom: Option<Bloom>,
     /// Render on the GPU when the `wgpu` feature of fframes is on, see [`Renderer::gpu`].
     pub gpu: bool,
+    /// Trace light instead of rasterizing, see [`Renderer::path_traced`]. Default `None`.
+    pub path_tracing: Option<PathTracing>,
+}
+
+/// Linear HDR pixels from [`Renderer::render_linear`].
+#[derive(Debug, Clone)]
+pub struct LinearPixels {
+    pub width: u32,
+    pub height: u32,
+    /// Linear RGB premultiplied by alpha, row major. White is 1, lights are above it.
+    pub rgba: Vec<[f32; 4]>,
 }
 
 /// Premultiplied sRGB RGBA8 pixels from [`Renderer::render_pixels`].
@@ -158,6 +169,7 @@ impl Renderer {
             tone_mapping: ToneMapping::Aces,
             bloom: None,
             gpu: cfg!(feature = "gpu"),
+            path_tracing: None,
         }
     }
 
@@ -181,6 +193,13 @@ impl Renderer {
         return self.gpu && crate::gpu::gpu().is_some();
         #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
         return false;
+    }
+
+    /// Traces the paths of light for a photorealistic image, see [`PathTracing`]. It is much
+    /// slower than the default renderer. Use that one while you place and animate things.
+    pub fn path_traced(mut self, settings: PathTracing) -> Self {
+        self.path_tracing = Some(settings);
+        self
     }
 
     /// Adds a glow around bright pixels, see [`Bloom`].
@@ -231,6 +250,19 @@ impl Renderer {
         self.pixels(&[(scene, camera)])
     }
 
+    /// Renders the light of a frame before exposure, bloom and tone mapping, on the CPU.
+    pub fn render_linear(&self, scene: &Scene, camera: &Camera) -> LinearPixels {
+        LinearPixels {
+            width: self.width,
+            height: self.height,
+            rgba: self
+                .render_hdr(scene, camera, 0)
+                .into_iter()
+                .map(|p| p.to_array())
+                .collect(),
+        }
+    }
+
     /// Renders a frame with motion blur. It renders `samples` moments in the shutter time
     /// and averages them before bloom and tone mapping.
     ///
@@ -267,6 +299,7 @@ impl Renderer {
     fn image(&self, moments: &[(&Scene, &Camera)]) -> fframes_media::ImageData<'static> {
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if self.gpu
+            && self.path_tracing.is_none()
             && let Some(image) = crate::gpu::layer(self, moments)
         {
             return image;
@@ -278,6 +311,7 @@ impl Renderer {
     fn pixels(&self, moments: &[(&Scene, &Camera)]) -> Pixels {
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if self.gpu
+            && self.path_tracing.is_none()
             && let Some(gpu) = crate::gpu::gpu()
         {
             return gpu.render(self, moments);
@@ -290,7 +324,8 @@ impl Renderer {
     fn cpu_pixels(&self, moments: &[(&Scene, &Camera)]) -> Pixels {
         let mut hdr = moments
             .par_iter()
-            .map(|(scene, camera)| self.render_hdr(scene, camera))
+            .enumerate()
+            .map(|(i, (scene, camera))| self.render_hdr(scene, camera, i as u32))
             .collect::<Vec<_>>()
             .into_iter()
             .reduce(|mut sum, hdr| {
@@ -315,9 +350,13 @@ impl Renderer {
         }
     }
 
-    /// Premultiplied linear HDR pixels, before bloom and tone mapping.
-    fn render_hdr(&self, scene: &Scene, camera: &Camera) -> Vec<Vec4> {
+    /// Premultiplied linear HDR pixels, before bloom and tone mapping. `moment` counts the
+    /// images that motion blur averages.
+    fn render_hdr(&self, scene: &Scene, camera: &Camera, moment: u32) -> Vec<Vec4> {
         let (width, height) = (self.width as usize, self.height as usize);
+        if let Some(settings) = &self.path_tracing {
+            return crate::trace::render(scene, camera, width, height, settings, moment);
+        }
         let (mut world, lights) = prepare::build_world(scene);
         let shadows: Vec<Option<ShadowMap>> = lights
             .shadow_casters

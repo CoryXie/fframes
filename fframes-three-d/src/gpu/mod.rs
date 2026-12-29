@@ -2407,7 +2407,9 @@ fn draw_uniform(mesh: &Mesh, model: Mat4, normal_matrix: Mat4) -> DrawUniform {
 /// A light in the layout of `scene.wgsl`. `shadows` holds the fitted shadow maps.
 fn gpu_light(light: &LightInfo, shadows: &[Option<GpuShadow>]) -> GpuLight {
     match light.kind {
-        LightKind::Directional { direction, shadow } => {
+        LightKind::Directional {
+            direction, shadow, ..
+        } => {
             let index = shadow
                 .filter(|&i| shadows.get(i).is_some_and(Option::is_some))
                 .map_or(-1.0, |i| i as f32);
@@ -2422,6 +2424,7 @@ fn gpu_light(light: &LightInfo, shadows: &[Option<GpuShadow>]) -> GpuLight {
             position,
             distance,
             decay,
+            ..
         } => GpuLight {
             color: light.color.extend(1.0).to_array(),
             position: position.extend(distance).to_array(),
@@ -2435,6 +2438,7 @@ fn gpu_light(light: &LightInfo, shadows: &[Option<GpuShadow>]) -> GpuLight {
             decay,
             cos_outer,
             cos_inner,
+            ..
         } => GpuLight {
             color: light.color.extend(2.0).to_array(),
             position: position.extend(distance).to_array(),

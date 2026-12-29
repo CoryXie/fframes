@@ -15,7 +15,7 @@ and fluid simulation. Those stay in Blender or in glTF files made with it.
 | --- | --- | --- |
 | G1 | The same light as Cycles | Mean of the image within 2 %, and 95 % of the 8 × 8 pixel blocks within 5 %, of a converged Cycles render |
 | G2 | Faster than Cycles for video | Time per finished 1080p frame at the same remaining error, scene update included: at most half of Cycles on Metal |
-| G3 | No flicker | On a still scene with a moving camera, the error between consecutive reprojected frames is not above that of Cycles with OptiX/OIDN at the same time budget |
+| G3 | No flicker | On a still scene with a moving camera, the error between consecutive reprojected frames is not above that of Cycles with OIDN at the same time budget |
 | G4 | One source of truth | A scene needs no second description. The rasterizer stays the fast preview, and switching is one call |
 | G5 | Reproducible | The same input gives the same bytes on the same device; the CPU and the GPU agree within noise |
 
@@ -25,7 +25,7 @@ target, not yet a result.
 
 ## 2. Findings that shape the design
 
-Measured on an Apple M3 Pro (18 GPU cores), macOS 15, wgpu 30.0.2:
+Measured on an Apple M3 Pro (18 GPU cores), macOS 26.7, wgpu 30.0.2:
 
 - `wgpu::Features::EXPERIMENTAL_RAY_QUERY` works on Metal. A diffuse path tracer with 8 bounces
   over 501,276 triangles does 64 samples per pixel at 1080p in 0.38 s, 680 million rays/s.
@@ -105,14 +105,26 @@ Each one ends with its tests green and a picture to look at.
 
 | | Content | Done when | Status |
 | --- | --- | --- | --- |
-| M0 | Reference harness: scene export, Cycles script, block metric | Cycles against itself with other seeds passes G1 | |
-| M1 | CPU tracer: BVH, diffuse, metal, plastic, coat, sun, lamps, emissive meshes, environment, textures, opacity | Math and closed form tests, G1 on 4 scenes | |
+| M0 | Reference harness: scene export, Cycles script, block metric | Cycles against itself with other seeds passes G1 | Done: 0.02 % and 0.9 % |
+| M1 | CPU tracer: BVH, diffuse, metal, plastic, coat, sun, lamps, emissive meshes, environment, textures, opacity | Math and closed form tests, G1 on 4 scenes | Done, see below |
 | M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | |
 | M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | |
 | M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | |
 | M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | |
 | M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | |
 | M7 | Command line and preview (progressive), Skia layer without read back, documentation, example film | An example film renders with one command | |
+
+### Results of G1
+
+`cargo test --release -p fframes_three_d --test cycles -- --nocapture`, against Blender 5.3.1 with
+8192 samples:
+
+| Scene | Mean of the picture | 95 % of the blocks |
+| --- | --- | --- |
+| room (lamp, bounces, metal, plastic) | 0.20 % | 2.2 % |
+| studio (softboxes, car paint) | 0.20 % | 1.9 % |
+| sunlight (sun and sky) | 0.06 % | 0.5 % |
+| bulbs (roughness 0.2 to 1) | 0.63 % | 1.4 % |
 
 M4 and M6 hold the most work and the most risk, hair above all.
 

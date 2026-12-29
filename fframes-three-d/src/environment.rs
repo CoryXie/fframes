@@ -462,7 +462,7 @@ impl EnvironmentMap {
     }
 
     /// The panorama position of a direction.
-    fn uv(dir: Vec3) -> Vec2 {
+    pub(crate) fn uv(dir: Vec3) -> Vec2 {
         let dir = dir.normalize_or(Vec3::Y);
         Vec2::new(
             dir.z.atan2(dir.x) / TAU + 0.5,
@@ -471,7 +471,7 @@ impl EnvironmentMap {
     }
 
     /// The unit direction of a panorama position, the inverse of [`Self::uv`].
-    fn dir(uv: Vec2) -> Vec3 {
+    pub(crate) fn dir(uv: Vec2) -> Vec3 {
         let azimuth = (uv.x - 0.5) * TAU;
         let elevation = (0.5 - uv.y) * PI;
         let (sin_e, cos_e) = elevation.sin_cos();

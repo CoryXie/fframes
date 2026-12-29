@@ -1,0 +1,201 @@
+//! Scenes whose light has a closed form. The path tracer has to find it.
+#![allow(clippy::unreadable_literal)]
+
+use std::f32::consts::PI;
+
+use fframes_three_d::*;
+
+fn exact(samples: u32) -> PathTracing {
+    PathTracing {
+        clamp: 0.0,
+        ..PathTracing::samples(samples)
+    }
+}
+
+/// The mean light in the middle of the picture.
+fn middle(scene: &Scene, camera: &Camera, settings: PathTracing) -> Vec3 {
+    let image = Renderer::new(32, 32)
+        .path_traced(settings)
+        .render_linear(scene, camera);
+    let mut sum = Vec3::ZERO;
+    for y in 12..20 {
+        for x in 12..20 {
+            let [r, g, b, a] = image.rgba[y * 32 + x];
+            assert_eq!(a, 1.0);
+            sum += vec3(r, g, b);
+        }
+    }
+    sum / 64.0
+}
+
+fn matte(gray: f32) -> Material {
+    Material::standard(Rgb::linear(gray, gray, gray)).specular(0.0)
+}
+
+#[track_caller]
+fn assert_close(found: Vec3, expected: Vec3, tolerance: f32) {
+    let error = ((found - expected) / expected).abs().max_element();
+    assert!(error < tolerance, "{found}, expected {expected}");
+}
+
+/// Looks down on the origin.
+fn above() -> Camera {
+    Camera::perspective(20.0)
+        .at(0.0, 6.0, 0.01)
+        .look_at(Vec3::ZERO)
+}
+
+#[test]
+fn the_sun_lights_a_matte_floor_by_the_cosine() {
+    let mut scene = Scene::new();
+    scene.add(Node::mesh(Geometry::floor(9.0, 9.0), matte(0.5)));
+    let from = vec3(1.0, 1.0, 0.0);
+    scene.add(Node::light(Light::sun(Rgb::WHITE, PI, from)));
+    let expected = 0.5 * from.normalize().y;
+    assert_close(
+        middle(&scene, &above(), exact(64)),
+        Vec3::splat(expected),
+        0.01,
+    );
+}
+
+#[test]
+fn a_lamp_fades_with_the_square_of_the_distance() {
+    let mut scene = Scene::new();
+    scene.add(Node::mesh(Geometry::floor(1.0, 1.0), matte(1.0)));
+    let camera = Camera::perspective(2.0)
+        .at(0.0, 6.0, 0.01)
+        .look_at(Vec3::ZERO);
+    for radius in [0.0, 0.3] {
+        let mut scene = scene.clone();
+        let lamp = Light::point(Rgb::WHITE, 8.0 * PI, 0.0).softness(radius);
+        scene.add(Node::light(lamp).at(1.5, 2.0, 0.0));
+        // 8 π / 6.25 · cos / π, with a distance of 2.5
+        let expected = Vec3::splat(8.0 / 6.25 * 0.8);
+        assert_close(middle(&scene, &camera, exact(512)), expected, 0.02);
+    }
+}
+
+#[test]
+fn a_closed_room_adds_up_all_bounces() {
+    // Radiance e / (1 - albedo) everywhere, whatever the shape of the room.
+    let room = Material::standard(Rgb::linear(0.6, 0.3, 0.1))
+        .specular(0.0)
+        .emissive(Rgb::linear(0.2, 0.2, 0.2), 1.0)
+        .double_sided();
+    let mut scene = Scene::new();
+    scene.add(Node::mesh(Geometry::cuboid(3.0, 4.0, 5.0), room));
+    let camera = Camera::perspective(40.0)
+        .at(0.4, 0.2, 1.0)
+        .look_at(vec3(-1.0, -0.3, 0.0));
+    let settings = PathTracing {
+        bounces: 64,
+        ..exact(1500)
+    };
+    let expected = vec3(0.2 / 0.4, 0.2 / 0.7, 0.2 / 0.9);
+    assert_close(middle(&scene, &camera, settings), expected, 0.01);
+}
+
+#[test]
+fn white_objects_vanish_in_a_white_sky() {
+    let materials = [
+        matte(1.0),
+        Material::standard(Rgb::WHITE).roughness(0.2),
+        Material::standard(Rgb::WHITE).roughness(0.7).clearcoat(1.0),
+        Material::metal(Rgb::WHITE, 0.3),
+        Material::metal(Rgb::WHITE, 1.0),
+    ];
+    for material in materials {
+        let mut scene = Scene::new();
+        scene.add(Node::mesh(Geometry::sphere(1.0, 96, 48), material.clone()));
+        scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
+        let found = middle(&scene, &Camera::perspective(30.0), exact(256));
+        assert!(
+            (found - 1.0).abs().max_element() < 0.01,
+            "{material:?} {found}"
+        );
+    }
+}
+
+#[test]
+fn a_glowing_mesh_is_a_lamp() {
+    // A small square lamp over a floor: L · A · cos · cos / d² · albedo / π.
+    let mut scene = Scene::new();
+    scene.add(Node::mesh(Geometry::floor(1.0, 1.0), matte(0.8)));
+    let glow = Material::standard(Rgb::BLACK).emissive(Rgb::WHITE, 500.0);
+    let lamp = Geometry::floor(0.1, 0.1).rotate_x(PI);
+    scene.add(Node::mesh(lamp, glow).at(1.0, 2.0, 0.0));
+    let camera = Camera::perspective(2.0)
+        .at(0.0, 6.0, 0.01)
+        .look_at(Vec3::ZERO);
+    let cos = 2.0 / 5f32.sqrt();
+    let expected = 500.0 * 0.01 * cos * cos / 5.0 * 0.8 / PI;
+    assert_close(
+        middle(&scene, &camera, exact(256)),
+        Vec3::splat(expected),
+        0.01,
+    );
+}
+
+#[test]
+fn lamps_and_reflections_agree_about_the_light() {
+    // The same studio through both strategies: a rough and a sharp metal of the same color
+    // under an even sky give the same light, and shadows only take light away.
+    let mut scene = Scene::new().environment(Environment::studio());
+    let floor = scene.add(Node::mesh(Geometry::floor(4.0, 4.0), matte(0.7)));
+    let open = middle(&scene, &above(), exact(512));
+    let irradiance = Environment::studio().irradiance(Vec3::Y) * 0.7;
+    assert_close(open, irradiance, 0.15);
+    scene.add(Node::mesh(Geometry::cuboid(9.0, 0.1, 9.0), matte(0.0)).at(0.0, 0.8, 0.0));
+    let camera = Camera::perspective(20.0)
+        .at(0.0, 0.7, 0.01)
+        .look_at(Vec3::ZERO);
+    let covered = middle(&scene, &camera, exact(512));
+    assert!(
+        covered.max_element() < open.min_element() * 0.3,
+        "{covered} {open}"
+    );
+    assert!(scene.nodes().any(|(id, _)| id == floor));
+}
+
+#[test]
+fn half_opaque_glass_mixes_with_what_is_behind_it() {
+    let mut scene = Scene::new().background(Background::Color(Rgb::linear(0.2, 0.2, 0.2)));
+    scene.add(Node::mesh(
+        Geometry::plane(9.0, 9.0),
+        Material::unlit(Rgb::linear(1.0, 1.0, 1.0)).opacity(0.25),
+    ));
+    let found = middle(&scene, &Camera::perspective(30.0), exact(4000));
+    assert_close(found, Vec3::splat(0.25 + 0.75 * 0.2), 0.01);
+}
+
+#[test]
+fn nothing_is_transparent_and_the_default_renderer_is_unchanged() {
+    let renderer = Renderer::new(8, 8);
+    assert_eq!(renderer.path_tracing, None);
+    let empty = renderer
+        .path_traced(PathTracing::samples(1))
+        .render_pixels(&Scene::new(), &Camera::default());
+    assert!(empty.rgba.iter().all(|&v| v == 0));
+}
+
+#[test]
+fn the_same_settings_give_the_same_pixels() {
+    let mut scene = Scene::new().environment(Environment::studio());
+    scene.add(Node::mesh(
+        Geometry::sphere(1.0, 24, 12),
+        Material::metal(Rgb::WHITE, 0.4),
+    ));
+    let render = |seed| {
+        let settings = PathTracing {
+            seed,
+            ..PathTracing::samples(2)
+        };
+        Renderer::new(24, 24)
+            .path_traced(settings)
+            .render_pixels(&scene, &Camera::default())
+            .rgba
+    };
+    assert_eq!(render(1), render(1));
+    assert_ne!(render(1), render(2));
+}

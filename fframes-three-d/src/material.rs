@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use glam::Vec3;
+
 use crate::{Rgb, Texture};
 
 /// The side of a triangle that the renderer draws.
@@ -79,6 +81,22 @@ pub struct Material {
     /// How strong the mirror layer of plastic, paint or skin is, `0..1`. 0 is perfectly matte.
     /// Metals do not use it. Default 1. Only path tracing reads it.
     pub specular: f32,
+    /// How much light goes through the surface as through glass, `0..1`. Default 0. Metals do
+    /// not let light through. The mesh has to be closed, because light bends when it enters
+    /// and when it leaves. Only path tracing reads this and the next four values, the default
+    /// renderer shows glass as a solid surface.
+    pub transmission: f32,
+    /// How much light bends and how strongly the surface mirrors: 1.33 for water, 1.5 for glass
+    /// and plastic, 2.4 for diamond. Default 1.5.
+    pub ior: f32,
+    /// The color that white light has after `attenuation_distance` meters inside. Default
+    /// white. Thick glass gets darker than thin glass, as in a wine bottle.
+    pub attenuation_color: Rgb,
+    /// Default infinite, which leaves the light as it is.
+    pub attenuation_distance: f32,
+    /// A pane without an inside, for windows and soap bubbles that are modeled as one surface.
+    /// Light goes straight through, and lamps shine through it. Default `false`.
+    pub thin: bool,
     /// How much of the [`Reflector`](crate::Reflector) of the scene the surface shows instead
     /// of the environment reflection, `0..1`. Default 0. Roughness blurs it. Only surfaces on
     /// the plane of the reflector can use it.
@@ -127,6 +145,11 @@ impl Default for Material {
             clearcoat: 0.0,
             clearcoat_roughness: 0.05,
             specular: 1.0,
+            transmission: 0.0,
+            ior: 1.5,
+            attenuation_color: Rgb::WHITE,
+            attenuation_distance: f32::INFINITY,
+            thin: false,
             reflection: 0.0,
             env_intensity: 1.0,
             flat_shading: false,
@@ -160,6 +183,16 @@ impl Material {
         Self {
             color: color.into(),
             metalness: 1.0,
+            roughness,
+            ..Default::default()
+        }
+    }
+
+    /// Clear glass for path tracing, see [`Material::transmission`]. `roughness` 0 is polished,
+    /// 0.3 is frosted.
+    pub fn glass(roughness: f32) -> Self {
+        Self {
+            transmission: 1.0,
             roughness,
             ..Default::default()
         }
@@ -233,6 +266,31 @@ impl Material {
     /// Sets the strength of the mirror layer, `0..1`, see [`Material::specular`].
     pub fn specular(mut self, amount: f32) -> Self {
         self.specular = amount;
+        self
+    }
+
+    /// Sets how much light goes through, see [`Material::transmission`].
+    pub fn transmission(mut self, amount: f32) -> Self {
+        self.transmission = amount;
+        self
+    }
+
+    /// Sets the refractive index, see [`Material::ior`].
+    pub fn ior(mut self, ior: f32) -> Self {
+        self.ior = ior;
+        self
+    }
+
+    /// Colors the inside of glass: white light is `color` after `distance` meters.
+    pub fn attenuation(mut self, color: impl Into<Rgb>, distance: f32) -> Self {
+        self.attenuation_color = color.into();
+        self.attenuation_distance = distance;
+        self
+    }
+
+    /// Makes glass a pane without an inside, see [`Material::thin`].
+    pub fn thin(mut self) -> Self {
+        self.thin = true;
         self
     }
 
@@ -319,6 +377,18 @@ impl Material {
     pub fn no_fog(mut self) -> Self {
         self.fog = false;
         self
+    }
+
+    /// The part of each color that glass takes away per meter.
+    pub(crate) fn absorption(&self) -> Vec3 {
+        let distance = self.attenuation_distance;
+        if !(distance > 0.0 && distance.is_finite()) {
+            return Vec3::ZERO;
+        }
+        self.attenuation_color
+            .0
+            .clamp(Vec3::splat(1e-4), Vec3::ONE)
+            .map(|c| -c.ln() / distance)
     }
 
     /// Whether the renderer draws the surface in the blended pass.

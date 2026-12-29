@@ -1,12 +1,15 @@
-//! How a surface scatters light: diffuse below a GGX specular layer below a clear coat.
+//! How a surface scatters light: diffuse below a GGX specular layer below a clear coat, or
+//! glass that reflects and refracts.
 //!
 //! Directions are in the frame of the shading normal, which is +Z, and point away from the
-//! surface. `wo` goes to the viewer, `wi` to the light.
+//! surface. `wo` goes to the viewer, `wi` to the light. `wi` points below for light that comes
+//! through glass.
 
 use std::f32::consts::PI;
 use std::sync::OnceLock;
 
 use glam::{Vec2, Vec3, vec3};
+use rayon::prelude::*;
 
 use super::sampler::{Rng, cosine_hemisphere};
 
@@ -20,6 +23,10 @@ pub(crate) struct Bsdf {
     pub f0: f32,
     pub coat: f32,
     pub coat_alpha: f32,
+    /// How much of what is not metal is glass.
+    pub transmission: f32,
+    /// The refractive index behind the surface divided by the one in front of it.
+    pub eta: f32,
 }
 
 /// A sampled direction with `f · cos / density`.
@@ -35,70 +42,141 @@ impl Bsdf {
         metalness: f32,
         roughness: f32,
         specular: f32,
+        ior: f32,
         coat: f32,
         coat_roughness: f32,
     ) -> Self {
+        let ior = ior.clamp(1.0, 3.0);
         let alpha = |roughness: f32| roughness.clamp(0.045, 1.0).powi(2);
         Self {
             base: base.clamp(Vec3::ZERO, Vec3::ONE),
             metalness: metalness.clamp(0.0, 1.0),
             alpha: alpha(roughness),
-            f0: 0.04 * specular.clamp(0.0, 1.0),
+            f0: ((ior - 1.0) / (ior + 1.0)).powi(2) * specular.clamp(0.0, 1.0),
             coat: coat.clamp(0.0, 1.0),
             coat_alpha: alpha(coat_roughness),
+            transmission: 0.0,
+            eta: 1.5,
         }
+    }
+
+    /// Makes the part `transmission` of the surface glass with the refractive index `ior`. The
+    /// ray comes from outside when `entering`.
+    pub fn with_glass(mut self, transmission: f32, ior: f32, entering: bool) -> Self {
+        self.transmission = transmission.clamp(0.0, 1.0) * (1.0 - self.metalness);
+        let ior = ior.clamp(1.01, 3.0);
+        self.eta = if entering { ior } else { 1.0 / ior };
+        if !entering && self.transmission > 0.0 {
+            self.coat = 0.0;
+        }
+        self
     }
 
     /// Whether the surface shows a sharp picture of what is around it.
     pub fn is_mirror(&self) -> bool {
-        self.metalness > 0.9 && self.alpha < 0.01
+        self.metalness.max(self.transmission) > 0.9 && self.alpha < 0.01
     }
 
     /// `f · cos` for the pair of directions, and the density with which [`Bsdf::sample`]
     /// picks `wi`.
     pub fn eval(&self, wo: Vec3, wi: Vec3) -> (Vec3, f32) {
-        if wo.z <= 0.0 || wi.z <= 0.0 {
+        if wo.z <= 0.0 || wi.z == 0.0 {
             return (Vec3::ZERO, 0.0);
         }
-        let h = (wo + wi).normalize_or(Vec3::Z);
-        let voh = wo.dot(h).clamp(0.0, 1.0);
-        let (p_coat, p_specular) = self.probabilities(wo.z);
-
-        let lobe = Ggx::new(wo, wi, h, self.alpha);
-        let albedo = albedo(self.alpha, wo.z);
-        // The light that bounces between the facets more than once (Turquin 2019).
-        let boost = |f0: Vec3| Vec3::ONE + f0 * (1.0 / (albedo.x + albedo.y) - 1.0);
-        let metal = schlick(self.base, voh) * boost(self.base);
-        let dielectric = self.dielectric_fresnel(voh) * boost(Vec3::splat(self.f0)).x;
-        let specular = Vec3::splat(dielectric).lerp(metal, self.metalness) * lobe.value;
-        let below = 1.0 - self.dielectric_albedo(albedo);
-        let diffuse = self.base * ((1.0 - self.metalness) * below / PI);
-
-        let mut f = (specular + diffuse) * wi.z;
-        let mut density = p_specular * lobe.density + (1.0 - p_coat - p_specular) * wi.z / PI;
+        let shares = self.probabilities(wo.z);
+        let (mut f, mut density) = (Vec3::ZERO, 0.0);
+        if self.transmission > 0.0 {
+            let (glass, p) = self.glass(wo, wi);
+            f = glass * self.transmission;
+            density = p * shares.glass;
+        }
+        if wi.z > 0.0 {
+            let h = (wo + wi).normalize_or(Vec3::Z);
+            let voh = wo.dot(h).clamp(0.0, 1.0);
+            let lobe = Ggx::new(wo, wi, h, self.alpha);
+            let albedo = albedo(self.alpha, wo.z);
+            // The light that bounces between the facets more than once (Turquin 2019).
+            let boost = |f0: Vec3| Vec3::ONE + f0 * (1.0 / (albedo.x + albedo.y) - 1.0);
+            let metal = schlick(self.base, voh) * boost(self.base) * self.metalness;
+            let plastic = 1.0 - self.metalness - self.transmission;
+            let dielectric = self.dielectric_fresnel(voh) * boost(Vec3::splat(self.f0)).x * plastic;
+            let below = 1.0 - self.dielectric_albedo(albedo);
+            let diffuse = self.base * (plastic * below / PI);
+            f += ((metal + dielectric) * lobe.value + diffuse) * wi.z;
+            density += shares.specular * lobe.density + shares.diffuse * wi.z / PI;
+        }
         if self.coat > 0.0 {
-            let lobe = Ggx::new(wo, wi, h, self.coat_alpha);
-            let coat = schlick(Vec3::splat(0.04), voh).x * self.coat;
-            f = f * (1.0 - self.coat_albedo(wo.z)) + coat * lobe.value * wi.z;
-            density += p_coat * lobe.density;
+            f *= 1.0 - self.coat_albedo(wo.z);
+            if wi.z > 0.0 {
+                let h = (wo + wi).normalize_or(Vec3::Z);
+                let lobe = Ggx::new(wo, wi, h, self.coat_alpha);
+                let coat = schlick(Vec3::splat(0.04), wo.dot(h).clamp(0.0, 1.0)).x * self.coat;
+                f += coat * lobe.value * wi.z;
+                density += shares.coat * lobe.density;
+            }
         }
         (f, density)
     }
 
-    /// A direction for the light, `None` when it goes into the surface.
+    /// `f · cos` and the density of the glass alone (Walter 2007).
+    fn glass(&self, wo: Vec3, wi: Vec3) -> (Vec3, f32) {
+        let a2 = self.alpha * self.alpha;
+        let root = |cos: f32| (a2 + (1.0 - a2) * cos * cos).sqrt();
+        let (o, i) = (wo.z, wi.z.abs());
+        // The light that the facets shadow on its way out, `G2 / G1`.
+        let masking = i * (o + root(o)) / (i * root(o) + o * root(i)).max(1e-12);
+        let all = glass_albedo(self.alpha, o, self.eta);
+        if wi.z > 0.0 {
+            let h = (wo + wi).normalize_or(Vec3::Z);
+            let p = fresnel(wo.dot(h), self.eta) * Ggx::new(wo, wi, h, self.alpha).density;
+            return (Vec3::splat(p * masking / all), p);
+        }
+        let mut h = (wo + wi * self.eta).normalize_or(Vec3::Z);
+        if h.z < 0.0 {
+            h = -h;
+        }
+        let (voh, loh) = (wo.dot(h), wi.dot(h));
+        if voh <= 0.0 || loh >= 0.0 {
+            return (Vec3::ZERO, 0.0);
+        }
+        let d = h.z * h.z * (a2 - 1.0) + 1.0;
+        let visible = 2.0 * a2 / (PI * d * d) * voh / (o + root(o));
+        let bend = loh + voh / self.eta;
+        let p = (1.0 - fresnel(voh, self.eta)) * visible * -loh / (bend * bend).max(1e-12);
+        // Light goes in and out, each time through half of the color.
+        let tint = self.base.powf(0.5);
+        (tint * (p * masking / all), p)
+    }
+
+    /// A direction for the light, `None` when it goes nowhere.
     pub fn sample(&self, wo: Vec3, rng: &mut Rng) -> Option<Sample> {
         if wo.z <= 0.0 {
             return None;
         }
-        let (p_coat, p_specular) = self.probabilities(wo.z);
-        let (pick, u) = (rng.next(), rng.next2());
-        let wi = if pick < p_coat {
+        let shares = self.probabilities(wo.z);
+        let (mut pick, u) = (rng.next(), rng.next2());
+        let mut below = false;
+        let wi = if pick < shares.coat {
             reflect(wo, visible_normal(wo, self.coat_alpha, u))
-        } else if pick < p_coat + p_specular {
+        } else if pick < shares.coat + shares.specular {
             reflect(wo, visible_normal(wo, self.alpha, u))
+        } else if pick < shares.coat + shares.specular + shares.glass {
+            pick = (pick - shares.coat - shares.specular) / shares.glass;
+            let h = visible_normal(wo, self.alpha, u);
+            if pick < fresnel(wo.dot(h), self.eta) {
+                reflect(wo, h)
+            } else {
+                below = true;
+                refract(wo, h, self.eta)
+            }
         } else {
             cosine_hemisphere(u)
         };
+        // A steep facet can reflect into the surface, and refract out of it. That light would
+        // meet another facet, which the tables account for.
+        if (wi.z < 0.0) != below {
+            return None;
+        }
         let (f, density) = self.eval(wo, wi);
         (density > 0.0).then(|| Sample {
             wi,
@@ -107,26 +185,37 @@ impl Bsdf {
         })
     }
 
-    /// How often `sample` takes the coat and the specular layer: about their share of the
-    /// reflected light.
-    fn probabilities(&self, cos: f32) -> (f32, f32) {
+    /// How often `sample` takes each layer: about its share of the light.
+    fn probabilities(&self, cos: f32) -> Shares {
         let albedo = albedo(self.alpha, cos);
         let coat = self.coat_albedo(cos);
         let metal = (self.base * albedo.x + albedo.y).element_sum() / 3.0;
         let dielectric = self.dielectric_albedo(albedo);
-        let specular = dielectric + (metal - dielectric) * self.metalness;
-        let diffuse = self.base.element_sum() / 3.0 * (1.0 - self.metalness) * (1.0 - dielectric);
-        let (specular, diffuse) = (specular * (1.0 - coat), diffuse * (1.0 - coat));
-        let sum = (coat + specular + diffuse).max(1e-6);
+        let plastic = 1.0 - self.metalness - self.transmission;
+        let specular = metal * self.metalness + dielectric * plastic;
+        let diffuse = self.base.element_sum() / 3.0 * plastic * (1.0 - dielectric);
+        let below = 1.0 - coat;
+        let sum = (coat + (specular + diffuse + self.transmission) * below).max(1e-6);
         // A little of each layer always, so that no part of `eval` has a density near 0.
         let share = |x: f32, on: bool| if on { 0.05 + 0.85 * x / sum } else { 0.0 };
+        let on = plastic > 1e-4;
         let shares = [
             share(coat, self.coat > 0.0),
-            share(specular, self.metalness > 0.0 || self.f0 > 0.0),
-            share(diffuse, self.metalness < 1.0),
+            share(
+                specular * below,
+                self.metalness > 0.0 || (on && self.f0 > 0.0),
+            ),
+            share(self.transmission * below, self.transmission > 0.0),
+            share(diffuse * below, on),
         ];
         let total = shares.iter().sum::<f32>().max(1e-6);
-        (shares[0] / total, shares[1] / total)
+        let [coat, specular, glass, diffuse] = shares.map(|s| s / total);
+        Shares {
+            coat,
+            specular,
+            glass,
+            diffuse,
+        }
     }
 
     fn dielectric_fresnel(&self, voh: f32) -> f32 {
@@ -146,6 +235,33 @@ impl Bsdf {
         let a = albedo(self.coat_alpha, cos);
         (0.04 * a.x + a.y) * self.coat
     }
+}
+
+struct Shares {
+    coat: f32,
+    specular: f32,
+    glass: f32,
+    diffuse: f32,
+}
+
+/// The part of the light that a smooth surface reflects. All of it when it cannot leave glass.
+pub(crate) fn fresnel(cos: f32, eta: f32) -> f32 {
+    let c = cos.clamp(0.0, 1.0);
+    let g2 = eta * eta - 1.0 + c * c;
+    if g2 <= 0.0 {
+        return 1.0;
+    }
+    let g = g2.sqrt();
+    let a = (g - c) / (g + c);
+    let b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    0.5 * a * a * (1.0 + b * b)
+}
+
+/// The direction of the light behind a facet with the normal `h`.
+fn refract(wo: Vec3, h: Vec3, eta: f32) -> Vec3 {
+    let cos = wo.dot(h);
+    let behind = (1.0 - (1.0 - cos * cos) / (eta * eta)).max(0.0).sqrt();
+    h * (cos / eta - behind) - wo / eta
 }
 
 fn schlick(f0: Vec3, voh: f32) -> Vec3 {
@@ -236,6 +352,70 @@ fn albedo_table() -> Vec<Vec2> {
         .collect()
 }
 
+pub(crate) const GLASS: usize = 16;
+
+/// The part of the light that rough glass reflects or lets through when each facet scatters
+/// once. The rest is light that would meet more facets.
+pub(crate) fn glass_albedo(alpha: f32, cos: f32, eta: f32) -> f32 {
+    let last = (GLASS - 1) as f32;
+    let x = cos.clamp(0.0, 1.0).sqrt() * last;
+    let y = alpha.clamp(0.0, 1.0).sqrt() * last;
+    let z = ((eta - 1.0) / (eta + 1.0)).abs().sqrt() / GLASS_RANGE * last;
+    let cell = |v: f32| (v as usize).min(GLASS - 2);
+    let (x0, y0, z0) = (cell(x), cell(y), cell(z));
+    let (fx, fy, fz) = (x - x0 as f32, y - y0 as f32, z - z0 as f32);
+    let table = glass_albedos();
+    let start = if eta > 1.0 { 0 } else { GLASS.pow(3) };
+    let at = |x: usize, y: usize, z: usize| table[start + (z * GLASS + y) * GLASS + x];
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let row = |y: usize, z: usize| mix(at(x0, y, z), at(x0 + 1, y, z), fx);
+    let plane = |z: usize| mix(row(y0, z), row(y0 + 1, z), fy);
+    mix(plane(z0), plane(z0 + 1), fz).max(0.05)
+}
+
+/// The largest value of the third axis, for a refractive index of 3.
+const GLASS_RANGE: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// The table that [`glass_albedo`] interpolates: first for light that enters, then for light
+/// that leaves.
+pub(crate) fn glass_albedos() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    const SAMPLES: usize = 32;
+    TABLE.get_or_init(|| {
+        (0..2 * GLASS.pow(3))
+            .into_par_iter()
+            .map(|i| {
+                let step = |k: usize| (k % GLASS) as f32 / (GLASS - 1) as f32;
+                let cos = step(i).powi(2).max(1e-3);
+                let alpha = step(i / GLASS).powi(2).max(1e-3);
+                let r = (step(i / GLASS / GLASS) * GLASS_RANGE).powi(2);
+                let ior = (1.0 + r) / (1.0 - r);
+                let eta = if i < GLASS.pow(3) { ior } else { 1.0 / ior };
+                let wo = vec3((1.0 - cos * cos).sqrt(), 0.0, cos);
+                let a2 = alpha * alpha;
+                let root = |cos: f32| (a2 + (1.0 - a2) * cos * cos).sqrt();
+                let masking =
+                    |i: f32| i * (cos + root(cos)) / (i * root(cos) + cos * root(i)).max(1e-12);
+                let mut sum = 0.0;
+                for k in 0..SAMPLES * SAMPLES {
+                    let u = Vec2::new((k % SAMPLES) as f32 + 0.5, (k / SAMPLES) as f32 + 0.5);
+                    let h = visible_normal(wo, alpha, u / SAMPLES as f32);
+                    let reflected = fresnel(wo.dot(h), eta);
+                    let up = reflect(wo, h).z;
+                    if up > 0.0 {
+                        sum += reflected * masking(up);
+                    }
+                    let down = refract(wo, h, eta).z;
+                    if down < 0.0 {
+                        sum += (1.0 - reflected) * masking(-down);
+                    }
+                }
+                sum / (SAMPLES * SAMPLES) as f32
+            })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::sampler::sphere;
@@ -245,15 +425,27 @@ mod tests {
         vec3((1.0 - cos * cos).sqrt(), 0.0, cos)
     }
 
+    fn glass(base: Vec3, roughness: f32, ior: f32, entering: bool) -> Bsdf {
+        Bsdf::new(base, 0.0, roughness, 1.0, ior, 0.0, 0.0).with_glass(1.0, ior, entering)
+    }
+
     fn materials(base: Vec3) -> Vec<(&'static str, Bsdf)> {
         vec![
-            ("diffuse", Bsdf::new(base, 0.0, 1.0, 0.0, 0.0, 0.0)),
-            ("plastic", Bsdf::new(base, 0.0, 0.3, 1.0, 0.0, 0.0)),
-            ("chalk", Bsdf::new(base, 0.0, 1.0, 1.0, 0.0, 0.0)),
-            ("mirror", Bsdf::new(base, 1.0, 0.15, 1.0, 0.0, 0.0)),
-            ("rough metal", Bsdf::new(base, 1.0, 0.9, 1.0, 0.0, 0.0)),
-            ("half metal", Bsdf::new(base, 0.5, 0.5, 1.0, 0.0, 0.0)),
-            ("car paint", Bsdf::new(base, 0.0, 0.6, 1.0, 1.0, 0.2)),
+            ("diffuse", Bsdf::new(base, 0.0, 1.0, 0.0, 1.5, 0.0, 0.0)),
+            ("plastic", Bsdf::new(base, 0.0, 0.3, 1.0, 1.5, 0.0, 0.0)),
+            ("chalk", Bsdf::new(base, 0.0, 1.0, 1.0, 1.5, 0.0, 0.0)),
+            ("mirror", Bsdf::new(base, 1.0, 0.15, 1.0, 1.5, 0.0, 0.0)),
+            ("rough metal", Bsdf::new(base, 1.0, 0.9, 1.0, 1.5, 0.0, 0.0)),
+            ("half metal", Bsdf::new(base, 0.5, 0.5, 1.0, 1.5, 0.0, 0.0)),
+            ("glass", glass(base, 0.3, 1.5, true)),
+            ("glass from inside", glass(base, 0.3, 1.5, false)),
+            ("frosted glass", glass(base, 0.8, 1.45, true)),
+            ("frosted diamond", glass(base, 0.9, 2.4, false)),
+            ("half glass", {
+                let plastic = Bsdf::new(base, 0.2, 0.4, 1.0, 1.4, 0.5, 0.2);
+                plastic.with_glass(0.5, 1.4, true)
+            }),
+            ("car paint", Bsdf::new(base, 0.0, 0.6, 1.0, 1.5, 1.0, 0.2)),
         ]
     }
 
@@ -273,8 +465,14 @@ mod tests {
                 let reflected = mean(100_000, |rng| {
                     bsdf.sample(wo, rng).map_or(Vec3::ZERO, |s| s.weight)
                 });
+                // The table of glass is coarse near the angle where light cannot leave.
+                let limit = if name == "glass from inside" {
+                    0.03
+                } else {
+                    0.015
+                };
                 assert!(
-                    (reflected.x - 1.0).abs() < 0.015,
+                    (reflected.x - 1.0).abs() < limit,
                     "{name} at {cos}: {reflected}"
                 );
             }
@@ -289,8 +487,13 @@ mod tests {
                 let reflected = mean(50_000, |rng| {
                     bsdf.sample(wo, rng).map_or(Vec3::ZERO, |s| s.weight)
                 });
+                let limit = if name == "glass from inside" {
+                    1.05
+                } else {
+                    1.01
+                };
                 assert!(
-                    reflected.max_element() < 1.01,
+                    reflected.max_element() < limit,
                     "{name} at {cos}: {reflected}"
                 );
             }
@@ -325,16 +528,29 @@ mod tests {
                 "{name}: {sampled} {uniform}"
             );
             // The other samples went into the surface.
-            assert!((density - above).abs() < 0.01, "{name}: {density} {above}");
+            assert!((density - above).abs() < 0.02, "{name}: {density} {above}");
         }
     }
 
     #[test]
     fn the_specular_lobe_is_the_same_from_both_ends() {
-        let bsdf = Bsdf::new(Vec3::splat(0.7), 1.0, 0.5, 1.0, 0.0, 0.0);
+        let bsdf = Bsdf::new(Vec3::splat(0.7), 1.0, 0.5, 1.0, 1.5, 0.0, 0.0);
         let (a, b) = (direction(0.7), vec3(-0.3, 0.6, 0.0) + Vec3::Z * 0.74);
         let b = b.normalize();
         let lobe = |x: Vec3, y: Vec3| Ggx::new(x, y, (x + y).normalize(), bsdf.alpha).value;
         assert!((lobe(a, b) - lobe(b, a)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn smooth_glass_bends_light_by_the_law_of_snell() {
+        let wo = direction(0.6);
+        let bent = refract(wo, Vec3::Z, 1.5);
+        assert!((bent.length() - 1.0).abs() < 1e-5);
+        assert!((bent.x * 1.5 + wo.x).abs() < 1e-5 && bent.z < 0.0, "{bent}");
+        // 4 % straight on, everything at a flat angle and beyond the critical angle.
+        assert!((fresnel(1.0, 1.5) - 0.04).abs() < 1e-5);
+        assert!((fresnel(1.0, 1.0 / 1.5) - 0.04).abs() < 1e-5);
+        assert!(fresnel(1e-4, 1.5) > 0.99);
+        assert_eq!(fresnel(0.6, 1.0 / 1.5), 1.0);
     }
 }

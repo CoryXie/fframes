@@ -105,12 +105,24 @@ fn white_objects_vanish_in_a_white_sky() {
         Material::standard(Rgb::WHITE).roughness(0.7).clearcoat(1.0),
         Material::metal(Rgb::WHITE, 0.3),
         Material::metal(Rgb::WHITE, 1.0),
+        Material::glass(0.0),
+        Material::glass(0.4).ior(1.33),
+        Material::glass(0.8).ior(1.8),
+        Material::glass(0.2).transmission(0.5).clearcoat(1.0),
+        Material::glass(0.0).thin(),
+        Material::glass(0.3).thin().transmission(0.6),
     ];
     for material in materials {
-        let mut scene = Scene::new();
+        // The camera sees the background through a pane.
+        let mut scene = Scene::new().background(Background::Color(Rgb::WHITE));
         scene.add(Node::mesh(Geometry::sphere(1.0, 96, 48), material.clone()));
         scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
-        let found = middle(&scene, &Camera::perspective(30.0), exact(256));
+        // Light can go to and fro in glass for long.
+        let settings = PathTracing {
+            bounces: 64,
+            ..exact(256)
+        };
+        let found = middle(&scene, &Camera::perspective(30.0), settings);
         assert!(
             (found - 1.0).abs().max_element() < 0.01,
             "{material:?} {found}"
@@ -199,4 +211,71 @@ fn the_same_settings_give_the_same_pixels() {
     };
     assert_eq!(render(1), render(1));
     assert_ne!(render(1), render(2));
+}
+
+/// The camera looks down through `glass` at a glowing floor.
+fn through(glass: Node) -> Vec3 {
+    let mut scene = Scene::new();
+    let glow = Material::unlit(Rgb::WHITE);
+    scene.add(Node::mesh(Geometry::floor(9.0, 9.0), glow));
+    scene.add(glass.at(0.0, 1.0, 0.0));
+    let camera = Camera::perspective(4.0)
+        .at(0.0, 6.0, 0.01)
+        .look_at(Vec3::ZERO);
+    middle(&scene, &camera, exact(4096))
+}
+
+#[test]
+fn thick_glass_takes_light_away_by_its_color() {
+    let color = Rgb::linear(0.8, 0.4, 0.2);
+    // Glass without a mirror layer to speak of, 2 m thick, that halves its color in 1 m.
+    let block = Material::glass(0.0).ior(1.01).attenuation(color, 1.0);
+    let found = through(Node::mesh(
+        Geometry::cuboid(3.0, 1.0, 3.0).scale(1.0, 1.5, 1.0),
+        block,
+    ));
+    assert_close(found, color.0.powf(1.5), 0.01);
+}
+
+#[test]
+fn a_pane_reflects_eight_percent() {
+    // 4 % at each side, and the light that goes to and fro: 1 - 2 r / (1 + r).
+    let r = 0.04;
+    let expected = 1.0 - 2.0 * r / (1.0 + r);
+    let pane = Node::mesh(Geometry::floor(3.0, 3.0), Material::glass(0.0).thin());
+    assert_close(through(pane), Vec3::splat(expected), 0.01);
+    // The same as a real block with two sides.
+    let block = Node::mesh(Geometry::cuboid(3.0, 0.1, 3.0), Material::glass(0.0));
+    assert_close(through(block), Vec3::splat(expected), 0.01);
+}
+
+#[test]
+fn a_lamp_shines_through_glass() {
+    // With and without a pane between the lamp and a floor.
+    let light = |glass: Option<Material>| {
+        let mut scene = Scene::new();
+        scene.add(Node::mesh(Geometry::floor(4.0, 4.0), matte(0.8)));
+        let lamp = Light::point(Rgb::WHITE, 20.0, 0.0).softness(0.2);
+        scene.add(Node::light(lamp).at(0.0, 3.0, 0.0));
+        if let Some(material) = glass {
+            let size = if material.thin { 0.0 } else { 0.05 };
+            let shape = Geometry::cuboid(6.0, 1.0, 6.0).scale(1.0, size, 1.0);
+            let pane = if material.thin {
+                Geometry::floor(6.0, 6.0)
+            } else {
+                shape
+            };
+            scene.add(Node::mesh(pane, material).at(0.0, 1.5, 0.0));
+        }
+        let camera = Camera::perspective(6.0)
+            .at(0.0, 1.2, 0.01)
+            .look_at(Vec3::ZERO);
+        middle(&scene, &camera, exact(16384)).x
+    };
+    let open = light(None);
+    let pane = light(Some(Material::glass(0.0).thin()));
+    let block = light(Some(Material::glass(0.0)));
+    // About 92 % come through, and a little comes back from below.
+    assert!((pane / open - 0.94).abs() < 0.04, "{pane} {open}");
+    assert!((block / pane - 1.0).abs() < 0.04, "{block} {pane}");
 }

@@ -29,7 +29,8 @@ def shader(material, spec):
         "Base Color": (*spec["color"], 1),
         "Metallic": spec["metalness"],
         "Roughness": spec["roughness"],
-        "IOR": 1.5,
+        "IOR": spec["ior"],
+        "Transmission Weight": spec["transmission"],
         "Specular IOR Level": 0.5 * spec["specular"],
         "Coat Weight": spec["clearcoat"],
         "Coat Roughness": spec["clearcoat_roughness"],
@@ -39,6 +40,13 @@ def shader(material, spec):
     }
     for name, value in values.items():
         node.inputs[name].default_value = value
+    if any(spec["absorption"]):
+        density = max(spec["absorption"])
+        volume = material.node_tree.nodes.new("ShaderNodeVolumeAbsorption")
+        volume.inputs["Color"].default_value = (*(1 - a / density for a in spec["absorption"]), 1)
+        volume.inputs["Density"].default_value = density
+        output = material.node_tree.nodes["Material Output"]
+        material.node_tree.links.new(volume.outputs["Volume"], output.inputs["Volume"])
 
 
 def load(spec):
@@ -120,7 +128,7 @@ def render(scene, spec):
         c.denoising_use_gpu = True
         c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
         c.denoising_prefilter = "ACCURATE"
-    c.max_bounces = c.diffuse_bounces = c.glossy_bounces = c.transmission_bounces = 8
+    c.max_bounces = c.diffuse_bounces = c.glossy_bounces = c.transmission_bounces = 12
     c.sample_clamp_direct = c.sample_clamp_indirect = 0
     c.blur_glossy = 0
     c.pixel_filter_type = "BOX"

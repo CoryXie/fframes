@@ -158,13 +158,62 @@ fn bulbs() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Clear, frosted and colored glass over tiles, with a bright spot behind each ball.
+fn glass() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(
+        Rgb::linear(0.9, 0.95, 1.0),
+        PI * 0.35,
+    )));
+    let lamp = Material::standard(gray(0.0))
+        .specular(0.0)
+        .emissive(Rgb::linear(1.0, 0.9, 0.75), 9.0);
+    scene.add(Node::mesh(Geometry::cuboid(1.6, 0.02, 1.6), lamp).at(-1.2, 3.2, 0.6));
+    for x in -5..5 {
+        for z in -5..5 {
+            let color = if (x + z) % 2 == 0 {
+                Rgb::linear(0.6, 0.55, 0.5)
+            } else {
+                Rgb::linear(0.08, 0.12, 0.2)
+            };
+            scene.add(
+                Node::mesh(
+                    Geometry::cuboid(0.6, 0.02, 0.6),
+                    Material::standard(color).specular(0.0),
+                )
+                .at(x as f32 * 0.6 + 0.3, -0.01, z as f32 * 0.6 + 0.3),
+            );
+        }
+    }
+    let materials = [
+        Material::glass(0.0),
+        Material::glass(0.35).ior(1.45),
+        Material::glass(0.0)
+            .ior(1.33)
+            .attenuation(Rgb::linear(0.1, 0.6, 0.35), 0.5),
+        Material::glass(0.15).color(Rgb::linear(0.9, 0.5, 0.2)),
+    ];
+    for (i, material) in materials.into_iter().enumerate() {
+        let x = (i as f32 - 1.5) * 1.0;
+        let ball = Geometry::sphere(0.45, 128, 64);
+        scene.add(Node::mesh(ball, material).at(x, 0.46, 0.0));
+    }
+    let camera = Camera::perspective(30.0)
+        .at(0.3, 1.9, 4.6)
+        .look_at(vec3(0.0, 0.3, 0.0));
+    (scene, camera)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 4] = [
+const SCENES: [(&str, Build); 5] = [
     ("room", room),
     ("studio", studio),
     ("sunlight", sunlight),
     ("bulbs", bulbs),
+    ("glass", glass),
 ];
+/// Enough for light to get through two glass balls, as in `cycles.py`.
+const BOUNCES: u32 = 12;
 
 /// The means of the 8 x 8 pixel blocks.
 fn blocks(image: &LinearPixels) -> Vec<Vec3> {
@@ -174,6 +223,15 @@ fn blocks(image: &LinearPixels) -> Vec<Vec3> {
         sums[(i / w) / 8 * (w / 8) + (i % w) / 8] += vec3(*r, *g, *b) / 64.0;
     }
     sums
+}
+
+/// What glass takes away per meter.
+fn absorption(material: &Material) -> Vec3 {
+    if material.attenuation_distance.is_finite() {
+        (material.attenuation_color.0).map(|c| -c.ln() / material.attenuation_distance)
+    } else {
+        Vec3::ZERO
+    }
 }
 
 fn reference(name: &str) -> Vec<Vec3> {
@@ -221,6 +279,7 @@ fn compare(name: &str) {
     };
     let settings = PathTracing {
         clamp: 0.0,
+        bounces: BOUNCES,
         denoise: false,
         ..PathTracing::samples(samples)
     };
@@ -339,6 +398,11 @@ fn flicker() {
     }
 }
 
+#[test]
+fn glass_matches_cycles() {
+    compare("glass");
+}
+
 /// Writes the scenes for `tests/reference/cycles.py`.
 #[test]
 #[ignore = "writes the scenes for Blender"]
@@ -369,7 +433,7 @@ fn export() {
                     let s = &mesh.material;
                     let emissive = s.emissive.0 * s.emissive_intensity;
                     meshes.push(format!(
-                        r#"{{"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"emissive":{}}}}}"#,
+                        r#"{{"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"transmission":{},"ior":{},"absorption":{},"emissive":{}}}}}"#,
                         list(&positions),
                         list(&normals),
                         g.indices,
@@ -379,6 +443,9 @@ fn export() {
                         s.specular,
                         s.clearcoat,
                         s.clearcoat_roughness,
+                        s.transmission,
+                        s.ior,
+                        list(&[absorption(s)]),
                         list(&[emissive]),
                     ));
                 }

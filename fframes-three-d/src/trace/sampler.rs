@@ -92,17 +92,19 @@ pub(crate) fn cosine_hemisphere(u: Vec2) -> Vec3 {
     vec3(r * cos, r * sin, (1.0 - u.x).max(0.0).sqrt())
 }
 
-/// A direction around +Z, uniform in the cone with the cosine `cos_max`.
-pub(crate) fn cone(u: Vec2, cos_max: f32) -> Vec3 {
-    let cos = 1.0 - u.x * (1.0 - cos_max);
-    let sin = (1.0 - cos * cos).max(0.0).sqrt();
+/// A direction around +Z, uniform in the cone with the height `height`: 1 minus the cosine of
+/// its angle, which stays exact for narrow cones.
+pub(crate) fn cone(u: Vec2, height: f32) -> Vec3 {
+    let z = u.x * height;
+    let sin = (z * (2.0 - z)).max(0.0).sqrt();
     let (s, c) = (TAU * u.y).sin_cos();
-    vec3(sin * c, sin * s, cos)
+    vec3(sin * c, sin * s, 1.0 - z)
 }
 
 /// A point on the unit sphere.
+#[cfg(test)]
 pub(crate) fn sphere(u: Vec2) -> Vec3 {
-    cone(u, -1.0)
+    cone(u, 2.0)
 }
 
 /// The barycentric weights of the second and third corner, uniform on the triangle.
@@ -264,6 +266,6 @@ mod tests {
 
     #[test]
     fn cone_samples_stay_in_the_cone() {
-        assert!((0..1000).all(|i| cone(Rng::new(7, i, 0).next2(), 0.9).z >= 0.899));
+        assert!((0..1000).all(|i| cone(Rng::new(7, i, 0).next2(), 0.1).z >= 0.899));
     }
 }

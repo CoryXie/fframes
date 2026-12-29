@@ -5,7 +5,8 @@
 //! punctual lights.
 //!
 //! Not supported: cameras, the texture coordinates of sets other than 0, sampler wrap modes
-//! (textures repeat), `KHR_texture_transform` and the other material extensions. A
+//! (textures repeat), `KHR_texture_transform`, the textures of the transmission, volume and
+//! specular extensions, and the other material extensions. A
 //! `MASK` material blends instead of cutting at `alphaCutoff`.
 
 use std::collections::HashMap;
@@ -495,6 +496,23 @@ impl<'g> Loader<'_, 'g> {
             ao_map: material
                 .occlusion_texture()
                 .and_then(|info| self.texture(&info.texture(), false)),
+            specular: material.specular().map_or(1.0, |s| s.specular_factor()),
+            transmission: material
+                .transmission()
+                .map_or(0.0, |t| t.transmission_factor()),
+            ior: material.ior().unwrap_or(1.5),
+            attenuation_color: material.volume().map_or(Rgb::WHITE, |v| {
+                let [r, g, b] = v.attenuation_color();
+                Rgb::linear(r, g, b)
+            }),
+            attenuation_distance: material
+                .volume()
+                .map_or(f32::INFINITY, |v| v.attenuation_distance()),
+            // Without a volume, glTF glass is a pane.
+            thin: material.transmission().is_some()
+                && material
+                    .volume()
+                    .is_none_or(|v| v.thickness_factor() <= 0.0),
             ..Default::default()
         }
     }

@@ -11,20 +11,21 @@ mod denoise;
 pub(crate) mod film;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) mod gpu;
+mod lamp;
 mod sampler;
 mod sky;
 
 use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
-use crate::math::smoothstep;
-use crate::render::prepare::{self, LightInfo, LightKind, Lights, World};
-use crate::render::shade::{attenuation, bend, uv_directions};
+use crate::render::prepare::{self, Lights, World};
+use crate::render::shade::{bend, uv_directions};
 use crate::scene::Background;
 use crate::{Blending, Camera, Scene, Shading, Side};
-use bsdf::Bsdf;
+use bsdf::{Bsdf, fresnel};
 use bvh::{Bvh, Hit, Ray};
-use sampler::{Distribution, Rng, basis, cone, mis, sphere, triangle};
+use lamp::View;
+use sampler::{Distribution, Rng, basis, mis, triangle};
 use sky::Sky;
 
 /// The settings of [`Renderer::path_traced`](crate::Renderer::path_traced).
@@ -35,6 +36,9 @@ use sky::Sky;
 ///
 /// Too few samples show as grain. Twice the samples need twice the time and leave about 70 %
 /// of it.
+///
+/// Glass bends light, see [`Material::glass`](crate::Material::glass). Lamps and suns with a size
+/// make bright spots behind it.
 ///
 /// Not supported yet: fog, particles, [`Material::shadow_catcher`](crate::Material::shadow_catcher)
 /// (it is invisible), the `Reflector` (reflections need none) and `ao_map` (corners darken by
@@ -442,6 +446,10 @@ impl<'s> Tracer<'s> {
                 // its wall. For light every wall is solid.
                 !camera_ray || !self.is_culled(triangle, ray.direction)
             });
+            if !camera_ray {
+                let end = hit.map_or(f32::INFINITY, |hit| hit.t);
+                light += limit(throughput * self.lamps(&ray, end, density));
+            }
             let Some(hit) = hit else {
                 if let Some(color) = mirrors {
                     let far = if camera_ray {
@@ -466,14 +474,25 @@ impl<'s> Tracer<'s> {
             let point = self.point_at(&hit);
             let material = self.world.draws[point.draw].material;
             let (base, alpha) = self.base(&point);
+            let entering = point.face.dot(ray.direction) < 0.0;
+            if !entering && material.transmission > 0.0 && !material.thin {
+                throughput *= (-material.absorption() * hit.t).exp();
+            }
             let emitted = self.emitted(&point, base, ray.direction);
             if emitted != Vec3::ZERO {
                 let p = self.emitter_density(&hit, &point, ray.direction);
                 light += limit(throughput * emitted * alpha * mis(density, p));
             }
             // A blended surface lets a part of the paths through.
-            let passes = material.blending == Blending::Additive
+            let mut passes = material.blending == Blending::Additive
                 || (material.is_blended() && rng.next() >= alpha);
+            if !passes && material.thin && material.transmission > 0.0 {
+                // A pane reflects a part of the light and leaves the rest as it is.
+                passes = rng.next() < pane(material, point.face.dot(ray.direction));
+                if passes {
+                    throughput *= base;
+                }
+            }
             if passes && passed < 64 {
                 passed += 1;
                 let origin = offset(point.position, point.face, ray.direction);
@@ -510,7 +529,7 @@ impl<'s> Tracer<'s> {
             }
             let (t, b) = basis(normal);
             let local = |v: Vec3| Vec3::new(v.dot(t), v.dot(b), v.dot(normal));
-            let bsdf = self.bsdf(&point, base);
+            let bsdf = self.bsdf(&point, base, entering);
             if let Some(color) = mirrors {
                 let color = color * (bsdf.base + emitted).clamp(Vec3::ZERO, Vec3::ONE);
                 (guide.albedo, guide.normal) = (color, normal);
@@ -519,10 +538,12 @@ impl<'s> Tracer<'s> {
             }
             let local_wo = local(wo);
             let scatter = |wi: Vec3| {
-                if wi.dot(face) <= 0.0 {
+                let wi_local = local(wi);
+                // A smooth normal and the triangle can disagree about the side.
+                if wi.dot(face) * wi_local.z <= 0.0 {
                     (Vec3::ZERO, 0.0)
                 } else {
-                    bsdf.eval(local_wo, local(wi))
+                    bsdf.eval(local_wo, wi_local)
                 }
             };
 
@@ -537,7 +558,7 @@ impl<'s> Tracer<'s> {
                 break;
             };
             let direction = t * sample.wi.x + b * sample.wi.y + normal * sample.wi.z;
-            if direction.dot(face) <= 0.0 {
+            if direction.dot(face) * sample.wi.z <= 0.0 {
                 break;
             }
             throughput *= sample.weight;
@@ -575,7 +596,7 @@ impl<'s> Tracer<'s> {
         let mut sum = Vec3::ZERO;
         let visible = |direction: Vec3, distance: f32| {
             if !shadows {
-                return 1.0;
+                return Vec3::ONE;
             }
             self.visibility(&Ray {
                 origin: offset(point.position, face, direction),
@@ -584,11 +605,12 @@ impl<'s> Tracer<'s> {
             })
         };
         for light in &self.lights.direct {
-            let (direction, distance, color) = arriving(light, point.position, rng.next2());
-            let (f, _) = scatter(direction);
-            let lit = f * color;
+            let lamp = View::new(light, point.position);
+            let direction = lamp.sample(rng.next2());
+            let (f, other) = scatter(direction);
+            let lit = f * lamp.color * mis(lamp.density(), other);
             if lit != Vec3::ZERO {
-                sum += lit * visible(direction, distance);
+                sum += lit * visible(direction, lamp.distance);
             }
         }
 
@@ -629,9 +651,23 @@ impl<'s> Tracer<'s> {
         sum
     }
 
+    /// The light of the lamps that a bounced ray meets before `end`. `density` is that of the
+    /// ray.
+    fn lamps(&self, ray: &Ray, end: f32, density: f32) -> Vec3 {
+        let mut sum = Vec3::ZERO;
+        for light in &self.lights.direct {
+            let lamp = View::new(light, ray.origin);
+            if lamp.distance <= end && lamp.is_met(ray.direction) {
+                let p = lamp.density();
+                sum += lamp.color * (p * mis(density, p));
+            }
+        }
+        sum
+    }
+
     /// The part of the light that gets through what lies on the ray.
-    fn visibility(&self, ray: &Ray) -> f32 {
-        let mut light = 1.0;
+    fn visibility(&self, ray: &Ray) -> Vec3 {
+        let mut light = Vec3::ONE;
         self.bvh.traverse(ray, |hit| {
             let draw = &self.world.draws[self.world.tris[hit.triangle as usize].draw as usize];
             let material = draw.material;
@@ -640,11 +676,19 @@ impl<'s> Tracer<'s> {
             }
             if material.is_blended() {
                 light *= 1.0 - self.base(&self.point_at(&hit)).1;
-                if light > 1e-3 {
+                if light.max_element() > 1e-3 {
                     return None;
                 }
             }
-            light = 0.0;
+            if material.thin && material.transmission > 0.0 {
+                let point = self.point_at(&hit);
+                let (base, _) = self.base(&point);
+                light *= base * pane(material, point.face.dot(ray.direction));
+                if light.max_element() > 1e-3 {
+                    return None;
+                }
+            }
+            light = Vec3::ZERO;
             Some(0.0)
         });
         light
@@ -764,7 +808,7 @@ impl<'s> Tracer<'s> {
         normal
     }
 
-    fn bsdf(&self, point: &Point, base: Vec3) -> Bsdf {
+    fn bsdf(&self, point: &Point, base: Vec3, entering: bool) -> Bsdf {
         let draw = &self.world.draws[point.draw];
         let material = draw.material;
         let (mut metalness, mut roughness) = (material.metalness, material.roughness);
@@ -775,55 +819,37 @@ impl<'s> Tracer<'s> {
             roughness *= texel.y;
             metalness *= texel.z;
         }
-        Bsdf::new(
+        let bsdf = Bsdf::new(
             base,
             metalness,
             roughness,
             material.specular,
+            material.ior,
             material.clearcoat,
             material.clearcoat_roughness,
-        )
+        );
+        if material.transmission <= 0.0 {
+            return bsdf;
+        }
+        if material.thin {
+            // What a pane does not let through is its reflection.
+            let mirror = Bsdf::new(Vec3::ONE, 1.0, roughness, 0.0, 1.5, 0.0, 0.0);
+            return if material.transmission >= 1.0 {
+                mirror
+            } else {
+                bsdf
+            };
+        }
+        bsdf.with_glass(material.transmission, material.ior, entering)
     }
 }
 
-/// The direction to a lamp, its distance, and the light that arrives from it.
-fn arriving(light: &LightInfo, from: Vec3, u: Vec2) -> (Vec3, f32, Vec3) {
-    let lamp = |position: Vec3, radius: f32, cutoff: f32, decay: f32| {
-        let to = position + sphere(u) * radius - from;
-        let distance = to.length();
-        let direction = to / distance.max(1e-6);
-        let color = light.color * attenuation(distance, cutoff, decay);
-        (direction, distance, color)
-    };
-    match &light.kind {
-        LightKind::Directional {
-            direction, angle, ..
-        } => {
-            let (t, b) = basis(-*direction);
-            let d = cone(u, (angle * 0.5).cos());
-            let to = t * d.x + b * d.y - *direction * d.z;
-            (to, f32::INFINITY, light.color)
-        }
-        LightKind::Point {
-            position,
-            distance,
-            decay,
-            radius,
-        } => lamp(*position, *radius, *distance, *decay),
-        LightKind::Spot {
-            position,
-            direction,
-            distance,
-            decay,
-            cos_outer,
-            cos_inner,
-            radius,
-        } => {
-            let (to, length, color) = lamp(*position, *radius, *distance, *decay);
-            let edge = smoothstep(*cos_outer, *cos_inner, (-to).dot(*direction));
-            (to, length, color * edge)
-        }
-    }
+/// The part of the light that a thin pane lets through. Between its two sides light goes to and
+/// fro.
+fn pane(material: &crate::Material, cos: f32) -> f32 {
+    let once = fresnel(cos.abs(), material.ior.clamp(1.01, 3.0));
+    let reflected = 2.0 * once / (1.0 + once);
+    (1.0 - reflected) * material.transmission.clamp(0.0, 1.0)
 }
 
 /// Moves a point off its surface to the side that `direction` goes, by more than the error of

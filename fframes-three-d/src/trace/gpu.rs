@@ -62,7 +62,11 @@ struct Material {
     shading: u32,
     side: u32,
     maps: [u32; 4],
-    bits: [u32; 4],
+    bits: u32,
+    transmission: f32,
+    ior: f32,
+    pad: f32,
+    absorption: [f32; 4],
 }
 
 #[repr(C)]
@@ -193,7 +197,8 @@ impl SceneData {
                     index(&m.normal_map),
                 ];
                 culls |= m.side != Side::Double;
-                blends |= m.is_blended() || !draw.cast_shadow;
+                let pane = m.thin && m.transmission > 0.0;
+                blends |= m.is_blended() || !draw.cast_shadow || pane;
                 let bits = [
                     m.is_blended(),
                     m.blending == Blending::Additive,
@@ -202,6 +207,7 @@ impl SceneData {
                     draw.has_color,
                     draw.cast_shadow,
                     draw.receive_shadow,
+                    pane,
                 ];
                 let bits = (bits.iter().enumerate()).map(|(i, on)| u32::from(*on) << i);
                 Material {
@@ -223,7 +229,11 @@ impl SceneData {
                         Side::Double => 2,
                     },
                     maps,
-                    bits: [bits.sum(), 0, 0, 0],
+                    bits: bits.sum(),
+                    transmission: m.transmission,
+                    ior: m.ior,
+                    pad: 0.0,
+                    absorption: m.absorption().extend(0.0).to_array(),
                 }
             })
             .collect();
@@ -303,7 +313,7 @@ fn light(light: &crate::render::prepare::LightInfo) -> Light {
             kind: 0,
             position: [0.0; 4],
             direction: at(direction, 0.0),
-            size: [(angle * 0.5).cos(), 0.0, 0.0, 0.0],
+            size: [super::lamp::sun_height(*angle), 0.0, 0.0, 0.0],
         },
         LightKind::Point {
             position,
@@ -410,10 +420,9 @@ impl Device {
         let albedos = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("albedos"),
             contents: bytemuck::cast_slice(
-                &bsdf::albedos()
-                    .iter()
-                    .map(Vec2::to_array)
-                    .collect::<Vec<_>>(),
+                &(bsdf::albedos().iter().flat_map(Vec2::to_array))
+                    .chain(bsdf::glass_albedos().iter().copied())
+                    .collect::<Vec<f32>>(),
             ),
             usage: wgpu::BufferUsages::STORAGE,
         });

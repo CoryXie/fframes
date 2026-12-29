@@ -70,9 +70,13 @@ fn everything() -> (Scene, Camera) {
         Material::unlit(Rgb::linear(0.6, 0.4, 0.1)),
         Material::glow(Rgb::linear(0.2, 0.5, 0.9), 0.8),
         Material::normals(),
+        Material::glass(0.0).attenuation(0x40c080, 0.3),
+        Material::glass(0.35).color(0xffd0a0).ior(1.7),
+        Material::glass(0.1).transmission(0.6).clearcoat(0.5),
+        Material::glass(0.05).color(0xd0e0ff).thin(),
     ];
     for (i, material) in balls.into_iter().enumerate() {
-        let (x, z) = ((i % 4) as f32 - 1.5, (i / 4) as f32 - 0.5);
+        let (x, z) = ((i % 4) as f32 - 1.5, (i / 4) as f32 - 1.0);
         let ball = Geometry::sphere(0.42, 24, 12);
         scene.add(Node::mesh(ball, material).at(x, 0.45, z * 1.1));
     }

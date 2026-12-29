@@ -1,5 +1,5 @@
 use super::{CaptionError, CaptionMetadata, CaptionTrack, WordState};
-use crate::{FFramesContext, FontQuery, Frame, Svgr, diagnostics, svgr};
+use crate::{FFramesContext, FontQuery, Frame, Svgr, cjk_break, diagnostics, svgr};
 use parking_lot::Mutex;
 use std::{
     cell::Cell,
@@ -421,17 +421,17 @@ impl Captions {
                     .lines()
                     .enumerate()
                     .flat_map(|(line_index, line)| {
-                        line.split_whitespace()
-                            .enumerate()
-                            .map(move |(index, text)| {
+                        cjk_break::pieces(line).enumerate().map(
+                            move |(index, (text, space_before))| {
                                 let start = text.as_ptr() as usize - cue.text.as_ptr() as usize;
                                 (
                                     text,
                                     PreparedToken::Text(start..start + text.len()),
-                                    true,
+                                    space_before,
                                     line_index > 0 && index == 0,
                                 )
-                            })
+                            },
+                        )
                     })
                     .collect()
             } else {
@@ -448,8 +448,23 @@ impl Captions {
                     })
                     .collect()
             };
+            // What has to fit on the line for a token to go there: also the closing
+            // punctuation after it, if the pair fits on a line at all.
+            let needed: Vec<f64> = (0..tokens.len())
+                .map(|first| {
+                    let own = font.text_width(tokens[first].0) as f64;
+                    let total = tokens[first..]
+                        .windows(2)
+                        .take_while(|pair| {
+                            !pair[1].2 && !pair[1].3 && cjk_break::is_glued(pair[0].0, pair[1].0)
+                        })
+                        .fold(own, |total, pair| total + font.text_width(pair[1].0) as f64);
+                    if total <= inner.width { total } else { own }
+                })
+                .collect();
             let mut lines: Vec<(Vec<PreparedWord>, f64)> = vec![(Vec::new(), 0.0)];
-            for (text, token, space_before, break_before) in tokens {
+            for (index, (text, token, space_before, break_before)) in tokens.into_iter().enumerate()
+            {
                 let width = font.text_width(text) as f64;
                 if width > inner.width {
                     return Err(CaptionError::invalid(
@@ -469,7 +484,7 @@ impl Captions {
                 } else {
                     space
                 };
-                if !line.is_empty() && *line_width + separator + width > inner.width {
+                if !line.is_empty() && *line_width + separator + needed[index] > inner.width {
                     lines.push((
                         vec![PreparedWord {
                             token,
@@ -478,10 +493,28 @@ impl Captions {
                         width,
                     ));
                 } else {
-                    line.push(PreparedWord {
-                        token,
-                        rect: CaptionRect::new(*line_width + separator, 0.0, width, line_height),
-                    });
+                    match (line.last_mut(), &token) {
+                        // Pieces of one word on one line are shaped and drawn together.
+                        (
+                            Some(PreparedWord {
+                                token: PreparedToken::Text(previous),
+                                rect,
+                            }),
+                            PreparedToken::Text(next),
+                        ) if !space_before => {
+                            previous.end = next.end;
+                            rect.width += width;
+                        }
+                        _ => line.push(PreparedWord {
+                            token,
+                            rect: CaptionRect::new(
+                                *line_width + separator,
+                                0.0,
+                                width,
+                                line_height,
+                            ),
+                        }),
+                    }
                     *line_width += separator + width;
                 }
             }

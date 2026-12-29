@@ -113,6 +113,7 @@ mod audio_effects;
 mod audio_map;
 mod audio_mix;
 mod audio_window_functions;
+mod cjk_break;
 mod clip;
 mod color;
 mod duration;

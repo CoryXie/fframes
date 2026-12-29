@@ -273,8 +273,9 @@ impl Frame {
     /// It resolves individual character widths from provided font files automatically.
     /// **Important: it won't work with system fonts in the editor, but would work with them in the renderer**.
     ///
-    /// Line breaking rules are compatible with CSS line breaking rules with not support for word
-    /// break in any form.
+    /// Lines break at whitespace. Chinese and Japanese, which are written without spaces, also
+    /// break between characters, with closing punctuation kept off the start of a line and
+    /// opening punctuation off the end. Words of other scripts are never broken apart.
     /// If font can not be resolved returns `None`.
     ///
     /// ```no_run

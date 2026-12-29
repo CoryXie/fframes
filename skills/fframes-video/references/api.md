@@ -176,6 +176,9 @@ let paragraph: Svgr = frame
     .unwrap_or_default();
 ```
 
+Lines break at whitespace; Chinese and Japanese also break between characters, with closing
+punctuation kept off the start of a line. Use a font that has the characters.
+
 The helpers take `&mut frame` and return `None` when the font is not loaded; use the same
 family, size and weight in the `<text>` attributes. `text-anchor="middle"` centers on `x`.
 

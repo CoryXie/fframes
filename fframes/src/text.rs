@@ -457,12 +457,12 @@ pub(crate) fn text_wrap_impl<
     for line in value.split('\n') {
         let mut is_first_word_in_line = true;
 
-        for word in line.split_whitespace() {
+        for (word, space_before) in crate::cjk_break::pieces(line) {
             let word_width = resolved.text_width(word);
             let (last_line, last_line_width) = structure.last_mut()?;
 
             // The first word of a line is never preceded by a space.
-            let separator_width = if *last_line_width == 0 {
+            let separator_width = if *last_line_width == 0 || !space_before {
                 0
             } else {
                 space_width
@@ -472,7 +472,11 @@ pub(crate) fn text_wrap_impl<
                 structure.push((vec![word.to_owned()], word_width));
             } else {
                 *last_line_width += separator_width + word_width;
-                last_line.push(word.to_owned());
+                match last_line.last_mut() {
+                    // `words` are joined with spaces, so a word written on stays one word.
+                    Some(previous) if !space_before => previous.push_str(word),
+                    _ => last_line.push(word.to_owned()),
+                }
             }
             is_first_word_in_line = false;
         }
@@ -698,5 +702,45 @@ mod tests {
             text_get_width_impl(FontQuery::default(), "Ünïcödé", &MONOSPACED),
             Some(7 * CHAR_WIDTH)
         );
+    }
+
+    fn wrap(value: &str, width: usize) -> Vec<String> {
+        let font = FontQuery {
+            family: "Test",
+            size: 10,
+            ..Default::default()
+        };
+        let options = BreakLinesOpts::<usize, usize> {
+            font,
+            width,
+            ..Default::default()
+        };
+        text_wrap_impl(0, value, &VARIABLE, options)
+            .unwrap()
+            .lines
+            .iter()
+            .map(|line| {
+                let text = line.words.join(" ");
+                assert_eq!(line.width, text.chars().count() * CHAR_WIDTH);
+                text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chinese_and_japanese_wrap_without_spaces() {
+        assert_eq!(wrap("在屋檐下等雨停。", 50), ["在屋檐下等", "雨停。"]);
+        // The full stop would start the second line, so it takes a character with it.
+        assert_eq!(wrap("在屋檐下等雨停。", 70), ["在屋檐下等雨", "停。"]);
+        assert_eq!(wrap("駅で「雨宿り」", 30), ["駅で", "「雨宿", "り」"]);
+    }
+
+    #[test]
+    fn mixed_text_keeps_its_spaces_and_latin_words() {
+        assert_eq!(
+            wrap("用 GPU 渲染very fast", 80),
+            ["用 GPU 渲染", "very", "fast"]
+        );
+        assert_eq!(wrap("hello big world", 90), ["hello big", "world"]);
     }
 }

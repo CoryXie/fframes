@@ -82,7 +82,8 @@ let captions = Captions::from_media("speech.json", CaptionRect::new(120.0, 760.0
 `CaptionTrack::new` or `parse`) instead of a media name.
 The rectangle is in composition pixels. Each phrase is wrapped to its width, lines are
 centred, and the block is anchored to the bottom edge of the rectangle; simultaneous cues
-are stacked in order. Nothing moves when the active word changes.
+are stacked in order. Nothing moves when the active word changes. Chinese and
+Japanese phrases wrap without spaces; for their word timings set `"space_before": false`.
 
 In `render_frame` insert `{self.captions.render(&mut frame, ctx)}`. `render` resolves the
 track from the media provider, lays it out on first use (and again if the provider gets a

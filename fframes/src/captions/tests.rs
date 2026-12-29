@@ -313,3 +313,38 @@ fn prepare_resolves_font_once_for_entire_track() {
     assert_eq!(words.len(), 3);
     assert_eq!(fonts.0.load(Ordering::Relaxed), 1);
 }
+
+fn laid_out(cue: CaptionCue, width: f64) -> Vec<(String, f64, f64)> {
+    let track = CaptionTrack::new([cue]).unwrap();
+    let component = Captions::new(track, CaptionRect::new(0.0, 0.0, width, 200.0)).font("Test", 10);
+    let fonts = Fonts::default();
+    component
+        .words_at(0.5, &mut Frame::new(0, 0, 10), &context(Some(&fonts), None))
+        .unwrap()
+        .iter()
+        .map(|word| (word.text.to_owned(), word.rect.y, word.rect.width))
+        .collect()
+}
+
+#[test]
+fn chinese_phrases_wrap_and_keep_one_token_per_line() {
+    let words = laid_out(CaptionCue::text(0.0, 2.0, "在屋檐下等雨停。"), 76.0);
+    let texts: Vec<_> = words.iter().map(|word| word.0.as_str()).collect();
+    assert_eq!(texts, ["在屋檐下等雨", "停。"]);
+    assert_eq!([words[0].2, words[1].2], [60.0, 20.0]);
+    assert!(words[1].1 > words[0].1);
+}
+
+#[test]
+fn timed_words_do_not_leave_punctuation_at_the_start_of_a_line() {
+    let word = |text, start| CaptionWord::new(text, start, start + 0.5).space_before(false);
+    let cue = CaptionCue::words(
+        0.0,
+        2.0,
+        [word("屋檐下", 0.0), word("雨停", 0.5), word("。", 1.0)],
+    );
+    // Room for the first two words, but not for the full stop.
+    let words = laid_out(cue, 56.0);
+    assert!(words[1].1 > words[0].1);
+    assert_eq!(words[1].1, words[2].1);
+}

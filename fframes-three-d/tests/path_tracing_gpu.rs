@@ -143,7 +143,10 @@ fn means(image: &LinearPixels) -> Vec<Vec3> {
 
 #[track_caller]
 fn assert_same(name: &str, (scene, camera): (Scene, Camera), limit: f32) {
-    let settings = PathTracing::samples(if cfg!(debug_assertions) { 24 } else { 256 });
+    let settings = PathTracing {
+        denoise: false,
+        ..PathTracing::samples(if cfg!(debug_assertions) { 24 } else { 256 })
+    };
     let renderer = Renderer::new(192, 128).path_traced(settings);
     if !renderer.uses_gpu() {
         eprintln!("no GPU with ray tracing, skipped");
@@ -207,4 +210,38 @@ fn a_white_ball_vanishes_in_a_white_sky_on_the_gpu() {
         .render_linear(&scene, &Camera::perspective(12.0));
     let mean = image.rgba.iter().map(|p| p[0]).sum::<f32>() / 1024.0;
     assert!((mean - 1.0).abs() < 0.005, "{mean}");
+}
+
+#[test]
+fn the_denoiser_removes_the_grain_and_keeps_the_picture() {
+    let (scene, camera) = everything();
+    let render = |samples, denoise| {
+        let settings = PathTracing {
+            denoise,
+            ..PathTracing::samples(samples)
+        };
+        Renderer::new(384, 256)
+            .path_traced(settings)
+            .render_linear(&scene, &camera)
+    };
+    if !PathTracing::can_denoise()
+        || !Renderer::new(1, 1)
+            .path_traced(PathTracing::default())
+            .uses_gpu()
+    {
+        eprintln!("no denoiser or no GPU with ray tracing, skipped");
+        return;
+    }
+    let exact = render(4096, false);
+    // Another size in between makes the denoiser prepare itself again.
+    let mut small = Renderer::new(64, 64).path_traced(PathTracing::samples(1));
+    small.render_linear(&scene, &camera);
+    small.width = 72;
+    small.render_linear(&scene, &camera);
+    let (grain, clean) = (render(8, false), render(8, true));
+    let (before, after) = (common::error(&grain, &exact), common::error(&clean, &exact));
+    eprintln!("grain {before:.4}, denoised {after:.4}");
+    assert!(after < before * 0.5, "{before} {after}");
+    let alpha = |image: &LinearPixels| image.rgba.iter().map(|p| p[3]).collect::<Vec<_>>();
+    assert_eq!(alpha(&grain), alpha(&clean));
 }

@@ -20,16 +20,29 @@ cycles = runpy.run_path(os.path.join(here, "cycles.py"))
 render, load = cycles["render"], cycles["load"]
 render.__globals__["folder"] = folder
 
-for name in ("room", "studio", "sunlight", "bulbs"):
+LARGE, SMALL = (1920, 1080), (960, 540)
+
+
+def run(name, size, samples, seed, denoise=False):
     with open(os.path.join(folder, name + ".json")) as f:
         spec = json.load(f)
-    spec.update(width=1920, height=1080)
-    results = []
-    for samples, seed in ((1, 0), (64, 1), (4096, 2)):
-        spec["samples"] = samples
-        render.__globals__["seed"] = seed
-        results.append(render(load(spec), spec))
-    (image, seconds), (exact, _) = results[1:]
-    light = exact.mean(axis=2)
-    error = ((image - exact) ** 2).mean(axis=2) / (light**2 + 0.01)
-    print(f"RACE {name}: {seconds:.2f} s, grain {np.sqrt(np.minimum(error, 10).mean()):.4f}")
+    spec.update(width=size[0], height=size[1], samples=samples, denoise=denoise)
+    render.__globals__["seed"] = seed
+    scene = load(spec)
+    if size == LARGE:
+        # The second frame of a film: Cycles keeps everything that did not change.
+        scene.render.use_persistent_data = True
+        render(scene, spec)
+    return render(scene, spec)
+
+
+for name in ("room", "studio", "sunlight", "bulbs"):
+    run(name, LARGE, 1, 0, True)
+    exact, _ = run(name, SMALL, 4096, 2)
+    for denoise, what in ((False, "grain"), (True, "denoised")):
+        _, seconds = run(name, LARGE, 64, 1, denoise)
+        image, _ = run(name, SMALL, 64, 1, denoise)
+        light = exact.mean(axis=2)
+        error = ((image - exact) ** 2).mean(axis=2) / (light**2 + 0.01)
+        value = np.sqrt(np.minimum(error, 10).mean())
+        print(f"RACE {name}: {seconds:.2f} s, {what} {value:.4f}", flush=True)

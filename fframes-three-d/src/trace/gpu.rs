@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3, Vec4};
+use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
-use super::{Lens, PathTracing, Tracer, bsdf, sky};
+use super::{Lens, PathTracing, Traced, Tracer, bsdf, sky};
 use crate::render::prepare::LightKind;
 use crate::scene::Background;
 use crate::{Blending, Camera, Scene, Shading, Side, Texture};
@@ -121,7 +122,7 @@ pub(crate) fn is_available() -> bool {
     device().is_some()
 }
 
-/// Premultiplied linear HDR pixels of the scene, `None` without a GPU with ray queries.
+/// The light of the scene, `None` without a GPU with ray queries.
 pub(crate) fn render(
     scene: &Scene,
     camera: &Camera,
@@ -129,7 +130,7 @@ pub(crate) fn render(
     height: usize,
     settings: &PathTracing,
     seed: u32,
-) -> Option<Vec<Vec4>> {
+) -> Option<Traced> {
     let device = device()?;
     // The scene is prepared outside the lock, while another frame may use the GPU.
     let tracer = Tracer::without_bvh(scene, settings);
@@ -507,14 +508,14 @@ impl Device {
         lens: &Lens,
         (width, height): (u32, u32),
         seed: u32,
-    ) -> Result<Vec<Vec4>, String> {
+    ) -> Result<Traced, String> {
         use wgpu::BufferUsages as Usage;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let vertices = self.buffer(&data.vertices, Usage::BLAS_INPUT);
         let indices = self.buffer(&data.indices, Usage::BLAS_INPUT);
         let structure = self.structure(&vertices, &indices, data);
-        let size = u64::from(width) * u64::from(height) * 16;
+        let size = u64::from(width) * u64::from(height) * 48;
         let output = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light"),
             size,
@@ -617,11 +618,17 @@ impl Device {
             .slice(..)
             .get_mapped_range()
             .map_err(|e| e.to_string())?;
-        let light: &[[f32; 4]] = bytemuck::cast_slice(&view);
-        Ok(light
-            .iter()
-            .map(|p| Vec4::from_array(*p) / samples as f32)
-            .collect())
+        let pixels: &[[[f32; 4]; 3]] = bytemuck::cast_slice(&view);
+        let plane = |k: usize| {
+            (pixels.par_iter())
+                .map(|p| Vec4::from_array(p[k]) / samples as f32)
+                .collect()
+        };
+        Ok(Traced {
+            light: plane(0),
+            albedo: plane(1),
+            normal: plane(2),
+        })
     }
 }
 

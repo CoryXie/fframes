@@ -219,3 +219,15 @@ pub fn studs() -> (Scene, Camera) {
         .look_at(vec3(0.0, 0.5, 0.0));
     (scene, camera)
 }
+
+/// The relative error of the pixels, as `tests/reference/race.py` measures it for Cycles.
+pub fn error(image: &LinearPixels, exact: &LinearPixels) -> f64 {
+    let sum: f64 = (image.rgba.iter().zip(&exact.rgba))
+        .map(|(a, b)| {
+            let square = |i: usize| f64::from(a[i] - b[i]).powi(2);
+            let light = f64::from(b[0] + b[1] + b[2]) / 3.0;
+            ((square(0) + square(1) + square(2)) / 3.0 / (light * light + 0.01)).min(10.0)
+        })
+        .sum();
+    (sum / image.rgba.len() as f64).sqrt()
+}

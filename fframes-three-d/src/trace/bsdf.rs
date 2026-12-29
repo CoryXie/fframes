@@ -49,6 +49,11 @@ impl Bsdf {
         }
     }
 
+    /// Whether the surface shows a sharp picture of what is around it.
+    pub fn is_mirror(&self) -> bool {
+        self.metalness > 0.9 && self.alpha < 0.01
+    }
+
     /// `f · cos` for the pair of directions, and the density with which [`Bsdf::sample`]
     /// picks `wi`.
     pub fn eval(&self, wo: Vec3, wi: Vec3) -> (Vec3, f32) {

@@ -113,7 +113,13 @@ def render(scene, spec):
     scene.render.engine = "CYCLES"
     c = scene.cycles
     c.samples, c.seed = spec["samples"], seed
-    c.use_adaptive_sampling = c.use_denoising = False
+    c.use_adaptive_sampling = False
+    c.use_denoising = spec.get("denoise", False)
+    if c.use_denoising:
+        c.denoiser = "OPENIMAGEDENOISE"
+        c.denoising_use_gpu = True
+        c.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+        c.denoising_prefilter = "ACCURATE"
     c.max_bounces = c.diffuse_bounces = c.glossy_bounces = c.transmission_bounces = 8
     c.sample_clamp_direct = c.sample_clamp_indirect = 0
     c.blur_glossy = 0

@@ -1404,6 +1404,7 @@ dependencies = [
  "glam",
  "gltf",
  "image",
+ "libloading",
  "lru",
  "png 0.17.16",
  "pollster",

@@ -221,6 +221,7 @@ fn compare(name: &str) {
     };
     let settings = PathTracing {
         clamp: 0.0,
+        denoise: false,
         ..PathTracing::samples(samples)
     };
     let renderer = Renderer::new(WIDTH, HEIGHT).path_traced(settings);
@@ -264,44 +265,35 @@ fn bulbs_match_cycles() {
     compare("bulbs");
 }
 
-/// The time and the grain of 1080p pictures with 64 samples, against 4096 samples.
+/// The time of 1080p pictures with 64 samples and their error, with and without the denoiser.
+/// The errors are of pictures of 960 x 540 against 4096 samples.
 #[test]
 #[ignore = "a benchmark"]
 fn speed() {
     for (name, build) in SCENES {
         let (scene, camera) = build();
-        let render = |samples, seed| {
+        let render = |(w, h), samples, seed, denoise| {
             let settings = PathTracing {
                 clamp: 0.0,
+                denoise,
                 seed,
                 ..PathTracing::samples(samples)
             };
             let start = std::time::Instant::now();
-            let (w, h) = if samples > 64 || seed == 3 {
-                (480, 270)
-            } else {
-                (1920, 1080)
-            };
             let image = Renderer::new(w, h)
                 .path_traced(settings)
                 .render_linear(&scene, &camera);
             (image, start.elapsed())
         };
-        render(1, 0);
-        let (_, time) = render(64, 1);
-        // The grain of a pixel does not depend on the size of the picture.
-        let (image, _) = render(64, 3);
-        let (exact, _) = render(4096, 2);
-        // As `tests/reference/race.py` for Cycles.
-        let error: f64 = (image.rgba.iter().zip(&exact.rgba))
-            .map(|(a, b)| {
-                let square = |i: usize| f64::from(a[i] - b[i]).powi(2);
-                let light = f64::from(b[0] + b[1] + b[2]) / 3.0;
-                ((square(0) + square(1) + square(2)) / 3.0 / (light * light + 0.01)).min(10.0)
-            })
-            .sum::<f64>()
-            / image.rgba.len() as f64;
-        println!("{name}: {time:.2?}, grain {:.4}", error.sqrt());
+        let (large, small) = ((1920, 1080), (960, 540));
+        render(large, 1, 0, true);
+        let (exact, _) = render(small, 4096, 2, false);
+        for (denoise, what) in [(false, "grain"), (true, "denoised")] {
+            let (_, time) = render(large, 64, 1, denoise);
+            let (image, _) = render(small, 64, 1, denoise);
+            let error = common::error(&image, &exact);
+            println!("{name}: {time:.2?}, {what} {error:.4}");
+        }
     }
 }
 

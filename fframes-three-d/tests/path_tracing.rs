@@ -8,6 +8,7 @@ use fframes_three_d::*;
 fn exact(samples: u32) -> PathTracing {
     PathTracing {
         clamp: 0.0,
+        denoise: false,
         ..PathTracing::samples(samples)
     }
 }

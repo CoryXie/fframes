@@ -6,6 +6,8 @@
 
 mod bsdf;
 mod bvh;
+#[cfg(not(target_arch = "wasm32"))]
+mod denoise;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) mod gpu;
 mod sampler;
@@ -56,6 +58,10 @@ pub struct PathTracing {
     /// Another number gives other grain. Change it in each frame of a film, so that the grain
     /// does not stick to the screen. Default 0.
     pub seed: u32,
+    /// Remove the grain that is left with Open Image Denoise. A small number of samples then
+    /// looks clean, 32 to 128 are enough for most scenes. It needs the library, see
+    /// [`PathTracing::can_denoise`]. Default `true`.
+    pub denoise: bool,
 }
 
 impl Default for PathTracing {
@@ -65,6 +71,7 @@ impl Default for PathTracing {
             bounces: 8,
             clamp: 10.0,
             seed: 0,
+            denoise: true,
         }
     }
 }
@@ -77,6 +84,32 @@ impl PathTracing {
             ..Self::default()
         }
     }
+
+    /// Whether Open Image Denoise is installed. `scripts/install-oidn.sh` of fframes puts it
+    /// into `~/.fframes/oidn`. `FFRAMES_OIDN` can name another directory with the library.
+    pub fn can_denoise() -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return denoise::is_available();
+        #[cfg(target_arch = "wasm32")]
+        return false;
+    }
+}
+
+/// The sums or means over the samples of each pixel.
+pub(crate) struct Traced {
+    /// Premultiplied linear light and coverage.
+    pub light: Vec<Vec4>,
+    /// The color of the surface without light. It guides the denoiser.
+    pub albedo: Vec<Vec4>,
+    /// The direction of the surface. It guides the denoiser.
+    pub normal: Vec<Vec4>,
+}
+
+/// What the denoiser needs to know about the surface that a path shows.
+#[derive(Default, Clone, Copy)]
+struct Guide {
+    albedo: Vec3,
+    normal: Vec3,
 }
 
 /// Premultiplied linear HDR pixels of the scene.
@@ -91,28 +124,54 @@ pub(crate) fn render(
 ) -> Vec<Vec4> {
     let seed = settings.seed ^ moment.wrapping_mul(0x9e37_79b9);
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    if gpu && let Some(pixels) = gpu::render(scene, camera, width, height, settings, seed) {
-        return pixels;
-    }
+    let traced = gpu
+        .then(|| gpu::render(scene, camera, width, height, settings, seed))
+        .flatten();
+    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+    let traced = None;
     let _ = gpu;
+    let mut traced = traced.unwrap_or_else(|| on_cpu(scene, camera, width, height, settings, seed));
+    #[cfg(not(target_arch = "wasm32"))]
+    if settings.denoise {
+        denoise::denoise(&mut traced, width, height);
+    }
+    std::mem::take(&mut traced.light)
+}
+
+fn on_cpu(
+    scene: &Scene,
+    camera: &Camera,
+    width: usize,
+    height: usize,
+    settings: &PathTracing,
+    seed: u32,
+) -> Traced {
     let mut tracer = Tracer::without_bvh(scene, settings);
     tracer.build_bvh();
     let lens = Lens::new(camera, width, height);
     let samples = settings.samples.max(1);
-    let mut pixels = vec![Vec4::ZERO; width * height];
-    pixels.par_iter_mut().enumerate().for_each(|(i, pixel)| {
+    let trace = |i: usize| {
+        let mut sums = [Vec4::ZERO; 3];
         let position = Vec2::new((i % width) as f32, (i / width) as f32);
         for sample in 0..samples {
             let mut rng = Rng::new(i as u32, sample, seed);
             let ray = lens.ray(position + rng.next2(), &mut rng);
-            let light = tracer.radiance(ray, &mut rng);
+            let (light, guide) = tracer.radiance(ray, &mut rng);
             if light.is_finite() {
-                *pixel += light;
+                sums[0] += light;
             }
+            sums[1] += guide.albedo.extend(0.0);
+            sums[2] += guide.normal.extend(0.0);
         }
-        *pixel /= samples as f32;
-    });
-    pixels
+        sums.map(|sum| sum / samples as f32)
+    };
+    let pixels: Vec<[Vec4; 3]> = (0..width * height).into_par_iter().map(trace).collect();
+    let plane = |k: usize| pixels.iter().map(|p| p[k]).collect();
+    Traced {
+        light: plane(0),
+        albedo: plane(1),
+        normal: plane(2),
+    }
 }
 
 /// The camera as a thin lens.
@@ -267,7 +326,7 @@ impl<'s> Tracer<'s> {
     }
 
     /// The premultiplied light and the coverage that a camera ray sees.
-    fn radiance(&self, mut ray: Ray, rng: &mut Rng) -> Vec4 {
+    fn radiance(&self, mut ray: Ray, rng: &mut Rng) -> (Vec4, Guide) {
         let mut light = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
         let mut coverage = 0.0;
@@ -276,6 +335,9 @@ impl<'s> Tracer<'s> {
         let mut env_intensity = 1.0;
         let mut bounce = 0;
         let mut passed = 0;
+        let mut guide = Guide::default();
+        // The color of the mirrors before the surface that the guide shows, `None` after it.
+        let mut mirrors = Some(Vec3::ONE);
         loop {
             let limit = |c: Vec3| {
                 let clamp = self.settings.clamp;
@@ -296,6 +358,14 @@ impl<'s> Tracer<'s> {
                 !camera_ray || !self.is_culled(triangle, ray.direction)
             });
             let Some(hit) = hit else {
+                if let Some(color) = mirrors {
+                    let far = if camera_ray {
+                        self.background(ray.direction).0
+                    } else {
+                        self.sky.radiance(ray.direction)
+                    };
+                    guide.albedo = color * far.clamp(Vec3::ZERO, Vec3::ONE);
+                }
                 if camera_ray {
                     let (color, alpha) = self.background(ray.direction);
                     light += throughput * color;
@@ -330,6 +400,9 @@ impl<'s> Tracer<'s> {
                 coverage = 1.0;
             }
             if material.shading != Shading::Standard {
+                if let Some(color) = mirrors {
+                    guide.albedo = color * (base + emitted).clamp(Vec3::ZERO, Vec3::ONE);
+                }
                 if material.shading == Shading::Normals {
                     light += throughput * (self.normal(&hit, &point) * 0.5 + 0.5);
                 }
@@ -353,6 +426,12 @@ impl<'s> Tracer<'s> {
             let (t, b) = basis(normal);
             let local = |v: Vec3| Vec3::new(v.dot(t), v.dot(b), v.dot(normal));
             let bsdf = self.bsdf(&point, base);
+            if let Some(color) = mirrors {
+                let color = color * (bsdf.base + emitted).clamp(Vec3::ZERO, Vec3::ONE);
+                (guide.albedo, guide.normal) = (color, normal);
+                // A mirror shows the surfaces in it.
+                mirrors = bsdf.is_mirror().then_some(color);
+            }
             let local_wo = local(wo);
             let scatter = |wi: Vec3| {
                 if wi.dot(face) <= 0.0 {
@@ -394,7 +473,7 @@ impl<'s> Tracer<'s> {
                 max: f32::INFINITY,
             };
         }
-        light.extend(coverage)
+        (light.extend(coverage), guide)
     }
 
     /// The light that comes straight from the lamps and the sky, scattered to the viewer.

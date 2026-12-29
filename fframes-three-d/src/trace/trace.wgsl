@@ -60,6 +60,7 @@ struct Light {
 // Probability and running sum: the rows, then the cells of each row.
 @group(0) @binding(11) var<storage, read> sky_cells: array<vec2f>;
 @group(0) @binding(12) var<storage, read> albedos: array<vec2f>;
+// Light and coverage, albedo, normal of each pixel.
 @group(0) @binding(13) var<storage, read_write> output: array<vec4f>;
 
 const PI = 3.14159265358979;
@@ -524,16 +525,28 @@ fn background(d: vec3f) -> vec4f {
     }
 }
 
+// What the denoiser needs to know about the surface that a path shows.
+var<private> guide_albedo: vec3f;
+var<private> guide_normal: vec3f;
+
+fn unit(c: vec3f) -> vec3f { return clamp(c, vec3f(0.0), vec3f(1.0)); }
+
 fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     var origin = ray_origin; var direction = ray_direction; var end = ray_end;
     var light = vec3f(0.0); var throughput = vec3f(1.0); var coverage = 0.0;
     var density = CERTAIN; var env_intensity = 1.0;
     var bounce = 0u; var passed = 0u;
+    var guided = false; var mirrors = vec3f(1.0);
+    guide_albedo = vec3f(0.0); guide_normal = vec3f(0.0);
     loop {
         if passed == 0u || bounce > 0u { rng_dimension = (bounce + 1u) << 16u; }
         let camera_ray = bounce == 0u;
         let hit = find(origin, direction, end, camera_ray);
         if hit.triangle == NONE {
+            if !guided {
+                if camera_ray { guide_albedo = unit(background(direction).xyz); }
+                else { guide_albedo = mirrors * unit(sky(direction)); }
+            }
             if camera_ray {
                 let b = background(direction);
                 light += throughput * b.xyz; coverage += b.w;
@@ -566,6 +579,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         }
         if camera_ray { coverage = 1.0; }
         if m.shading != 0u {
+            if !guided { guide_albedo = mirrors * unit(base.xyz + glow); }
             if m.shading == 2u { light += throughput * (p.normal * 0.5 + 0.5); }
             break;
         }
@@ -578,6 +592,11 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         f.t = axes.t; f.b = axes.b;
         f.bsdf = surface(p, base.xyz);
         f.wo = to_local(f, view);
+        if !guided {
+            mirrors *= unit(f.bsdf.base + glow);
+            guide_albedo = mirrors; guide_normal = f.n;
+            guided = f.bsdf.metalness <= 0.9 || f.bsdf.alpha >= 0.01;
+        }
         light += limited(throughput * direct(p, f, (m.bits & RECEIVES) != 0u, m.env_intensity), bounce);
         if bounce >= u.run.w || f.wo.z <= 0.0 { break; }
 
@@ -610,7 +629,7 @@ fn is_finite(v: vec4f) -> bool {
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.size.x || id.y >= u.size.y { return; }
     let index = id.y * u.size.x + id.x;
-    var sum = vec4f(0.0);
+    var sum = vec4f(0.0); var albedo_sum = vec3f(0.0); var normal_sum = vec3f(0.0);
     for (var i = 0u; i < u.run.y; i++) {
         rng_pixel = hash(index ^ hash(u.run.z));
         rng_sample = u.run.x + i;
@@ -634,6 +653,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         direction = normalize(direction);
         let light = radiance(origin + direction * (u.near * stretch), direction, (u.far - u.near) * stretch);
         if is_finite(light) { sum += light; }
+        albedo_sum += guide_albedo; normal_sum += guide_normal;
     }
-    output[index] += sum;
+    output[index * 3u] += sum;
+    output[index * 3u + 1u] += vec4f(albedo_sum, 0.0);
+    output[index * 3u + 2u] += vec4f(normal_sum, 0.0);
 }

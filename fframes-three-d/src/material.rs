@@ -97,6 +97,21 @@ pub struct Material {
     /// A pane without an inside, for windows and soap bubbles that are modeled as one surface.
     /// Light goes straight through, and lamps shine through it. Default `false`.
     pub thin: bool,
+    /// How much of the matte light goes under the surface and comes out nearby, `0..1`, as in
+    /// skin, wax, milk and marble. Default 0. The mesh has to be closed. Only path tracing
+    /// reads it.
+    pub subsurface: f32,
+    /// How far red, green and blue light go under the surface before they turn, in meters. The
+    /// default is that of human skin (Jensen 2001). It means the same as `Subsurface Radius`
+    /// times `Scale` in Blender.
+    pub subsurface_radius: Vec3,
+    /// The soft shine of fibers at the edges of cloth, velvet and peaches, `0..1`. Default 0.
+    /// Only path tracing reads it.
+    pub sheen: f32,
+    /// Default white.
+    pub sheen_color: Rgb,
+    /// 0.3 for silk velvet to 0.8 for wool. Default 0.5.
+    pub sheen_roughness: f32,
     /// How much of the [`Reflector`](crate::Reflector) of the scene the surface shows instead
     /// of the environment reflection, `0..1`. Default 0. Roughness blurs it. Only surfaces on
     /// the plane of the reflector can use it.
@@ -150,6 +165,11 @@ impl Default for Material {
             attenuation_color: Rgb::WHITE,
             attenuation_distance: f32::INFINITY,
             thin: false,
+            subsurface: 0.0,
+            subsurface_radius: Vec3::new(0.0037, 0.0014, 0.0007),
+            sheen: 0.0,
+            sheen_color: Rgb::WHITE,
+            sheen_roughness: 0.5,
             reflection: 0.0,
             env_intensity: 1.0,
             flat_shading: false,
@@ -196,6 +216,21 @@ impl Material {
             roughness,
             ..Default::default()
         }
+    }
+
+    /// Skin for path tracing, see [`Material::subsurface`]. `size` is 1 for a scene in meters,
+    /// and smaller for a small figure: 0.1 for one of 17 cm.
+    pub fn skin(color: impl Into<Rgb>, size: f32) -> Self {
+        let skin = Self::standard(color).roughness(0.45);
+        let radius = skin.subsurface_radius * size;
+        skin.subsurface(1.0, radius)
+    }
+
+    /// Matte cloth with a soft shine at its edges for path tracing, see [`Material::sheen`].
+    pub fn cloth(color: impl Into<Rgb>, sheen: f32) -> Self {
+        let mut cloth = Self::standard(color).roughness(0.9).specular(0.3);
+        cloth.sheen = sheen;
+        cloth
     }
 
     /// A surface without lighting, three.js `MeshBasicMaterial`.
@@ -266,6 +301,21 @@ impl Material {
     /// Sets the strength of the mirror layer, `0..1`, see [`Material::specular`].
     pub fn specular(mut self, amount: f32) -> Self {
         self.specular = amount;
+        self
+    }
+
+    /// Lets light spread under the surface, see [`Material::subsurface`].
+    pub fn subsurface(mut self, amount: f32, radius: Vec3) -> Self {
+        self.subsurface = amount;
+        self.subsurface_radius = radius;
+        self
+    }
+
+    /// Sets the shine of fibers, see [`Material::sheen`].
+    pub fn sheen(mut self, amount: f32, color: impl Into<Rgb>, roughness: f32) -> Self {
+        self.sheen = amount;
+        self.sheen_color = color.into();
+        self.sheen_roughness = roughness;
         self
     }
 

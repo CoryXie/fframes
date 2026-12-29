@@ -74,6 +74,11 @@ fn everything() -> (Scene, Camera) {
         Material::glass(0.35).color(0xffd0a0).ior(1.7),
         Material::glass(0.1).transmission(0.6).clearcoat(0.5),
         Material::glass(0.05).color(0xd0e0ff).thin(),
+        Material::skin(0xe0a080, 10.0),
+        Material::cloth(0x203080, 1.0),
+        Material::skin(0xf0f0e0, 20.0)
+            .sheen(0.5, 0xffc0c0, 0.3)
+            .subsurface(0.6, vec3(0.05, 0.03, 0.02)),
     ];
     for (i, material) in balls.into_iter().enumerate() {
         let (x, z) = ((i % 4) as f32 - 1.5, (i / 4) as f32 - 1.0);

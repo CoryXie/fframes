@@ -27,6 +27,11 @@ pub(crate) struct Bsdf {
     pub transmission: f32,
     /// The refractive index behind the surface divided by the one in front of it.
     pub eta: f32,
+    /// The part of the matte light that goes under the surface. `eval` leaves it out.
+    pub subsurface: f32,
+    /// The color of the fibers times their amount.
+    pub sheen: Vec3,
+    pub sheen_roughness: f32,
 }
 
 /// A sampled direction with `f · cos / density`.
@@ -57,6 +62,9 @@ impl Bsdf {
             coat_alpha: alpha(coat_roughness),
             transmission: 0.0,
             eta: 1.5,
+            subsurface: 0.0,
+            sheen: Vec3::ZERO,
+            sheen_roughness: 0.5,
         }
     }
 
@@ -70,6 +78,39 @@ impl Bsdf {
             self.coat = 0.0;
         }
         self
+    }
+
+    pub fn with_sheen(mut self, color: Vec3, roughness: f32) -> Self {
+        self.sheen = color.clamp(Vec3::ZERO, Vec3::ONE);
+        self.sheen_roughness = roughness;
+        self
+    }
+
+    /// A matte white surface, where light comes out after its way under the skin.
+    pub fn exit() -> Self {
+        Self::new(Vec3::ONE, 0.0, 1.0, 0.0, 1.5, 0.0, 0.0)
+    }
+
+    /// The direction of light that goes under the surface.
+    pub fn enter(&self, wo: Vec3, ior: f32, u: Vec2) -> Vec3 {
+        refract(wo, visible_normal(wo, self.alpha, u), ior.clamp(1.01, 3.0))
+    }
+
+    /// The light that goes under the surface, and how often a path should follow it.
+    pub fn below(&self, wo: Vec3) -> (f32, f32) {
+        if self.subsurface <= 0.0 || wo.z <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let plastic = 1.0 - self.metalness - self.transmission;
+        let through = (1.0 - self.dielectric_albedo(albedo(self.alpha, wo.z)))
+            * (1.0 - self.coat_albedo(wo.z));
+        let mut light = plastic * self.subsurface * through;
+        if self.sheen != Vec3::ZERO {
+            let fibers = Fibers::new(wo.z, self.sheen_roughness).albedo;
+            light *= 1.0 - self.sheen.max_element() * fibers;
+        }
+        let part = light * self.base.max_element();
+        (light, (part / (part + 0.15)).min(0.95))
     }
 
     /// Whether the surface shows a sharp picture of what is around it.
@@ -101,9 +142,18 @@ impl Bsdf {
             let plastic = 1.0 - self.metalness - self.transmission;
             let dielectric = self.dielectric_fresnel(voh) * boost(Vec3::splat(self.f0)).x * plastic;
             let below = 1.0 - self.dielectric_albedo(albedo);
-            let diffuse = self.base * (plastic * below / PI);
+            let diffuse = self.base * (plastic * below * (1.0 - self.subsurface) / PI);
             f += ((metal + dielectric) * lobe.value + diffuse) * wi.z;
             density += shares.specular * lobe.density + shares.diffuse * wi.z / PI;
+        }
+        if self.sheen != Vec3::ZERO {
+            let fibers = Fibers::new(wo.z, self.sheen_roughness);
+            f *= 1.0 - self.sheen.max_element() * fibers.albedo;
+            if wi.z > 0.0 {
+                let p = fibers.density(wo, wi);
+                f += self.sheen * (fibers.albedo * p);
+                density += shares.sheen * p;
+            }
         }
         if self.coat > 0.0 {
             f *= 1.0 - self.coat_albedo(wo.z);
@@ -169,6 +219,8 @@ impl Bsdf {
                 below = true;
                 refract(wo, h, self.eta)
             }
+        } else if pick < 1.0 - shares.diffuse {
+            Fibers::new(wo.z, self.sheen_roughness).sample(wo, cosine_hemisphere(u))
         } else {
             cosine_hemisphere(u)
         };
@@ -193,9 +245,15 @@ impl Bsdf {
         let dielectric = self.dielectric_albedo(albedo);
         let plastic = 1.0 - self.metalness - self.transmission;
         let specular = metal * self.metalness + dielectric * plastic;
-        let diffuse = self.base.element_sum() / 3.0 * plastic * (1.0 - dielectric);
+        let diffuse =
+            self.base.element_sum() / 3.0 * plastic * (1.0 - dielectric) * (1.0 - self.subsurface);
+        let sheen = if self.sheen == Vec3::ZERO {
+            0.0
+        } else {
+            self.sheen.element_sum() / 3.0 * Fibers::new(cos, self.sheen_roughness).albedo
+        };
         let below = 1.0 - coat;
-        let sum = (coat + (specular + diffuse + self.transmission) * below).max(1e-6);
+        let sum = (coat + (specular + diffuse + sheen + self.transmission) * below).max(1e-6);
         // A little of each layer always, so that no part of `eval` has a density near 0.
         let share = |x: f32, on: bool| if on { 0.05 + 0.85 * x / sum } else { 0.0 };
         let on = plastic > 1e-4;
@@ -206,14 +264,16 @@ impl Bsdf {
                 self.metalness > 0.0 || (on && self.f0 > 0.0),
             ),
             share(self.transmission * below, self.transmission > 0.0),
+            share(sheen * below, self.sheen != Vec3::ZERO),
             share(diffuse * below, on),
         ];
         let total = shares.iter().sum::<f32>().max(1e-6);
-        let [coat, specular, glass, diffuse] = shares.map(|s| s / total);
+        let [coat, specular, glass, sheen, diffuse] = shares.map(|s| s / total);
         Shares {
             coat,
             specular,
             glass,
+            sheen,
             diffuse,
         }
     }
@@ -241,7 +301,61 @@ struct Shares {
     coat: f32,
     specular: f32,
     glass: f32,
+    sheen: f32,
     diffuse: f32,
+}
+
+/// A layer of fibers (Zeltner 2022, with the fits of `MaterialX`). Its light is a cosine lobe
+/// that a matrix stretches and leans away from the viewer.
+struct Fibers {
+    /// The part of the light that the fibers reflect.
+    albedo: f32,
+    a: f32,
+    b: f32,
+}
+
+impl Fibers {
+    fn new(cos: f32, roughness: f32) -> Self {
+        let (x, y) = (cos.clamp(0.0, 1.0), roughness.clamp(0.01, 1.0));
+        let s = y * (0.020_660_7 + 1.584_91 * y) / (0.037_942_4 + y * (1.322_27 + y));
+        let m =
+            y * (-0.193_854 + y * (-1.148_85 + y * (1.7932 - 0.959_43 * y * y))) / (0.046_391 + y);
+        let o = y * (0.000_654_023 + (-0.020_781_8 + 0.119_681 * y) * y)
+            / (1.262_64 + y * (-1.920_21 + y));
+        let bell = (-0.5 * ((x - m) / s).powi(2)).exp() / (s * (2.0 * PI).sqrt());
+        Self {
+            albedo: (bell + o).clamp(0.0, 1.0),
+            a: (2.581_26 * x + 0.813_703 * y) * y / (1.0 + 0.310_327 * x * x + 2.609_94 * x * y),
+            b: (1.0 - x).sqrt() * (y - 1.0) * y * y * y
+                / (0.000_025_405_3 + 1.712_28 * x - 1.715_06 * x * y + 1.341_74 * y * y),
+        }
+    }
+
+    /// The direction along the surface towards the viewer, and the one across it.
+    fn frame(wo: Vec3) -> (Vec2, Vec2) {
+        let t = Vec2::new(wo.x, wo.y).normalize_or(Vec2::X);
+        (t, t.perp())
+    }
+
+    /// The density of `wi`. Times `albedo` it is `f · cos`.
+    fn density(&self, wo: Vec3, wi: Vec3) -> f32 {
+        let (t, b) = Self::frame(wo);
+        let flat = Vec2::new(wi.x, wi.y);
+        let w = vec3(
+            self.a * flat.dot(t) + self.b * wi.z,
+            self.a * flat.dot(b),
+            wi.z,
+        );
+        w.z.max(0.0) / PI * (self.a / w.length_squared().max(1e-12)).powi(2)
+    }
+
+    /// `cosine` is a direction of the cosine lobe.
+    fn sample(&self, wo: Vec3, cosine: Vec3) -> Vec3 {
+        let (t, b) = Self::frame(wo);
+        let along = (cosine.x - cosine.z * self.b) / self.a;
+        let flat = t * along + b * (cosine.y / self.a);
+        vec3(flat.x, flat.y, cosine.z).normalize()
+    }
 }
 
 /// The part of the light that a smooth surface reflects. All of it when it cannot leave glass.
@@ -444,6 +558,10 @@ mod tests {
             ("half glass", {
                 let plastic = Bsdf::new(base, 0.2, 0.4, 1.0, 1.4, 0.5, 0.2);
                 plastic.with_glass(0.5, 1.4, true)
+            }),
+            ("velvet", {
+                let cloth = Bsdf::new(base, 0.0, 0.9, 0.3, 1.5, 0.0, 0.0);
+                cloth.with_sheen(Vec3::ONE, 0.4)
             }),
             ("car paint", Bsdf::new(base, 0.0, 0.6, 1.0, 1.5, 1.0, 0.2)),
         ]

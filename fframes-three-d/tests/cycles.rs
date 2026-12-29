@@ -204,13 +204,83 @@ fn glass() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Skin, wax and marble next to a lamp, one of them lit from behind.
+fn skin() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(gray(1.0), PI * 0.08)));
+    let lamp = Material::standard(gray(0.0))
+        .specular(0.0)
+        .emissive(gray(1.0), 14.0);
+    let panel = Geometry::cuboid(1.2, 1.2, 0.02);
+    scene.add(Node::mesh(panel.clone(), lamp.clone()).at(-0.2, 1.0, -1.8));
+    scene.add(
+        Node::mesh(panel, lamp)
+            .at(-2.2, 1.6, 1.4)
+            .rotate_y(PI * 0.35),
+    );
+    let materials = [
+        Material::skin(Rgb::linear(0.7, 0.35, 0.22), 12.0),
+        Material::standard(Rgb::linear(0.85, 0.75, 0.5))
+            .specular(0.0)
+            .subsurface(1.0, vec3(0.15, 0.1, 0.05)),
+        Material::standard(gray(0.8))
+            .roughness(0.2)
+            .subsurface(0.7, vec3(0.02, 0.02, 0.02)),
+    ];
+    for (i, material) in materials.into_iter().enumerate() {
+        let x = (i as f32 - 1.0) * 1.05;
+        let ball = Geometry::sphere(0.45, 128, 64);
+        scene.add(Node::mesh(ball, material).at(x, 0.46, 0.0));
+    }
+    scene.add(Node::mesh(
+        Geometry::cuboid(12.0, 0.02, 12.0).translate(0.0, -0.01, 0.0),
+        Material::standard(gray(0.3)).specular(0.0),
+    ));
+    let camera = Camera::perspective(28.0)
+        .at(0.0, 1.2, 4.6)
+        .look_at(vec3(0.0, 0.42, 0.0));
+    (scene, camera)
+}
+
+/// Cloth with short and long fibers.
+fn cloth() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(gray(1.0), PI * 0.15)));
+    let sun = Light::sun(gray(1.0), 3.0, vec3(-1.0, 1.2, -0.6));
+    scene.add(Node::light(sun.softness(0.2)));
+    let materials = [
+        Material::cloth(Rgb::linear(0.02, 0.03, 0.15), 1.0).sheen(1.0, gray(1.0), 0.3),
+        Material::cloth(Rgb::linear(0.4, 0.03, 0.05), 0.8),
+        Material::cloth(Rgb::linear(0.3, 0.3, 0.3), 1.0).sheen(
+            1.0,
+            Rgb::linear(1.0, 0.7, 0.4),
+            0.8,
+        ),
+    ];
+    for (i, material) in materials.into_iter().enumerate() {
+        let x = (i as f32 - 1.0) * 1.05;
+        let ring = Geometry::torus(0.32, 0.16, 64, 128);
+        scene.add(Node::mesh(ring, material).at(x, 0.5, 0.0).rotate_x(-0.5));
+    }
+    scene.add(Node::mesh(
+        Geometry::cuboid(12.0, 0.02, 12.0).translate(0.0, -0.01, 0.0),
+        Material::standard(gray(0.3)).specular(0.0),
+    ));
+    let camera = Camera::perspective(28.0)
+        .at(0.0, 1.2, 4.6)
+        .look_at(vec3(0.0, 0.45, 0.0));
+    (scene, camera)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 5] = [
+const SCENES: [(&str, Build); 7] = [
     ("room", room),
     ("studio", studio),
     ("sunlight", sunlight),
     ("bulbs", bulbs),
     ("glass", glass),
+    ("skin", skin),
+    ("cloth", cloth),
 ];
 /// Enough for light to get through two glass balls, as in `cycles.py`.
 const BOUNCES: u32 = 12;
@@ -399,6 +469,16 @@ fn flicker() {
 }
 
 #[test]
+fn skin_matches_cycles() {
+    compare("skin");
+}
+
+#[test]
+fn cloth_matches_cycles() {
+    compare("cloth");
+}
+
+#[test]
 fn glass_matches_cycles() {
     compare("glass");
 }
@@ -433,7 +513,7 @@ fn export() {
                     let s = &mesh.material;
                     let emissive = s.emissive.0 * s.emissive_intensity;
                     meshes.push(format!(
-                        r#"{{"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"transmission":{},"ior":{},"absorption":{},"emissive":{}}}}}"#,
+                        r#"{{"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"transmission":{},"ior":{},"absorption":{},"subsurface":{},"radius":{},"sheen":{},"sheen_color":{},"sheen_roughness":{},"emissive":{}}}}}"#,
                         list(&positions),
                         list(&normals),
                         g.indices,
@@ -446,6 +526,11 @@ fn export() {
                         s.transmission,
                         s.ior,
                         list(&[absorption(s)]),
+                        s.subsurface,
+                        list(&[s.subsurface_radius]),
+                        s.sheen,
+                        list(&[s.sheen_color.0]),
+                        s.sheen_roughness,
                         list(&[emissive]),
                     ));
                 }

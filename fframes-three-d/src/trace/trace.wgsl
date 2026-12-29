@@ -34,6 +34,9 @@ struct Material {
     bits: u32, transmission: f32, ior: f32, pad: f32,
     // What glass takes away per meter.
     absorption: vec4f,
+    // How far each color goes under the surface, and the amount.
+    radius: vec3f, subsurface: f32,
+    sheen: vec3f, sheen_roughness: f32,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
 const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u;
@@ -134,7 +137,7 @@ fn mis(a: f32, b: f32) -> f32 {
 // ---- surfaces, `bsdf.rs`
 
 struct Bsdf { base: vec3f, metalness: f32, alpha: f32, f0: f32, coat: f32, coat_alpha: f32,
-    transmission: f32, eta: f32 };
+    transmission: f32, eta: f32, subsurface: f32, sheen: vec3f, sheen_roughness: f32 };
 struct Scattered { f: vec3f, density: f32 };
 
 fn albedo(alpha: f32, c: f32) -> vec2f {
@@ -175,7 +178,31 @@ fn coat_albedo(b: Bsdf, c: f32) -> f32 {
     return (0.04 * a.x + a.y) * b.coat;
 }
 fn share(x: f32, sum: f32, on: bool) -> f32 { return select(0.0, 0.05 + 0.85 * x / sum, on); }
-/// Coat, specular, glass and diffuse.
+struct Fibers { albedo: f32, a: f32, b: f32 };
+fn fibers(c: f32, roughness: f32) -> Fibers {
+    let x = clamp(c, 0.0, 1.0); let y = clamp(roughness, 0.01, 1.0);
+    let s = y * (0.0206607 + 1.58491 * y) / (0.0379424 + y * (1.32227 + y));
+    let m = y * (-0.193854 + y * (-1.14885 + y * (1.7932 - 0.95943 * y * y))) / (0.046391 + y);
+    let o = y * (0.000654023 + (-0.0207818 + 0.119681 * y) * y) / (1.26264 + y * (-1.92021 + y));
+    let q = (x - m) / s;
+    let bell = exp(-0.5 * q * q) / (s * sqrt(TAU));
+    return Fibers(clamp(bell + o, 0.0, 1.0),
+        (2.58126 * x + 0.813703 * y) * y / (1.0 + 0.310327 * x * x + 2.60994 * x * y),
+        sqrt(1.0 - x) * (y - 1.0) * y * y * y
+            / (0.0000254053 + 1.71228 * x - 1.71506 * x * y + 1.34174 * y * y));
+}
+fn fiber_axis(wo: vec3f) -> vec2f {
+    let l = length(wo.xy);
+    if l > 1e-20 { return wo.xy / l; }
+    return vec2f(1.0, 0.0);
+}
+fn fiber_density(f: Fibers, wo: vec3f, wi: vec3f) -> f32 {
+    let t = fiber_axis(wo);
+    let w = vec3f(f.a * dot(wi.xy, t) + f.b * wi.z, f.a * dot(wi.xy, vec2f(-t.y, t.x)), wi.z);
+    let q = f.a / max(dot(w, w), 1e-12);
+    return max(w.z, 0.0) / PI * q * q;
+}
+/// Coat, specular, glass and fibers. The rest is diffuse.
 fn probabilities(b: Bsdf, c: f32) -> vec4f {
     let a = albedo(b.alpha, c);
     let coat = coat_albedo(b, c);
@@ -183,15 +210,18 @@ fn probabilities(b: Bsdf, c: f32) -> vec4f {
     let dielectric = dielectric_albedo(b, a);
     let plastic = 1.0 - b.metalness - b.transmission;
     let specular = (base * a.x + a.y) * b.metalness + dielectric * plastic;
-    let diffuse = base * plastic * (1.0 - dielectric);
+    let diffuse = base * plastic * (1.0 - dielectric) * (1.0 - b.subsurface);
+    let has_sheen = any(b.sheen != vec3f(0.0));
+    var sheen = 0.0;
+    if has_sheen { sheen = (b.sheen.x + b.sheen.y + b.sheen.z) / 3.0 * fibers(c, b.sheen_roughness).albedo; }
     let below = 1.0 - coat;
-    let sum = max(coat + (specular + diffuse + b.transmission) * below, 1e-6);
+    let sum = max(coat + (specular + diffuse + sheen + b.transmission) * below, 1e-6);
     let on = plastic > 1e-4;
     let s = vec4f(share(coat, sum, b.coat > 0.0),
         share(specular * below, sum, b.metalness > 0.0 || (on && b.f0 > 0.0)),
         share(b.transmission * below, sum, b.transmission > 0.0),
-        share(diffuse * below, sum, on));
-    return s / max(s.x + s.y + s.z + s.w, 1e-6);
+        share(sheen * below, sum, has_sheen));
+    return s / max(s.x + s.y + s.z + s.w + share(diffuse * below, sum, on), 1e-6);
 }
 fn fresnel(voh: f32, eta: f32) -> f32 {
     let c = clamp(voh, 0.0, 1.0);
@@ -257,9 +287,18 @@ fn scatter(b: Bsdf, wo: vec3f, wi: vec3f) -> Scattered {
         let plastic = 1.0 - b.metalness - b.transmission;
         let mirror = b.f0 + (min(b.f0 * 25.0, 1.0) - b.f0) * pow5(1.0 - voh);
         let dielectric = mirror * (1.0 + b.f0 * lost) * plastic;
-        let diffuse = b.base * (plastic * (1.0 - dielectric_albedo(b, a)) / PI);
+        let diffuse = b.base * (plastic * (1.0 - dielectric_albedo(b, a)) * (1.0 - b.subsurface) / PI);
         f += ((metal + dielectric) * lobe.x + diffuse) * wi.z;
-        density += shares.y * lobe.y + shares.w * wi.z / PI;
+        density += shares.y * lobe.y + max(1.0 - shares.x - shares.y - shares.z - shares.w, 0.0) * wi.z / PI;
+    }
+    if any(b.sheen != vec3f(0.0)) {
+        let fluff = fibers(wo.z, b.sheen_roughness);
+        f *= 1.0 - max(b.sheen.x, max(b.sheen.y, b.sheen.z)) * fluff.albedo;
+        if wi.z > 0.0 {
+            let p = fiber_density(fluff, wo, wi);
+            f += b.sheen * (fluff.albedo * p);
+            density += shares.w * p;
+        }
     }
     if b.coat > 0.0 {
         f *= 1.0 - coat_albedo(b, wo.z);
@@ -289,8 +328,29 @@ fn choose(b: Bsdf, wo: vec3f) -> vec3f {
         let up = h * (2.0 * c) - wo;
         return select(vec3f(0.0), up, up.z > 0.0);
     }
+    let even = cosine(r);
+    if pick < p.x + p.y + p.z + p.w {
+        let f = fibers(wo.z, b.sheen_roughness);
+        let t = fiber_axis(wo);
+        let flat = t * ((even.x - even.z * f.b) / f.a) + vec2f(-t.y, t.x) * (even.y / f.a);
+        return normalize(vec3f(flat, even.z));
+    }
+    return even;
+}
+fn cosine(r: vec2f) -> vec3f {
     let radius = sqrt(r.x);
     return vec3f(radius * cos(TAU * r.y), radius * sin(TAU * r.y), sqrt(max(1.0 - r.x, 0.0)));
+}
+/// The light that goes under the surface, and how often a path should follow it.
+fn light_below(b: Bsdf, c: f32) -> vec2f {
+    if b.subsurface <= 0.0 || c <= 0.0 { return vec2f(0.0); }
+    var light = (1.0 - b.metalness - b.transmission) * b.subsurface
+        * (1.0 - dielectric_albedo(b, albedo(b.alpha, c))) * (1.0 - coat_albedo(b, c));
+    if any(b.sheen != vec3f(0.0)) {
+        light *= 1.0 - max(b.sheen.x, max(b.sheen.y, b.sheen.z)) * fibers(c, b.sheen_roughness).albedo;
+    }
+    let part = light * max(b.base.x, max(b.base.y, b.base.z));
+    return vec2f(light, min(part / (part + 0.15), 0.95));
 }
 fn pane(m: Material, c: f32) -> f32 {
     let once = fresnel(abs(c), clamp(m.ior, 1.01, 3.0));
@@ -448,10 +508,11 @@ fn surface(p: Point, base: vec3f, entering: bool) -> Bsdf {
     let ior = clamp(m.ior, 1.0, 3.0);
     let f0 = (ior - 1.0) / (ior + 1.0);
     var b = Bsdf(clamp(base, vec3f(0.0), vec3f(1.0)), clamp(metalness, 0.0, 1.0), r * r,
-        f0 * f0 * clamp(m.specular, 0.0, 1.0), clamp(m.coat, 0.0, 1.0), c * c, 0.0, 1.5);
+        f0 * f0 * clamp(m.specular, 0.0, 1.0), clamp(m.coat, 0.0, 1.0), c * c, 0.0, 1.5,
+        clamp(m.subsurface, 0.0, 1.0), clamp(m.sheen, vec3f(0.0), vec3f(1.0)), m.sheen_roughness);
     if m.transmission <= 0.0 { return b; }
     if (m.bits & THIN) != 0u {
-        if m.transmission >= 1.0 { return Bsdf(vec3f(1.0), 1.0, r * r, 0.0, 0.0, 0.002025, 0.0, 1.5); }
+        if m.transmission >= 1.0 { return Bsdf(vec3f(1.0), 1.0, r * r, 0.0, 0.0, 0.002025, 0.0, 1.5, 0.0, vec3f(0.0), 0.5); }
         return b;
     }
     b.transmission = clamp(m.transmission, 0.0, 1.0) * (1.0 - b.metalness);
@@ -644,6 +705,56 @@ fn background(d: vec3f) -> vec4f {
     }
 }
 
+struct Exit { hit: Hit, left: vec3f };
+fn nearest_of(origin: vec3f, direction: vec3f, end: f32, material: u32) -> Hit {
+    var hit = nearest(origin, direction, 0.0, end);
+    for (var i = 0u; i < 64u && hit.triangle != NONE && triangles[hit.triangle].w != material; i++) {
+        hit = nearest(origin, direction, beyond(hit.t), end);
+    }
+    return hit;
+}
+/// Follows light under the surface until it comes out of the same mesh.
+fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
+    let nothing = Exit(Hit(0.0, NONE, 0.0, 0.0), vec3f(0.0));
+    let a = clamp(b.base, vec3f(0.0), vec3f(1.0));
+    let s = 4.20863 * a - sqrt(9.59217 + a * (41.6808 + a * 17.7126)) + 4.09712;
+    let albedo = clamp(1.0 - s * s, vec3f(1e-4), vec3f(0.999999));
+    let density = 1.0 / max(materials[p.material].radius, vec3f(1e-6));
+    let axes = basis(normal);
+    let wo = vec3f(dot(view, axes.t), dot(view, axes.b), dot(view, normal));
+    let h = visible_normal(wo, b.alpha, random2());
+    let eta = clamp(materials[p.material].ior, 1.01, 3.0);
+    let c = dot(wo, h);
+    let d = h * (c / eta - sqrt(max(1.0 - (1.0 - c * c) / (eta * eta), 0.0))) - wo / eta;
+    var direction = axes.t * d.x + axes.b * d.y + normal * d.z;
+    if dot(direction, face) >= 0.0 { return nothing; }
+    var origin = offset_point(p.position, face, direction);
+    var left = vec3f(1.0);
+    for (var i = 0u; i < 256u; i++) {
+        let weights = left * albedo;
+        let chances = weights / max(weights.x + weights.y + weights.z, 1e-20);
+        let r = random2();
+        let which = select(0u, 1u, r.x >= chances.x) + select(0u, 1u, r.x >= chances.x + chances.y);
+        let step = -log(1.0 - r.y) / density[which];
+        let hit = nearest_of(origin, direction, step, p.material);
+        if hit.triangle != NONE {
+            let through = exp(-density * hit.t);
+            left *= through / max(dot(chances, through), 1e-20);
+            return Exit(hit, left);
+        }
+        let through = exp(-density * step) * density;
+        left *= albedo * through / max(dot(chances, through), 1e-20);
+        let most = max(left.x, max(left.y, left.z));
+        if most < 0.05 {
+            if random() >= most * 20.0 { break; }
+            left /= most * 20.0;
+        }
+        origin += direction * step;
+        direction = cone(random2(), 2.0);
+    }
+    return nothing;
+}
+
 // What the denoiser needs to know about the surface that a path shows.
 var<private> guide_albedo: vec3f;
 var<private> guide_normal: vec3f;
@@ -678,7 +789,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             }
             break;
         }
-        let p = point_at(hit.triangle, hit.w1, hit.w2);
+        var p = point_at(hit.triangle, hit.w1, hit.w2);
         let m = materials[p.material];
         let base = base_color(p);
         let entering = dot(p.face, direction) < 0.0;
@@ -719,15 +830,31 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         f.face = select(p.face, -p.face, dot(p.face, view) < 0.0);
         f.n = select(p.normal, -p.normal, dot(p.normal, f.face) < 0.0);
         if dot(f.n, view) <= 1e-3 { f.n = f.face; }
-        let axes = basis(f.n);
-        f.t = axes.t; f.b = axes.b;
         f.bsdf = surface(p, base.xyz, entering);
-        f.wo = to_local(f, view);
         if !guided {
             mirrors *= unit(f.bsdf.base + glow);
             guide_albedo = mirrors; guide_normal = f.n;
             guided = max(f.bsdf.metalness, f.bsdf.transmission) <= 0.9 || f.bsdf.alpha >= 0.01;
         }
+        var toward = view;
+        let below = light_below(f.bsdf, dot(view, f.n));
+        if below.y > 0.0 {
+            if random() < below.y {
+                let exit = walk(p, f.n, f.face, view, f.bsdf);
+                if exit.hit.triangle == NONE { break; }
+                throughput *= exit.left * (below.x / below.y);
+                p = point_at(exit.hit.triangle, exit.hit.w1, exit.hit.w2);
+                f.face = select(-p.face, p.face, entering);
+                f.n = f.face;
+                toward = f.face;
+                f.bsdf = Bsdf(vec3f(1.0), 0.0, 1.0, 0.0, 0.0, 0.002025, 0.0, 1.5, 0.0, vec3f(0.0), 0.5);
+            } else {
+                throughput /= 1.0 - below.y;
+            }
+        }
+        let axes = basis(f.n);
+        f.t = axes.t; f.b = axes.b;
+        f.wo = to_local(f, toward);
         light += limited(throughput * direct(p, f, (m.bits & RECEIVES) != 0u, m.env_intensity), bounce);
         if bounce >= u.run.w || f.wo.z <= 0.0 { break; }
 

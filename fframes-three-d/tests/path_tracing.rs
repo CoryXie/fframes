@@ -105,6 +105,7 @@ fn white_objects_vanish_in_a_white_sky() {
         Material::standard(Rgb::WHITE).roughness(0.7).clearcoat(1.0),
         Material::metal(Rgb::WHITE, 0.3),
         Material::metal(Rgb::WHITE, 1.0),
+        matte(1.0).sheen(1.0, Rgb::WHITE, 0.5),
         Material::glass(0.0),
         Material::glass(0.4).ior(1.33),
         Material::glass(0.8).ior(1.8),
@@ -278,4 +279,52 @@ fn a_lamp_shines_through_glass() {
     // About 92 % come through, and a little comes back from below.
     assert!((pane / open - 0.94).abs() < 0.04, "{pane} {open}");
     assert!((block / pane - 1.0).abs() < 0.04, "{block} {pane}");
+}
+
+#[test]
+fn light_under_the_surface_keeps_the_color() {
+    // In an even light a large flat block looks as if all of it were at the surface. It is a
+    // little darker than its color, in Cycles too: the color is worked out for light that enters
+    // in all directions, but light that bends on its way in starts deeper. And paths that wander
+    // for very long are given up.
+    for color in [vec3(0.8, 0.5, 0.2), vec3(0.95, 0.9, 0.05)] {
+        let mut scene = Scene::new();
+        let wax = Material::standard(Rgb(color))
+            .specular(0.0)
+            .subsurface(1.0, vec3(0.03, 0.02, 0.01));
+        scene.add(Node::mesh(Geometry::cuboid(4.0, 4.0, 4.0), wax));
+        scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
+        let camera = Camera::perspective(5.0).at(0.0, 0.0, 6.0);
+        let found = middle(&scene, &camera, exact(1024));
+        let lost = color - found;
+        assert!(lost.min_element() > -0.01, "{found} {color}");
+        assert!(lost.max_element() < 0.08, "{found} {color}");
+    }
+}
+
+#[test]
+fn light_shines_through_thin_wax_only() {
+    let behind = |thickness: f32| {
+        let mut scene = Scene::new();
+        let wax = Material::standard(0xf0d0b0)
+            .specular(0.0)
+            .subsurface(1.0, vec3(0.04, 0.025, 0.015));
+        let plate = Geometry::cuboid(4.0, 4.0, 1.0).scale(1.0, 1.0, thickness);
+        scene.add(Node::mesh(plate, wax));
+        // The sun is behind the plate.
+        scene.add(Node::light(Light::sun(
+            Rgb::WHITE,
+            PI,
+            vec3(0.0, 0.0, -1.0),
+        )));
+        let camera = Camera::perspective(5.0).at(0.0, 0.0, 6.0);
+        middle(&scene, &camera, exact(1024))
+    };
+    let (thin, thick) = (behind(0.02), behind(0.5));
+    assert!(thin.min_element() > 0.05, "{thin}");
+    assert!(
+        thick.max_element() < thin.min_element() * 0.2,
+        "{thick} {thin}"
+    );
+    assert!(thin.x > thin.z, "red goes further: {thin}");
 }

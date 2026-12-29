@@ -25,12 +25,19 @@ def shader(material, spec):
     material.use_nodes = True
     node = material.node_tree.nodes["Principled BSDF"]
     node.distribution = "MULTI_GGX"
+    node.subsurface_method = "RANDOM_WALK"
     values = {
         "Base Color": (*spec["color"], 1),
         "Metallic": spec["metalness"],
         "Roughness": spec["roughness"],
         "IOR": spec["ior"],
         "Transmission Weight": spec["transmission"],
+        "Subsurface Weight": spec["subsurface"],
+        "Subsurface Radius": spec["radius"],
+        "Subsurface Scale": 1.0,
+        "Sheen Weight": spec["sheen"],
+        "Sheen Tint": (*spec["sheen_color"], 1),
+        "Sheen Roughness": spec["sheen_roughness"],
         "Specular IOR Level": 0.5 * spec["specular"],
         "Coat Weight": spec["clearcoat"],
         "Coat Roughness": spec["clearcoat_roughness"],

@@ -527,15 +527,34 @@ impl<'s> Tracer<'s> {
             if normal.dot(wo) <= 1e-3 {
                 normal = face;
             }
-            let (t, b) = basis(normal);
-            let local = |v: Vec3| Vec3::new(v.dot(t), v.dot(b), v.dot(normal));
-            let bsdf = self.bsdf(&point, base, entering);
+            let mut face = face;
+            let mut bsdf = self.bsdf(&point, base, entering);
             if let Some(color) = mirrors {
                 let color = color * (bsdf.base + emitted).clamp(Vec3::ZERO, Vec3::ONE);
                 (guide.albedo, guide.normal) = (color, normal);
                 // A mirror shows the surfaces in it.
                 mirrors = bsdf.is_mirror().then_some(color);
             }
+            let (mut wo, mut point) = (wo, point);
+            let (light_below, chance) = bsdf.below(Vec3::Z * wo.dot(normal));
+            if chance > 0.0 {
+                if rng.next() < chance {
+                    // The light comes out somewhere else, in all directions.
+                    let Some((exit, color)) = self.walk(&point, normal, face, wo, &bsdf, rng)
+                    else {
+                        break;
+                    };
+                    throughput *= color * (light_below / chance);
+                    point = exit;
+                    // The way in was from outside, so the front of the triangle is outside.
+                    face = if entering { point.face } else { -point.face };
+                    (normal, wo, bsdf) = (face, face, Bsdf::exit());
+                } else {
+                    throughput /= 1.0 - chance;
+                }
+            }
+            let (t, b) = basis(normal);
+            let local = |v: Vec3| Vec3::new(v.dot(t), v.dot(b), v.dot(normal));
             let local_wo = local(wo);
             let scatter = |wi: Vec3| {
                 let wi_local = local(wi);
@@ -649,6 +668,61 @@ impl<'s> Tracer<'s> {
             }
         }
         sum
+    }
+
+    /// Follows light under the surface until it comes out of the same mesh (Chiang 2016). Returns where that is, and the part of each color that is left.
+    fn walk(
+        &self,
+        point: &Point,
+        normal: Vec3,
+        face: Vec3,
+        wo: Vec3,
+        bsdf: &Bsdf,
+        rng: &mut Rng,
+    ) -> Option<(Point, Vec3)> {
+        let material = self.world.draws[point.draw].material;
+        let (density, albedo) = scattering(bsdf.base, material.subsurface_radius);
+        // Light bends on its way in, as in glass.
+        let (t, b) = basis(normal);
+        let local = Vec3::new(wo.dot(t), wo.dot(b), wo.dot(normal));
+        let d = bsdf.enter(local, material.ior, rng.next2());
+        let mut direction = t * d.x + b * d.y + normal * d.z;
+        if direction.dot(face) >= 0.0 {
+            return None;
+        }
+        let mut origin = offset(point.position, face, direction);
+        let mut left = Vec3::ONE;
+        for _ in 0..256 {
+            // The colors spread differently. Each step follows one of them.
+            let weights = left * albedo;
+            let chances = weights / weights.element_sum().max(1e-20);
+            let u = rng.next2();
+            let which = usize::from(u.x >= chances.x) + usize::from(u.x >= chances.x + chances.y);
+            let step = -(1.0 - u.y).ln() / density[which];
+            let ray = Ray {
+                origin,
+                direction,
+                max: step,
+            };
+            let same = |triangle: u32| self.world.tris[triangle as usize].draw == point.draw as u32;
+            if let Some(hit) = self.bvh.intersect(&ray, same) {
+                let through = (-density * hit.t).exp();
+                left *= through / chances.dot(through).max(1e-20);
+                return left.is_finite().then(|| (self.point_at(&hit), left));
+            }
+            let through = (-density * step).exp() * density;
+            left *= albedo * through / chances.dot(through).max(1e-20);
+            let max = left.max_element();
+            if max < 0.05 {
+                if rng.next() >= max * 20.0 {
+                    return None;
+                }
+                left /= max * 20.0;
+            }
+            origin += direction * step;
+            direction = sampler::sphere(rng.next2());
+        }
+        None
     }
 
     /// The light of the lamps that a bounced ray meets before `end`. `density` is that of the
@@ -828,6 +902,14 @@ impl<'s> Tracer<'s> {
             material.clearcoat,
             material.clearcoat_roughness,
         );
+        let mut bsdf = bsdf;
+        if material.sheen > 0.0 {
+            bsdf = bsdf.with_sheen(
+                material.sheen_color.0 * material.sheen,
+                material.sheen_roughness,
+            );
+        }
+        bsdf.subsurface = material.subsurface.clamp(0.0, 1.0);
         if material.transmission <= 0.0 {
             return bsdf;
         }
@@ -842,6 +924,17 @@ impl<'s> Tracer<'s> {
         }
         bsdf.with_glass(material.transmission, material.ior, entering)
     }
+}
+
+/// The density of the matter under the skin, and the part of the light that it scatters on
+/// instead of taking it away, so that the surface as a whole has the color `color` (d'Eon, "A
+/// Hitchhiker's Guide to Multiple Scattering", eq. 53.7).
+fn scattering(color: Vec3, radius: Vec3) -> (Vec3, Vec3) {
+    let c = color.clamp(Vec3::ZERO, Vec3::ONE);
+    let root = (9.59217 + c * (41.6808 + c * 17.7126)).powf(0.5);
+    let s = 4.20863 * c - root + 4.09712;
+    let albedo = (1.0 - s * s).clamp(Vec3::splat(1e-4), Vec3::splat(0.999_999));
+    (1.0 / radius.max(Vec3::splat(1e-6)), albedo)
 }
 
 /// The part of the light that a thin pane lets through. Between its two sides light goes to and

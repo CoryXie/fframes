@@ -110,7 +110,7 @@ Each one ends with its tests green and a picture to look at.
 | M1 | CPU tracer: BVH, diffuse, metal, plastic, coat, sun, lamps, emissive meshes, environment, textures, opacity | Math and closed form tests, G1 on 4 scenes | Done, see below |
 | M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | Works. Equal to the CPU; 0.7 to 3.0 s. Instances are still copied, and nothing is cached between frames |
 | M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | Done, except adaptive sampling. G3 is met; G2 in time, see below |
-| M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | |
+| M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | Done, see below. Left out: anisotropy, and `KHR_materials_sheen` in glTF files (set `sheen` in code) |
 | M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | |
 | M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | |
 | M7 | Command line and preview (progressive), Skia layer without read back, documentation, example film | An example film renders with one command | |
@@ -122,14 +122,23 @@ Each one ends with its tests green and a picture to look at.
 
 | Scene | Mean of the picture | 95 % of the blocks |
 | --- | --- | --- |
-| room (lamp, bounces, metal, plastic) | 0.20 % | 2.2 % |
-| studio (softboxes, car paint) | 0.20 % | 1.9 % |
-| sunlight (sun and sky) | 0.06 % | 0.5 % |
-| bulbs (roughness 0.2 to 1) | 0.63 % | 1.4 % |
+| room (lamp, bounces, metal, plastic) | 0.13 % | 1.8 % |
+| studio (softboxes, car paint) | 0.21 % | 2.1 % |
+| sunlight (sun and sky) | 0.06 % | 0.4 % |
+| bulbs (roughness 0.2 to 1) | 0.58 % | 1.5 % |
+| glass (clear, frosted, water, tinted) | 0.23 % | 1.8 % |
+| skin (skin, wax, a glossy solid, light from behind) | 0.18 % | 2.8 % |
+| cloth (velvet, matte cloth) | 0.23 % | 1.4 % |
 
-With `--features gpu` the same scenes run on the GPU: 0.19 %, 0.19 %, 0.05 % and 0.63 % for the
-mean, and 1.1 %, 1.9 %, 0.4 % and 1.3 % for the blocks. The CPU and the GPU take the same random
+With `--features gpu` the same scenes run on the GPU, in the order of the table: 0.15 %, 0.20 %,
+0.05 %, 0.59 %, 0.21 %, 0.18 % and 0.23 % for the mean, and 1.0 %, 2.0 %, 0.4 %, 1.1 %, 1.5 %,
+3.0 % and 1.2 % for the blocks. The CPU and the GPU take the same random
 numbers, and `tests/path_tracing_gpu.rs` finds a difference of 0.001 % between them.
+
+Skin follows `RANDOM_WALK` of Cycles: light bends on its way in, wanders under the surface and
+leaves in all directions. As in Cycles, a surface comes out a little darker than its
+color: 0.76, 0.44, 0.16 for 0.8, 0.5, 0.2.
+Speed and flicker (G2, G3) are not measured yet for glass, skin and cloth.
 
 ### Results of G2
 

@@ -67,6 +67,10 @@ struct Material {
     ior: f32,
     pad: f32,
     absorption: [f32; 4],
+    /// The radius of the light under the surface and its amount.
+    subsurface: [f32; 4],
+    /// The color of the fibers and their roughness.
+    sheen: [f32; 4],
 }
 
 #[repr(C)]
@@ -234,6 +238,10 @@ impl SceneData {
                     ior: m.ior,
                     pad: 0.0,
                     absorption: m.absorption().extend(0.0).to_array(),
+                    subsurface: m.subsurface_radius.extend(m.subsurface).to_array(),
+                    sheen: (m.sheen_color.0 * m.sheen)
+                        .extend(m.sheen_roughness)
+                        .to_array(),
                 }
             })
             .collect();

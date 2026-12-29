@@ -102,7 +102,6 @@ pub(crate) fn cone(u: Vec2, height: f32) -> Vec3 {
 }
 
 /// A point on the unit sphere.
-#[cfg(test)]
 pub(crate) fn sphere(u: Vec2) -> Vec3 {
     cone(u, 2.0)
 }

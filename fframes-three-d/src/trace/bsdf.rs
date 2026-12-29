@@ -254,8 +254,9 @@ mod tests {
 
     /// The mean of `f` over `count` samples, with a fixed random stream.
     fn mean(count: u32, mut f: impl FnMut(&mut Rng) -> Vec3) -> Vec3 {
-        let mut rng = Rng::new(11, 0, 0);
-        let sum = (0..count).fold(glam::DVec3::ZERO, |sum, _| sum + f(&mut rng).as_dvec3());
+        let sum = (0..count).fold(glam::DVec3::ZERO, |sum, i| {
+            sum + f(&mut Rng::new(11, i, 0)).as_dvec3()
+        });
         (sum / f64::from(count)).as_vec3()
     }
 

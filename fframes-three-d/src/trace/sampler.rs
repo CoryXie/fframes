@@ -6,31 +6,71 @@ use std::f32::consts::TAU;
 
 use glam::{Vec2, Vec3, vec3};
 
-/// The PCG random number generator. Each pixel sample has its own stream, so a picture does
-/// not depend on the order in which threads render it.
-pub(crate) struct Rng(u32);
+/// The numbers of one light path: points of the Sobol sequence with Owen scrambling (Burley
+/// 2020, Ahmed 2024).
+///
+/// The samples of a pixel spread evenly over each decision of the path, so the grain fades
+/// faster than with random numbers. Each pixel and each decision has its own scrambling.
+/// Sample counts that are powers of two are the most even.
+pub(crate) struct Rng {
+    pixel: u32,
+    sample: u32,
+    /// Counts the decisions of the path.
+    dimension: u32,
+}
 
-fn hash(x: u32) -> u32 {
+pub(crate) fn hash(x: u32) -> u32 {
     let state = x.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
     let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
     (word >> 22) ^ word
 }
 
+/// Flips each bit depending on the bits below it. On reversed bits this is an Owen scramble.
+fn scramble(mut x: u32, seed: u32) -> u32 {
+    x ^= x.wrapping_mul(0x3d20_adea);
+    x = x.wrapping_add(seed);
+    x = x.wrapping_mul((seed >> 16) | 1);
+    x ^= x.wrapping_mul(0x0552_6c56);
+    x ^ x.wrapping_mul(0x53a2_2864)
+}
+
+/// The second dimension of the Sobol sequence with its bits reversed. The first one with its
+/// bits reversed is the index itself.
+fn sobol(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x ^= (x >> 8) & 0x00ff_00ff;
+    x ^= (x >> 4) & 0x0f0f_0f0f;
+    x ^= (x >> 2) & 0x3333_3333;
+    x ^ ((x >> 1) & 0x5555_5555)
+}
+
 impl Rng {
     pub fn new(pixel: u32, sample: u32, seed: u32) -> Self {
-        Self(hash(pixel ^ hash(sample ^ hash(seed))))
+        Self {
+            pixel: hash(pixel ^ hash(seed)),
+            sample,
+            dimension: 0,
+        }
+    }
+
+    /// Starts the decisions of a bounce. The samples of a pixel then use the same dimensions
+    /// for it, also when they took different ways before.
+    pub fn bounce(&mut self, bounce: u32) {
+        self.dimension = (bounce + 1) << 16;
     }
 
     /// Uniform in `0..1`, never 1.
     pub fn next(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
-        let word = ((self.0 >> ((self.0 >> 28) + 4)) ^ self.0).wrapping_mul(277_803_737);
-        let word = (word >> 22) ^ word;
-        (word >> 8) as f32 / 16_777_216.0
+        self.next2().x
     }
 
     pub fn next2(&mut self) -> Vec2 {
-        Vec2::new(self.next(), self.next())
+        let seed = hash(self.pixel ^ self.dimension);
+        self.dimension += 1;
+        let index = scramble(self.sample.reverse_bits(), seed).reverse_bits();
+        let x = scramble(index, hash(seed ^ 1)).reverse_bits();
+        let y = scramble(sobol(index), hash(seed ^ 2)).reverse_bits();
+        Vec2::new((x >> 8) as f32, (y >> 8) as f32) / 16_777_216.0
     }
 }
 
@@ -160,8 +200,8 @@ mod tests {
 
     #[test]
     fn the_basis_is_orthonormal_everywhere() {
-        let mut rng = Rng::new(1, 2, 3);
         for i in 0..1000 {
+            let mut rng = Rng::new(1, i, 3);
             let n = match i {
                 0 => Vec3::NEG_Z,
                 1 => Vec3::Z,
@@ -175,11 +215,45 @@ mod tests {
     }
 
     #[test]
+    fn samples_fill_every_cell_of_every_grid_once() {
+        for (pixel, bounce) in [(0, 0), (12345, 3)] {
+            let points: Vec<Vec2> = (0..256)
+                .map(|sample| {
+                    let mut rng = Rng::new(pixel, sample, 9);
+                    rng.bounce(bounce);
+                    rng.next2()
+                })
+                .collect();
+            for shift in 0..=8 {
+                let (w, h) = (1usize << shift, 256usize >> shift);
+                let mut cells = vec![0; 256];
+                for p in &points {
+                    cells[(p.y * h as f32) as usize * w + (p.x * w as f32) as usize] += 1;
+                }
+                assert!(cells.iter().all(|&n| n == 1), "{w} x {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn decisions_and_pixels_are_independent() {
+        // The mean of a product is the product of the means only without a correlation.
+        let mean = |f: &dyn Fn(u32) -> f32| (0..4096).map(f).sum::<f32>() / 4096.0;
+        let across = mean(&|i| Rng::new(i, 0, 0).next() * Rng::new(i + 1, 0, 0).next());
+        let along = mean(&|i| {
+            let mut rng = Rng::new(5, i, 0);
+            rng.next() * rng.next()
+        });
+        assert!((across - 0.25).abs() < 0.02, "{across}");
+        assert!((along - 0.25).abs() < 0.01, "{along}");
+    }
+
+    #[test]
     fn indices_are_picked_by_weight() {
         let d = Distribution::new([1.0, 0.0, 3.0]);
-        let mut rng = Rng::new(0, 0, 0);
         let mut counts = [0; 3];
-        for _ in 0..40_000 {
+        for i in 0..40_000 {
+            let mut rng = Rng::new(0, i, 0);
             counts[d.sample(rng.next()).0] += 1;
         }
         assert_eq!(counts[1], 0);
@@ -190,7 +264,6 @@ mod tests {
 
     #[test]
     fn cone_samples_stay_in_the_cone() {
-        let mut rng = Rng::new(7, 0, 0);
-        assert!((0..1000).all(|_| cone(rng.next2(), 0.9).z >= 0.899));
+        assert!((0..1000).all(|i| cone(Rng::new(7, i, 0).next2(), 0.9).z >= 0.899));
     }
 }

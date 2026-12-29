@@ -264,8 +264,7 @@ fn bulbs_match_cycles() {
     compare("bulbs");
 }
 
-/// The time and the grain of 1080p pictures with 64 samples, against 4096 samples. It takes
-/// about seven minutes.
+/// The time and the grain of 1080p pictures with 64 samples, against 4096 samples.
 #[test]
 #[ignore = "a benchmark"]
 fn speed() {
@@ -278,13 +277,20 @@ fn speed() {
                 ..PathTracing::samples(samples)
             };
             let start = std::time::Instant::now();
-            let image = Renderer::new(1920, 1080)
+            let (w, h) = if samples > 64 || seed == 3 {
+                (480, 270)
+            } else {
+                (1920, 1080)
+            };
+            let image = Renderer::new(w, h)
                 .path_traced(settings)
                 .render_linear(&scene, &camera);
             (image, start.elapsed())
         };
         render(1, 0);
-        let (image, time) = render(64, 1);
+        let (_, time) = render(64, 1);
+        // The grain of a pixel does not depend on the size of the picture.
+        let (image, _) = render(64, 3);
         let (exact, _) = render(4096, 2);
         // As `tests/reference/race.py` for Cycles.
         let error: f64 = (image.rgba.iter().zip(&exact.rgba))

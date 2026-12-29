@@ -72,18 +72,40 @@ const TABLE = 32u;
 
 // ---- random numbers and mappings, `sampler.rs`
 
-var<private> state: u32;
+var<private> rng_pixel: u32;
+var<private> rng_sample: u32;
+var<private> rng_dimension: u32;
 
-fn scramble(x: u32) -> u32 {
-    let word = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+fn hash(x: u32) -> u32 {
+    let s = x * 747796405u + 2891336453u;
+    let word = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
     return (word >> 22u) ^ word;
 }
-fn hash(x: u32) -> u32 { return scramble(x * 747796405u + 2891336453u); }
-fn random() -> f32 {
-    state = state * 747796405u + 2891336453u;
-    return f32(scramble(state) >> 8u) / 16777216.0;
+fn scramble(a: u32, seed: u32) -> u32 {
+    var x = a;
+    x ^= x * 0x3d20adeau;
+    x += seed;
+    x *= (seed >> 16u) | 1u;
+    x ^= x * 0x05526c56u;
+    return x ^ (x * 0x53a22864u);
 }
-fn random2() -> vec2f { let x = random(); return vec2f(x, random()); }
+fn sobol(a: u32) -> u32 {
+    var x = a;
+    x ^= x >> 16u;
+    x ^= (x >> 8u) & 0x00ff00ffu;
+    x ^= (x >> 4u) & 0x0f0f0f0fu;
+    x ^= (x >> 2u) & 0x33333333u;
+    return x ^ ((x >> 1u) & 0x55555555u);
+}
+fn random2() -> vec2f {
+    let seed = hash(rng_pixel ^ rng_dimension);
+    rng_dimension++;
+    let index = reverseBits(scramble(reverseBits(rng_sample), seed));
+    let x = reverseBits(scramble(index, hash(seed ^ 1u)));
+    let y = reverseBits(scramble(sobol(index), hash(seed ^ 2u)));
+    return vec2f(f32(x >> 8u), f32(y >> 8u)) / 16777216.0;
+}
+fn random() -> f32 { return random2().x; }
 
 struct Basis { t: vec3f, b: vec3f };
 fn basis(n: vec3f) -> Basis {
@@ -508,6 +530,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     var density = CERTAIN; var env_intensity = 1.0;
     var bounce = 0u; var passed = 0u;
     loop {
+        if passed == 0u || bounce > 0u { rng_dimension = (bounce + 1u) << 16u; }
         let camera_ray = bounce == 0u;
         let hit = find(origin, direction, end, camera_ray);
         if hit.triangle == NONE {
@@ -589,7 +612,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let index = id.y * u.size.x + id.x;
     var sum = vec4f(0.0);
     for (var i = 0u; i < u.run.y; i++) {
-        state = hash(index ^ hash((u.run.x + i) ^ hash(u.run.z)));
+        rng_pixel = hash(index ^ hash(u.run.z));
+        rng_sample = u.run.x + i;
+        rng_dimension = 0u;
         let pixel = vec2f(id.xy) + random2();
         let p = pixel / vec2f(u.size) * 2.0 - 1.0 - vec2f(u.shift.x, -u.shift.y);
         let across = u.right * p.x - u.up * p.y;

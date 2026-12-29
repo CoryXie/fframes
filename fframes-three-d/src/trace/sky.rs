@@ -187,11 +187,11 @@ mod tests {
     fn samples_of_the_sky_follow_their_density() {
         let scene = Scene::new().environment(Environment::studio().rotated(0.7));
         let sky = Sky::new(&scene, &Lights::default());
-        let mut rng = Rng::new(5, 0, 0);
         let count = 400_000;
         let mut different = 0;
         let (mut found, mut uniform, mut total) = (Vec3::ZERO, Vec3::ZERO, 0.0);
-        for _ in 0..count {
+        for i in 0..count {
+            let mut rng = Rng::new(5, i as u32, 0);
             let (dir, p) = sky.sample(rng.next2());
             // Rounding can move a direction into the next cell.
             different += usize::from((sky.density(dir) / p - 1.0).abs() > 0.01);

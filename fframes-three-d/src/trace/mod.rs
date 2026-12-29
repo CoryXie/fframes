@@ -286,6 +286,9 @@ impl<'s> Tracer<'s> {
                     c
                 }
             };
+            if passed == 0 || bounce > 0 {
+                rng.bounce(bounce);
+            }
             let camera_ray = bounce == 0;
             let hit = self.bvh.intersect(&ray, |triangle| {
                 // The camera does not see the culled side, so a room can be filmed through

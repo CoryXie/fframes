@@ -1,0 +1,127 @@
+# Path tracing for `fframes::three_d`
+
+Status: in progress. The milestone table at the end says what is done.
+
+## 1. Goal
+
+Photorealistic 3D in fframes, without another program: the same `Scene`, `Camera` and
+`Material`, rendered by tracing light instead of rasterizing.
+
+"As good as or better than Blender" means these measurable things, on the reference scenes of
+this crate and on the same computer. It does **not** mean modelling, sculpting, or cloth, smoke
+and fluid simulation. Those stay in Blender or in glTF files made with it.
+
+| ID | Target | How it is measured |
+| --- | --- | --- |
+| G1 | The same light as Cycles | Mean of the image within 2 %, and 95 % of the 8 × 8 pixel blocks within 5 %, of a converged Cycles render |
+| G2 | Faster than Cycles for video | Time per finished 1080p frame at the same remaining error, scene update included: at most half of Cycles on Metal |
+| G3 | No flicker | On a still scene with a moving camera, the error between consecutive reprojected frames is not above that of Cycles with OptiX/OIDN at the same time budget |
+| G4 | One source of truth | A scene needs no second description. The rasterizer stays the fast preview, and switching is one call |
+| G5 | Reproducible | The same input gives the same bytes on the same device; the CPU and the GPU agree within noise |
+
+G2 is plausible because a frame of a video starts with everything loaded: Cycles from the
+command line pays for its scene synchronization, kernels and denoiser on each frame. It is a
+target, not yet a result.
+
+## 2. Findings that shape the design
+
+Measured on an Apple M3 Pro (18 GPU cores), macOS 15, wgpu 30.0.2:
+
+- `wgpu::Features::EXPERIMENTAL_RAY_QUERY` works on Metal. A diffuse path tracer with 8 bounces
+  over 501,276 triangles does 64 samples per pixel at 1080p in 0.38 s, 680 million rays/s.
+- Building the acceleration structure for these triangles takes 20 to 27 ms, so animated
+  meshes can be rebuilt on each frame.
+- naga writes invalid Metal code for a `ray_query` variable that is declared in a loop. Declare
+  it at the top of a function, and call the function in the loop.
+- wgpu cannot refit an acceleration structure yet (`update_mode: Build` only).
+
+## 3. Requirements
+
+- R1. `Renderer::path_traced(PathTracing { samples, bounces, clamp, seed })` switches the
+  renderer. Without the call nothing changes, and the raster tests stay green.
+- R2. Units are those of the crate: a sun of intensity π lights a white surface to 1. Ambient
+  and hemisphere lights become a sky, so corners get natural occlusion.
+- R3. Every material conserves energy: a white material in a white room is invisible.
+- R4. Any emissive mesh is a light. Suns have an angular size, lamps a radius.
+- R5. `render_linear` returns linear HDR pixels, for tests and for compositing.
+- R6. Without a GPU with ray queries, the CPU renders the same picture, slower.
+- R7. What the tracer does not support yet is listed in the documentation of `PathTracing`.
+
+## 4. Design
+
+```
+Scene ──build_world──► World (triangles, materials, lights)       shared with the rasterizer
+                         │
+                         ├─► trace::cpu   BVH + integrator in Rust   the reference
+                         └─► trace::gpu   ray queries + the same integrator in WGSL
+                                   │
+                         linear HDR + albedo, normal, depth, motion
+                                   │
+                              denoiser ─► bloom ─► tone mapping ─► image      shared
+```
+
+- **Two implementations on purpose.** The crate already works this way: the CPU rasterizer
+  checks the GPU one. The CPU tracer can be unit tested part by part, which a shader cannot,
+  and is the fallback of R6.
+- **Integrator.** Unidirectional path tracing with next event estimation, multiple importance
+  sampling and Russian roulette. This is what Cycles does, so G1 is a fair comparison.
+  Bidirectional methods and photon maps are out of scope; M6 adds caustics through clear
+  surfaces only.
+- **Material model.** GGX with visible normal sampling, exact dielectric Fresnel, energy
+  compensation for multiple scattering, and albedo scaling between layers: coat over
+  specular over diffuse. The same construction as Blender's Principled BSDF.
+- **Lights.** Alias tables over emissive triangles by power, and over the texels of the
+  environment by radiance.
+- **Denoising.** Intel Open Image Denoise has Metal support, an Apache license, and takes
+  albedo and normals. It is a C++ library, so it is an optional feature that is loaded at run
+  time. A built-in temporal filter covers builds without it.
+
+### Choices that were rejected
+
+- *Embed Cycles.* Apache licensed and complete, but a very large C++ dependency with its own
+  scene model, and it would break the single-binary builds of fframes.
+- *Metal directly.* Faster to a first result, but it drops Linux and Windows, which the project
+  supports through wgpu.
+- *Own BVH traversal in a compute shader.* Works everywhere, but leaves the ray tracing
+  hardware unused. It stays a fallback idea for GPUs without ray queries.
+
+## 5. Tests
+
+Written before the code of each part.
+
+1. **Math**: a BSDF integrates to at most 1, its density integrates to 1, samples follow the
+   density. BVH hits equal brute force. Light samples follow their density.
+2. **Closed forms**: a diffuse plane in the sun is `albedo / π · E · cos θ`. A closed room that
+   emits `e` with albedo `a` has the radiance `e / (1 − a)`. A white object in a white room
+   disappears.
+3. **Cycles**: the test scenes are exported from Rust, `tests/reference/cycles.py` renders them
+   with Blender, and the linear results are committed. `cargo test` does not need Blender.
+4. **CPU against GPU**, as `tests/gpu.rs` does for the rasterizer.
+5. **Speed and flicker** (G2, G3): benchmarks, run by hand, with the numbers in this file.
+
+## 6. Milestones
+
+Each one ends with its tests green and a picture to look at.
+
+| | Content | Done when | Status |
+| --- | --- | --- | --- |
+| M0 | Reference harness: scene export, Cycles script, block metric | Cycles against itself with other seeds passes G1 | |
+| M1 | CPU tracer: BVH, diffuse, metal, plastic, coat, sun, lamps, emissive meshes, environment, textures, opacity | Math and closed form tests, G1 on 4 scenes | |
+| M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | |
+| M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | |
+| M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | |
+| M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | |
+| M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | |
+| M7 | Command line and preview (progressive), Skia layer without read back, documentation, example film | An example film renders with one command | |
+
+M4 and M6 hold the most work and the most risk, hair above all.
+
+## 7. Risks
+
+| Risk | Answer |
+| --- | --- |
+| wgpu ray queries are experimental and may break | Versions are pinned, the CPU tracer checks them, and the shader keeps all ray calls in one function |
+| Long dispatches block the screen or time out | Samples are split over many short dispatches |
+| Textures: Metal through wgpu limits bindings | A texture array atlas; measured in M2 |
+| Denoised video flickers | Temporal filter with motion vectors, G3 as a gate |
+| The upstream project makes its own tracer public | The API is one method on `Renderer`; the back end can be swapped |

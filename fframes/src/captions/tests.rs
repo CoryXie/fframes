@@ -348,3 +348,32 @@ fn timed_words_do_not_leave_punctuation_at_the_start_of_a_line() {
     assert!(words[1].1 > words[0].1);
     assert_eq!(words[1].1, words[2].1);
 }
+
+#[test]
+fn readings_make_lines_higher_and_are_placed_over_their_base() {
+    let word = |text, start| CaptionWord::new(text, start, start + 0.5).space_before(false);
+    let track = CaptionTrack::new([CaptionCue::words(
+        0.0,
+        2.0,
+        [word("駅で", 0.0), word("[雨宿|あまやど]り", 0.5)],
+    )])
+    .unwrap();
+    let bounds = CaptionRect::new(0.0, 0.0, 200.0, 100.0);
+    let component = Captions::new(track, bounds)
+        .font("Test", 10)
+        .outline("none", 0.0)
+        .ruby(0.5);
+    let fonts = Fonts::default();
+    let (mut frame, ctx) = (Frame::new(0, 0, 10), context(Some(&fonts), None));
+    let words = component.words_at(0.6, &mut frame, &ctx).unwrap();
+
+    // 40 px for the reading and 10 for り, next to 20 px of plain text.
+    assert_eq!([words[0].rect.width, words[1].rect.width], [20.0, 50.0]);
+    assert_eq!(words[1].rect.x, words[0].rect.x + 20.0);
+    assert_eq!(words[1].runs[0].text, "雨宿");
+    assert_eq!(words[1].runs[0].x, 10);
+    assert_eq!(words[1].runs[0].reading, Some(("あまやど".into(), 0)));
+    // 12.5 for the text and 5 * 1.1 for the reading.
+    assert!((words[1].rect.height - 18.0).abs() < 0.01);
+    assert!(component.try_render_at(0.6, &mut frame, &ctx).is_ok());
+}

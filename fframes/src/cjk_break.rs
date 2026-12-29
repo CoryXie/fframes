@@ -3,18 +3,25 @@
 //! (Japanese kinsoku shori, Chinese GB/T 15834). Other scripts break at whitespace only.
 
 /// Splits one line of text (without `\n`) into the pieces a new line may start with. The
-/// flag tells whether whitespace precedes the piece.
-pub(crate) fn pieces(line: &str) -> impl Iterator<Item = (&str, bool)> {
-    line.split_whitespace().flat_map(|chunk| {
+/// flag tells whether whitespace precedes the piece. With `ruby`, a base and its reading
+/// (see [`crate::ruby`]) stay one piece, which breaks like its base.
+pub(crate) fn pieces(line: &str, ruby: bool) -> impl Iterator<Item = (&str, bool)> {
+    line.split_whitespace().flat_map(move |chunk| {
         let mut start = 0;
         let mut previous = None;
         let mut parts = Vec::new();
-        for (at, next) in chunk.char_indices() {
+        let mut at = 0;
+        while let Some(character) = chunk[at..].chars().next() {
+            let markup = ruby.then(|| crate::ruby::markup(&chunk[at..])).flatten();
+            let (base, length) =
+                markup.map_or(("", character.len_utf8()), |found| (found.0, found.2));
+            let next = base.chars().next().unwrap_or(character);
             if previous.is_some_and(|previous| can_break(previous, next)) {
                 parts.push((&chunk[start..at], start == 0));
                 start = at;
             }
-            previous = Some(next);
+            previous = Some(base.chars().next_back().unwrap_or(character));
+            at += length;
         }
         parts.push((&chunk[start..], start == 0));
         parts
@@ -23,6 +30,7 @@ pub(crate) fn pieces(line: &str) -> impl Iterator<Item = (&str, bool)> {
 
 /// Must `next` stay on the line of `previous`, written without a space between them? For
 /// text that comes already divided into words, where only CJK punctuation is held back.
+#[cfg(feature = "captions")]
 pub(crate) fn is_glued(previous: &str, next: &str) -> bool {
     match (previous.chars().next_back(), next.chars().next()) {
         (Some(a), Some(b)) => (is_cjk(a) || is_cjk(b)) && !can_break(a, b),
@@ -102,7 +110,7 @@ mod tests {
 
     fn split(line: &str) -> String {
         let mut shown = String::new();
-        for (text, space) in pieces(line) {
+        for (text, space) in pieces(line, true) {
             if !shown.is_empty() {
                 shown.push(if space { ' ' } else { '|' });
             }
@@ -126,6 +134,16 @@ mod tests {
     }
 
     #[test]
+    fn a_base_is_never_separated_from_its_reading() {
+        assert_eq!(
+            split("駅の[軒下|のきした]で、"),
+            "駅|の|[軒下|のきした]|で、"
+        );
+        assert_eq!(split("「[雨宿|あまやど]り」"), "「[雨宿|あまやど]|り」");
+        assert_eq!(split("use [API|x]s"), "use [API|x]s");
+    }
+
+    #[test]
     fn other_scripts_break_at_spaces_only() {
         assert_eq!(split("don't-break, this"), "don't-break, this");
         assert_eq!(split("비를 피하다"), "비를 피하다");
@@ -135,9 +153,15 @@ mod tests {
     #[test]
     fn pieces_join_back_into_the_text() {
         let text = "第3课：「雨宿り」(あまやどり)，意思是“躲雨”。";
-        assert_eq!(pieces(text).map(|(text, _)| text).collect::<String>(), text);
+        assert_eq!(
+            pieces(text, false)
+                .map(|(text, _)| text)
+                .collect::<String>(),
+            text
+        );
     }
 
+    #[cfg(feature = "captions")]
     #[test]
     fn only_cjk_punctuation_glues_separate_words() {
         assert!(is_glued("雨", "。"));

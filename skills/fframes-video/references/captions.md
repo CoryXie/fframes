@@ -85,6 +85,11 @@ centred, and the block is anchored to the bottom edge of the rectangle; simultan
 are stacked in order. Nothing moves when the active word changes. Chinese and
 Japanese phrases wrap without spaces; for their word timings set `"space_before": false`.
 
+`.ruby(0.5)` shows readings above the text (furigana, pinyin), here at half the font size. Write
+them inline in cue or word text: `{"text": "[雨宿|あまやど]り", ...}`. They take the color of their
+word, also in `Karaoke` mode. Every line needs about 0.55 em more height. In custom drawing,
+`word.text` keeps the markup; `word.runs` has the parts and their positions.
+
 In `render_frame` insert `{self.captions.render(&mut frame, ctx)}`. `render` resolves the
 track from the media provider, lays it out on first use (and again if the provider gets a
 new track under that name), and returns the SVG for the frame. Missing font, a word wider

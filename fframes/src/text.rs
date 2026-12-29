@@ -1,5 +1,6 @@
 use crate::{
-    FFramesContext, FontFace, FontSource, FontStretch, FontStyle, FontVariant, Svgr, svgr,
+    FFramesContext, FontFace, FontSource, FontStretch, FontStyle, FontVariant, RubyRun, Svgr, ruby,
+    svgr,
 };
 use lru::LruCache;
 use std::{
@@ -106,6 +107,13 @@ pub struct BreakLinesOpts<
     /// **In short: defines how to align text horizontally based to the `x` position.**
     pub text_anchor: &'a str,
     pub opacity: f32,
+    /// Turns on readings above the text (furigana, pinyin) and sets their size relative to
+    /// the font size, usually `Some(0.5)`. Write them inline, `[雨宿|あまやど]り`. Every line
+    /// gets higher by the reading; `y` is still the baseline of the first line of text.
+    /// `None` shows the brackets as ordinary text.
+    ///
+    /// @default None
+    pub ruby: Option<f32>,
 }
 
 impl<'a, TX, TY> BreakLinesOpts<'a, TX, TY>
@@ -168,6 +176,7 @@ where
         self.dominant_baseline.hash(state);
         self.text_anchor.hash(state);
         self.font.hash(state);
+        self.ruby.map(f32::to_bits).hash(state);
     }
 }
 
@@ -188,6 +197,7 @@ where
             dominant_baseline: "auto",
             text_anchor: "start",
             opacity: 1.0,
+            ruby: None,
         }
     }
 }
@@ -221,10 +231,13 @@ impl TextCache {
 
 #[derive(Debug, Clone)]
 pub struct WrappedTextLine {
+    /// The words as written, including the markup of readings.
     pub words: Vec<String>,
     pub width: usize,
     pub dx: usize,
     pub dy: usize,
+    /// The line split into bases with their readings. Empty unless `BreakLinesOpts::ruby` is set.
+    pub runs: Vec<RubyRun>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -249,11 +262,34 @@ impl WrappedTextStructure {
             dominant_baseline,
             text_anchor,
             opacity,
+            ruby,
             ..
         }: BreakLinesOpts<'a, X, Y>,
     ) -> Svgr<'a> {
         let svgr_x: SvgAttributeValue = x.into();
         let svgr_y: SvgAttributeValue = y.into();
+        let reading_size = ruby::reading_size(font.size, ruby.unwrap_or_default());
+        let rise = ruby::reading_rise(font.size, reading_size);
+        // Runs are placed one by one from the left edge of their line.
+        let anchor = |line: &WrappedTextLine| match text_anchor {
+            "middle" => line.width as f32 / 2.,
+            "end" => line.width as f32,
+            _ => 0.,
+        };
+        let tspan = |text: String, dx: f32, dy: f32, size: usize| {
+            svgr_macro::svgr! {
+                <tspan
+                    x={svgr_x.clone()}
+                    y={svgr_y.clone()}
+                    dx={dx}
+                    dy={dy}
+                    font-size={size}
+                    text-anchor="start"
+                >
+                    {text}
+                </tspan>
+            }
+        };
 
         svgr_macro::svgr! {
             <text
@@ -269,6 +305,16 @@ impl WrappedTextStructure {
                 opacity={opacity}
             >
                 {self.lines.iter().map(|line| {
+                        if !line.runs.is_empty() {
+                            let left = line.dx as f32 - anchor(line);
+                            return line.runs.iter().flat_map(|run| {
+                                let base = tspan(run.text.clone(), left + run.x as f32, line.dy as f32, font.size);
+                                let reading = run.reading.as_ref().map(|(text, x)| {
+                                    tspan(text.clone(), left + *x as f32, line.dy as f32 - rise, reading_size)
+                                });
+                                std::iter::once(base).chain(reading)
+                            }).collect::<Svgr>();
+                        }
                         svgr_macro::svgr! {
                             <tspan
                                 x={svgr_x.clone()}
@@ -367,6 +413,15 @@ impl<'a> ResolvedFont<'a> {
             text => text.chars().map(|ch| self.char_width(ch)).sum(),
         }
     }
+
+    /// Like `text_width`, in the same face at another size.
+    pub(crate) fn text_width_at(&self, text: &str, size: usize) -> usize {
+        let width = |ch| match self.face.font_variant(size)? {
+            FontVariant::Monospaced(width) => Some(width),
+            FontVariant::Variable => self.face.resolve_char_width(size, ch),
+        };
+        text.chars().filter_map(width).sum()
+    }
 }
 
 /// Shortens `value` so it fits into `max_width` pixels, see
@@ -436,6 +491,7 @@ pub(crate) fn text_wrap_impl<
         align,
         font,
         line_height,
+        ruby,
         ..
     } = options;
 
@@ -452,13 +508,16 @@ pub(crate) fn text_wrap_impl<
     let space_width = resolved.try_char_width(' ')?;
 
     let mut structure: Vec<(Vec<String>, usize)> = vec![(vec![], 0usize)];
-    let line_height_in_px = line_height * font.size as f32;
+    let reading_size = ruby.map(|scale| ruby::reading_size(font.size, scale));
+    let measured = ruby::RubyFont::new(&resolved, reading_size);
+    let line_height_in_px =
+        line_height * font.size as f32 + reading_size.map_or(0., ruby::reading_height);
 
     for line in value.split('\n') {
         let mut is_first_word_in_line = true;
 
-        for (word, space_before) in crate::cjk_break::pieces(line) {
-            let word_width = resolved.text_width(word);
+        for (word, space_before) in crate::cjk_break::pieces(line, ruby.is_some()) {
+            let word_width = measured.width(word);
             let (last_line, last_line_width) = structure.last_mut()?;
 
             // The first word of a line is never preceded by a space.
@@ -504,6 +563,7 @@ pub(crate) fn text_wrap_impl<
             };
 
             WrappedTextLine {
+                runs: measured.lay_out(&words.join(" ")),
                 words,
                 width: line_width,
                 dx,
@@ -742,5 +802,44 @@ mod tests {
             ["用 GPU 渲染", "very", "fast"]
         );
         assert_eq!(wrap("hello big world", 90), ["hello big", "world"]);
+    }
+
+    #[test]
+    fn readings_wrap_with_their_base_and_sit_above_it() {
+        let options = BreakLinesOpts::<usize, usize> {
+            font: FontQuery {
+                family: "Test",
+                size: 20,
+                ..Default::default()
+            },
+            width: 60,
+            line_height: 1.0,
+            ruby: Some(0.5),
+            ..Default::default()
+        };
+        let text = text_wrap_impl(0, "駅で[雨宿|あまやど]り", &VARIABLE, options).unwrap();
+        let run = |text: &str, x, reading: Option<(&str, usize)>| RubyRun {
+            text: text.into(),
+            x,
+            reading: reading.map(|(text, x)| (text.into(), x)),
+        };
+
+        // Every glyph is 10 px wide: the reading (40) is wider than its base (20).
+        assert_eq!(
+            text.lines[0].runs,
+            [
+                run("駅で", 0, None),
+                run("雨宿", 30, Some(("あまやど", 20))),
+            ]
+        );
+        assert_eq!(text.lines[0].width, 60);
+        assert_eq!(text.lines[1].runs, [run("り", 0, None)]);
+        // One em for the text and 1.1 times the reading size above it.
+        assert_eq!(text.lines[1].dy, 31);
+    }
+
+    #[test]
+    fn brackets_are_text_without_the_ruby_option() {
+        assert_eq!(wrap("[a|b]", 100), ["[a|b]"]);
     }
 }

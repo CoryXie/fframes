@@ -179,6 +179,10 @@ let paragraph: Svgr = frame
 Lines break at whitespace; Chinese and Japanese also break between characters, with closing
 punctuation kept off the start of a line. Use a font that has the characters.
 
+For readings above the text (furigana, pinyin) set `ruby: Some(0.5)`, the size of the reading
+relative to the font, and write them inline: `[雨宿|あまやど]りをする`. No spaces inside the
+brackets. Lines get higher by the reading, and `y` stays the baseline of the first line of text.
+
 The helpers take `&mut frame` and return `None` when the font is not loaded; use the same
 family, size and weight in the `<text>` attributes. `text-anchor="middle"` centers on `x`.
 

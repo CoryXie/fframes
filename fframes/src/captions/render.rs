@@ -1,5 +1,5 @@
-use super::{CaptionError, CaptionMetadata, CaptionTrack, WordState};
-use crate::{FFramesContext, FontQuery, Frame, Svgr, cjk_break, diagnostics, svgr};
+use super::{CaptionCue, CaptionError, CaptionMetadata, CaptionTrack, WordState};
+use crate::{FFramesContext, FontQuery, Frame, RubyRun, Svgr, cjk_break, diagnostics, ruby, svgr};
 use parking_lot::Mutex;
 use std::{
     cell::Cell,
@@ -59,7 +59,11 @@ pub enum CaptionClock {
 /// Per-word information for custom drawing. `rect` is an advance box, not glyph ink bounds.
 #[derive(Debug, Clone)]
 pub struct CaptionWordView<'a> {
+    /// The text as written, including the markup of readings when [`Captions::ruby`] is on.
     pub text: &'a str,
+    /// The text split into bases with their readings, placed relative to `rect`. Empty
+    /// unless [`Captions::ruby`] is on.
+    pub runs: Arc<[RubyRun]>,
     /// Application-owned JSON metadata on the original timed word. Untimed
     /// phrase tokens expose an empty map, without inventing per-word metadata.
     pub metadata: &'a CaptionMetadata,
@@ -178,12 +182,22 @@ impl<'a> CaptionWordScope<'a, '_> {
 struct PreparedWord {
     token: PreparedToken,
     rect: CaptionRect,
+    runs: Arc<[RubyRun]>,
 }
 
 #[derive(Debug)]
 enum PreparedToken {
     Word(usize),
     Text(Range<usize>),
+}
+
+impl PreparedToken {
+    fn text<'a>(&self, cue: &'a CaptionCue) -> &'a str {
+        match self {
+            Self::Word(index) => &cue.words[*index].text,
+            Self::Text(range) => &cue.text[range.clone()],
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -227,6 +241,7 @@ pub struct Captions {
     background: Option<(String, f64)>,
     underline: Option<(String, f64)>,
     line_height: f64,
+    ruby: Option<f32>,
     layout: Mutex<Option<PreparedTrack>>,
     id: usize,
 }
@@ -262,6 +277,7 @@ impl Captions {
             background: None,
             underline: None,
             line_height: 1.25,
+            ruby: None,
             layout: Mutex::new(None),
             id: NEXT_COMPONENT.fetch_add(1, Ordering::Relaxed),
         }
@@ -306,6 +322,14 @@ impl Captions {
         self.layout.get_mut().take();
         self
     }
+    /// Show readings above the text (furigana, pinyin), `scale` times the font size, usually
+    /// `0.5`. Write them inline in the text of cues and words: `[雨宿|あまやど]り`. Every
+    /// line gets higher by the reading. Without this call the brackets are ordinary text.
+    pub fn ruby(mut self, scale: f32) -> Self {
+        self.ruby = Some(scale);
+        self.layout.get_mut().take();
+        self
+    }
     pub fn mode(mut self, mode: CaptionMode) -> Self {
         self.mode = mode;
         self.layout.get_mut().take();
@@ -343,6 +367,22 @@ impl Captions {
         self
     }
 
+    fn reading_size(&self) -> Option<usize> {
+        self.ruby
+            .map(|scale| ruby::reading_size(self.font_size, scale))
+    }
+
+    /// Space for the readings above the text of a line.
+    fn reading_height(&self) -> f64 {
+        self.reading_size()
+            .map_or(0.0, |size| f64::from(ruby::reading_height(size)))
+    }
+
+    /// Height of a line of text, with its readings.
+    fn line_box(&self) -> f64 {
+        self.font_size as f64 * self.line_height + self.reading_height()
+    }
+
     fn font_query(&self) -> FontQuery<'_> {
         FontQuery {
             family: &self.font,
@@ -362,6 +402,15 @@ impl Captions {
             return Err(CaptionError::invalid(
                 "layout.font",
                 "font size must be positive and line_height must be finite and >= 1",
+            ));
+        }
+        if self
+            .ruby
+            .is_some_and(|scale| !scale.is_finite() || scale <= 0.0)
+        {
+            return Err(CaptionError::invalid(
+                "layout.ruby",
+                "scale must be finite and positive",
             ));
         }
         let mut inset: f64 = 0.0;
@@ -413,7 +462,8 @@ impl Captions {
             },
         )?;
         let space = font.text_width(" ") as f64;
-        let line_height = self.font_size as f64 * self.line_height;
+        let line_height = self.line_box();
+        let font = ruby::RubyFont::new(&font, self.reading_size());
         let mut cues = Vec::with_capacity(track.cues().len());
         for (cue_index, cue) in track.cues().iter().enumerate() {
             let tokens: Vec<(&str, PreparedToken, bool, bool)> = if cue.words.is_empty() {
@@ -421,8 +471,9 @@ impl Captions {
                     .lines()
                     .enumerate()
                     .flat_map(|(line_index, line)| {
-                        cjk_break::pieces(line).enumerate().map(
-                            move |(index, (text, space_before))| {
+                        cjk_break::pieces(line, self.ruby.is_some())
+                            .enumerate()
+                            .map(move |(index, (text, space_before))| {
                                 let start = text.as_ptr() as usize - cue.text.as_ptr() as usize;
                                 (
                                     text,
@@ -430,8 +481,7 @@ impl Captions {
                                     space_before,
                                     line_index > 0 && index == 0,
                                 )
-                            },
-                        )
+                            })
                     })
                     .collect()
             } else {
@@ -452,20 +502,20 @@ impl Captions {
             // punctuation after it, if the pair fits on a line at all.
             let needed: Vec<f64> = (0..tokens.len())
                 .map(|first| {
-                    let own = font.text_width(tokens[first].0) as f64;
+                    let own = font.width(tokens[first].0) as f64;
                     let total = tokens[first..]
                         .windows(2)
                         .take_while(|pair| {
                             !pair[1].2 && !pair[1].3 && cjk_break::is_glued(pair[0].0, pair[1].0)
                         })
-                        .fold(own, |total, pair| total + font.text_width(pair[1].0) as f64);
+                        .fold(own, |total, pair| total + font.width(pair[1].0) as f64);
                     if total <= inner.width { total } else { own }
                 })
                 .collect();
             let mut lines: Vec<(Vec<PreparedWord>, f64)> = vec![(Vec::new(), 0.0)];
             for (index, (text, token, space_before, break_before)) in tokens.into_iter().enumerate()
             {
-                let width = font.text_width(text) as f64;
+                let width = font.width(text) as f64;
                 if width > inner.width {
                     return Err(CaptionError::invalid(
                         format!("cues[{cue_index}].layout"),
@@ -489,6 +539,7 @@ impl Captions {
                         vec![PreparedWord {
                             token,
                             rect: CaptionRect::new(0.0, 0.0, width, line_height),
+                            runs: Arc::default(),
                         }],
                         width,
                     ));
@@ -499,6 +550,7 @@ impl Captions {
                             Some(PreparedWord {
                                 token: PreparedToken::Text(previous),
                                 rect,
+                                ..
                             }),
                             PreparedToken::Text(next),
                         ) if !space_before => {
@@ -513,6 +565,7 @@ impl Captions {
                                 width,
                                 line_height,
                             ),
+                            runs: Arc::default(),
                         }),
                     }
                     *line_width += separator + width;
@@ -530,11 +583,13 @@ impl Captions {
                     "wrapped phrase exceeds caption height; enlarge the area or reduce font size",
                 ));
             }
+            let font = &font;
             let words = lines
                 .into_iter()
                 .enumerate()
                 .flat_map(|(line_index, (words, width))| {
                     words.into_iter().map(move |mut word| {
+                        word.runs = font.lay_out(word.token.text(cue)).into();
                         word.rect.x += (inner.width - width) / 2.0;
                         word.rect.y = line_index as f64 * line_height;
                         word
@@ -581,7 +636,7 @@ impl Captions {
             .ok_or_else(|| CaptionError::invalid("layout", "layout preparation failed"))?;
         let height = |index: usize| {
             if self.mode == CaptionMode::Word && !track.cues()[index].words.is_empty() {
-                self.font_size as f64 * self.line_height
+                self.line_box()
             } else {
                 layout.cues[index].height
             }
@@ -600,9 +655,9 @@ impl Captions {
         for (cue_index, cue) in active {
             let single_word = self.mode == CaptionMode::Word && !cue.words.is_empty();
             for (token_index, word) in layout.cues[cue_index].words.iter().enumerate() {
-                let (text, word_index) = match &word.token {
-                    PreparedToken::Word(index) => (cue.words[*index].text.as_str(), Some(*index)),
-                    PreparedToken::Text(range) => (&cue.text[range.clone()], None),
+                let word_index = match word.token {
+                    PreparedToken::Word(index) => Some(index),
+                    PreparedToken::Text(_) => None,
                 };
                 let (state, progress) = word_index.map_or((WordState::Spoken, 1.0), |index| {
                     (
@@ -629,7 +684,8 @@ impl Captions {
                     )
                 };
                 views.push(CaptionWordView {
-                    text,
+                    text: word.token.text(cue),
+                    runs: word.runs.clone(),
                     metadata: word_index
                         .map_or(&EMPTY_METADATA, |index| &cue.words[index].metadata),
                     cue_metadata: &cue.metadata,
@@ -875,10 +931,33 @@ impl Captions {
         } else {
             ("none", 0.0)
         };
-        svgr!(<text x={word.rect.x} y={word.rect.y + self.font_size as f64}
-            font-family={self.font.as_str()} font-size={self.font_size} font-weight={self.font_weight}
+        let baseline = self.baseline(word);
+        let text = |x: f64, y: f64, size: usize, text: String| {
+            svgr!(<text x={x} y={y}
+            font-family={self.font.as_str()} font-size={size} font-weight={self.font_weight}
             fill={fill} stroke={stroke} stroke-width={width} stroke-linejoin="round" paint-order="stroke fill"
-            >{word.text}</text>)
+            >{text}</text>)
+        };
+        let Some(reading_size) = self.reading_size() else {
+            return text(word.rect.x, baseline, self.font_size, word.text.to_owned());
+        };
+        let rise = f64::from(ruby::reading_rise(self.font_size, reading_size));
+        word.runs
+            .iter()
+            .flat_map(|run| {
+                let x = word.rect.x + run.x as f64;
+                let base = text(x, baseline, self.font_size, run.text.clone());
+                let reading = run.reading.as_ref().map(|(reading, x)| {
+                    let x = word.rect.x + *x as f64;
+                    text(x, baseline - rise, reading_size, reading.clone())
+                });
+                std::iter::once(base).chain(reading)
+            })
+            .collect()
+    }
+
+    fn baseline(&self, word: &CaptionWordView<'_>) -> f64 {
+        word.rect.y + self.reading_height() + self.font_size as f64
     }
 
     fn draw_word<'a>(&'a self, word: &CaptionWordView<'a>, karaoke_id: String) -> Svgr<'a> {
@@ -917,10 +996,8 @@ impl Captions {
             && let Some((fill, width)) = &self.underline
             && *width > 0.0
         {
-            nodes.push(
-                svgr!(<rect x={word.rect.x} y={word.rect.y + self.font_size as f64 + 2.0}
-                width={word.rect.width} height={*width} fill={fill.as_str()} />),
-            );
+            nodes.push(svgr!(<rect x={word.rect.x} y={self.baseline(word) + 2.0}
+                width={word.rect.width} height={*width} fill={fill.as_str()} />));
         }
         nodes.into_iter().collect()
     }

@@ -41,6 +41,7 @@
 //! transcript, or the explicit `render_at`/`highlight_at_with` variants for mapped time.
 //! Legacy frame phrase/cue helpers retain inclusive cue ends. This new component
 //! and [`CaptionTrack::active_cues`] use half-open intervals.
+//! [`Captions::ruby`] shows readings above the text, written as `[雨宿|あまやど]り`.
 //! [`Captions::words_at`] exposes state, progress and
 //! advance boxes for custom SVG effects. Layout uses the existing native
 //! text measurements; it does not implement general bidirectional shaping.

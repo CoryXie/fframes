@@ -188,8 +188,7 @@ const TABLE: usize = 32;
 /// The part of the light that a GGX surface reflects, as `f0 · x + f90 · y`. Each facet
 /// reflects once, so the sum is below 1 for rough surfaces.
 pub(crate) fn albedo(alpha: f32, cos: f32) -> Vec2 {
-    static ALBEDO: OnceLock<Vec<Vec2>> = OnceLock::new();
-    let table = ALBEDO.get_or_init(albedo_table);
+    let table = albedos();
     let x = cos.clamp(0.0, 1.0).sqrt() * (TABLE - 1) as f32;
     let y = alpha.clamp(0.0, 1.0).sqrt() * (TABLE - 1) as f32;
     let (x0, y0) = ((x as usize).min(TABLE - 2), (y as usize).min(TABLE - 2));
@@ -197,6 +196,12 @@ pub(crate) fn albedo(alpha: f32, cos: f32) -> Vec2 {
     let at = |x: usize, y: usize| table[y * TABLE + x];
     let row = |y: usize| at(x0, y).lerp(at(x0 + 1, y), fx);
     row(y0).lerp(row(y0 + 1), fy)
+}
+
+/// The table that [`albedo`] interpolates.
+pub(crate) fn albedos() -> &'static [Vec2] {
+    static ALBEDO: OnceLock<Vec<Vec2>> = OnceLock::new();
+    ALBEDO.get_or_init(albedo_table)
 }
 
 /// [`albedo`] at the square roots of the cosine and of alpha, both `0..=1`.

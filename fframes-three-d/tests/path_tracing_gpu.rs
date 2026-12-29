@@ -1,0 +1,210 @@
+//! Compares the path tracer on the GPU with the one on the CPU. It needs the `gpu` feature,
+//! and skips on computers without ray tracing hardware.
+#![cfg(feature = "gpu")]
+#![allow(clippy::unreadable_literal)]
+
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+use fframes_three_d::*;
+
+#[allow(dead_code)]
+mod common;
+
+/// A texture with a color for each 1/8 of its width and height.
+fn checks(srgb: bool, color: impl Fn(u32, u32) -> [u8; 4]) -> Arc<Texture> {
+    let texels: Vec<u8> = (0..64).flat_map(|i| color(i % 8, i / 8)).collect();
+    Arc::new(Texture::from_rgba8(8, 8, &texels, srgb))
+}
+
+/// Every feature of the path tracer in one picture.
+fn everything() -> (Scene, Camera) {
+    let panorama = (0..64 * 32)
+        .map(|i| {
+            let (x, y) = (i % 64, i / 64);
+            let sun = if (20..23).contains(&x) && (6..8).contains(&y) {
+                60.0
+            } else {
+                0.0
+            };
+            vec3(0.2 + sun, 0.3 + sun, 0.5 + sun) * (1.5 - y as f32 / 32.0)
+        })
+        .collect();
+    let panorama = Arc::new(EnvironmentMap::from_linear(64, 32, panorama));
+    let mut scene = Scene::new()
+        .environment(Environment::map(panorama, 0.6).rotated(0.8))
+        .background(Background::Environment { blur: 0.3 });
+    let tiles = checks(true, |x, y| {
+        let c = if (x + y) % 2 == 0 { 230 } else { 60 };
+        [c, c, 200, 255]
+    });
+    let bumps = checks(false, |x, y| {
+        [128 + 60 * (x % 2) as u8, 128 - 50 * (y % 2) as u8, 220, 255]
+    });
+    let holes = checks(true, |x, y| {
+        [250, 120, 40, if (x ^ y) & 1 == 0 { 255 } else { 60 }]
+    });
+    let shine = checks(false, |x, y| {
+        [0, 60 + 20 * y as u8, if x < 4 { 255 } else { 0 }, 255]
+    });
+    let floor = Material::standard(Rgb::WHITE)
+        .roughness(0.6)
+        .map(tiles)
+        .normal_map(bumps);
+    scene.add(Node::mesh(Geometry::floor(8.0, 8.0), floor));
+    let mut worn = Material::metal(Rgb::linear(0.9, 0.8, 0.6), 1.0);
+    worn.metal_rough_map = Some(shine);
+    let mut screen = Material::standard(Rgb::BLACK).emissive(Rgb::WHITE, 3.0);
+    screen.emissive_map = Some(checks(true, |x, _| [30 * x as u8, 200, 90, 255]));
+    let balls = [
+        worn,
+        Material::standard(Rgb::hex(0xb01020))
+            .roughness(0.5)
+            .clearcoat(0.8),
+        Material::standard(Rgb::WHITE)
+            .map(holes)
+            .transparent()
+            .double_sided(),
+        screen,
+        Material::metal(Rgb::hex(0x6080c0), 0.3).flat(),
+        Material::unlit(Rgb::linear(0.6, 0.4, 0.1)),
+        Material::glow(Rgb::linear(0.2, 0.5, 0.9), 0.8),
+        Material::normals(),
+    ];
+    for (i, material) in balls.into_iter().enumerate() {
+        let (x, z) = ((i % 4) as f32 - 1.5, (i / 4) as f32 - 0.5);
+        let ball = Geometry::sphere(0.42, 24, 12);
+        scene.add(Node::mesh(ball, material).at(x, 0.45, z * 1.1));
+    }
+    let copies = Instances::new((0..5).map(|i| {
+        Mat4::from_translation(vec3(i as f32 * 0.5 - 1.0, 0.15, 1.3)) * Mat4::from_rotation_y(0.3)
+    }))
+    .colors((0..5).map(|i| Rgb::linear(0.2 * i as f32, 0.5, 0.3)));
+    let cube = Geometry::cuboid(0.25, 0.3, 0.25);
+    scene.add(Node::instanced(
+        cube,
+        Material::standard(Rgb::WHITE),
+        copies,
+    ));
+    let ghost = Node::mesh(
+        Geometry::cuboid(3.0, 0.1, 0.1),
+        Material::standard(0x80ff80),
+    );
+    scene.add(ghost.at(0.0, 1.3, 0.0).shadows(false, false));
+    let sun = Light::sun(Rgb::linear(1.0, 0.9, 0.7), 2.0, vec3(1.0, 2.0, 1.0));
+    scene.add(Node::light(sun.softness(0.1)));
+    let spot = Light::spot(Rgb::linear(0.4, 1.0, 0.5), 9.0, 0.5, 0.4).softness(0.1);
+    scene.add(Node::light(spot).at(-1.5, 2.5, 0.8).rotate_x(0.2));
+    let mut bulb = Light::point(Rgb::linear(1.0, 0.3, 0.3), 3.0, 4.0);
+    if let Light::Point(light) = &mut bulb {
+        light.decay = 1.5;
+    }
+    scene.add(Node::light(bulb).at(1.8, 1.0, 1.4));
+    scene.add(Node::light(Light::hemisphere(0x90b0ff, 0x604020, 0.7)));
+    let mut camera = Camera::perspective(38.0)
+        .at(0.8, 1.9, 4.6)
+        .look_at(vec3(0.0, 0.35, 0.2))
+        .roll(0.05)
+        .focus_on(vec3(0.0, 0.4, 0.5), 9.0);
+    camera.shift = vec2(0.05, -0.08);
+    (scene, camera)
+}
+
+/// A room that the camera looks into through the culled side of its wall.
+fn culled() -> (Scene, Camera) {
+    let mut scene = Scene::new();
+    let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
+    scene.add(Node::mesh(Geometry::cuboid(3.0, 2.0, 3.0), inside));
+    let lamp = Material::standard(Rgb::BLACK).emissive(Rgb::WHITE, 20.0);
+    scene.add(Node::mesh(Geometry::sphere(0.15, 16, 8), lamp).at(0.4, 0.5, 0.0));
+    scene.add(Node::mesh(
+        Geometry::sphere(0.4, 24, 12),
+        Material::metal(0xffffff, 0.2),
+    ));
+    (scene, Camera::perspective(40.0).at(0.0, 0.0, 5.0))
+}
+
+fn orthographic() -> (Scene, Camera) {
+    let (scene, _) = everything();
+    let camera = Camera::orthographic(3.0)
+        .at(2.0, 2.0, 4.0)
+        .look_at(vec3(0.0, 0.3, 0.0));
+    (scene, camera)
+}
+
+fn means(image: &LinearPixels) -> Vec<Vec3> {
+    let (w, h) = (image.width as usize, image.height as usize);
+    let mut sums = vec![Vec3::ZERO; w / 8 * (h / 8)];
+    for (i, [r, g, b, _]) in image.rgba.iter().enumerate() {
+        sums[(i / w) / 8 * (w / 8) + (i % w) / 8] += vec3(*r, *g, *b) / 64.0;
+    }
+    sums
+}
+
+#[track_caller]
+fn assert_same(name: &str, (scene, camera): (Scene, Camera), limit: f32) {
+    let settings = PathTracing::samples(if cfg!(debug_assertions) { 24 } else { 256 });
+    let renderer = Renderer::new(192, 128).path_traced(settings);
+    if !renderer.uses_gpu() {
+        eprintln!("no GPU with ray tracing, skipped");
+        return;
+    }
+    let [gpu, cpu] = [renderer.clone().gpu(), renderer.cpu()];
+    let start = std::time::Instant::now();
+    let a = gpu.render_linear(&scene, &camera);
+    let first = start.elapsed();
+    let b = cpu.render_linear(&scene, &camera);
+    common::save(
+        &format!("tracer_{name}_gpu"),
+        &gpu.render_pixels(&scene, &camera),
+    );
+    common::save(
+        &format!("tracer_{name}_cpu"),
+        &cpu.render_pixels(&scene, &camera),
+    );
+    let alpha = |image: &LinearPixels| image.rgba.iter().map(|p| p[3]).sum::<f32>();
+    assert!(
+        (alpha(&a) - alpha(&b)).abs() < 1.0 + 0.001 * alpha(&b),
+        "{name}"
+    );
+    let (a, b) = (means(&a), means(&b));
+    let sum = |v: &[Vec3]| v.iter().sum::<Vec3>();
+    let whole = ((sum(&a) - sum(&b)) / sum(&b)).abs().max_element();
+    let mut each: Vec<f32> = (a.iter().zip(&b))
+        .map(|(a, b)| (*a - *b).abs().element_sum() / (b.element_sum() + 0.01))
+        .collect();
+    each.sort_by(f32::total_cmp);
+    let most = each[each.len() * 95 / 100];
+    eprintln!("{name}: whole {whole:.5}, 95 % of the blocks {most:.5}, {first:?}");
+    assert!(whole < 0.005 && most < limit, "{name}: {whole} {most}");
+}
+
+#[test]
+fn every_feature_is_the_same_on_the_gpu() {
+    assert_same("everything", everything(), 0.005);
+    assert_same("orthographic", orthographic(), 0.005);
+    // Light goes from wall to wall here. Rounding soon sends it elsewhere, so the grain of the
+    // two pictures differs.
+    let limit = if cfg!(debug_assertions) { 0.2 } else { 0.05 };
+    assert_same("culled", culled(), limit);
+}
+
+#[test]
+fn an_empty_scene_is_transparent_on_the_gpu() {
+    let renderer = Renderer::new(8, 8).path_traced(PathTracing::samples(1));
+    let image = renderer.render_pixels(&Scene::new(), &Camera::default());
+    assert!(image.rgba.iter().all(|&v| v == 0));
+}
+
+#[test]
+fn a_white_ball_vanishes_in_a_white_sky_on_the_gpu() {
+    let mut scene = Scene::new();
+    let ball = Material::metal(Rgb::WHITE, 0.6);
+    scene.add(Node::mesh(Geometry::sphere(1.0, 96, 48), ball));
+    scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
+    let image = Renderer::new(32, 32)
+        .path_traced(PathTracing::samples(1024))
+        .render_linear(&scene, &Camera::perspective(12.0));
+    let mean = image.rgba.iter().map(|p| p[0]).sum::<f32>() / 1024.0;
+    assert!((mean - 1.0).abs() < 0.005, "{mean}");
+}

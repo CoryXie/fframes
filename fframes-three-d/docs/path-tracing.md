@@ -107,7 +107,7 @@ Each one ends with its tests green and a picture to look at.
 | --- | --- | --- | --- |
 | M0 | Reference harness: scene export, Cycles script, block metric | Cycles against itself with other seeds passes G1 | Done: 0.02 % and 0.9 % |
 | M1 | CPU tracer: BVH, diffuse, metal, plastic, coat, sun, lamps, emissive meshes, environment, textures, opacity | Math and closed form tests, G1 on 4 scenes | Done, see below |
-| M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | |
+| M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | Works. Equal to the CPU; 0.7 to 3.0 s. Instances are still copied, and nothing is cached between frames |
 | M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | |
 | M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | |
 | M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | |
@@ -126,6 +126,26 @@ Each one ends with its tests green and a picture to look at.
 | sunlight (sun and sky) | 0.06 % | 0.5 % |
 | bulbs (roughness 0.2 to 1) | 0.63 % | 1.4 % |
 
+With `--features gpu` the same scenes run on the GPU: 0.19 %, 0.19 %, 0.05 % and 0.63 % for the
+mean, and 1.1 %, 1.9 %, 0.4 % and 1.3 % for the blocks. The CPU and the GPU take the same random
+numbers, and `tests/path_tracing_gpu.rs` finds a difference of 0.001 % between them.
+
+### Results of G2, before denoising
+
+1080p, 64 samples, M3 Pro, everything included that happens for a frame (`speed` in
+`tests/cycles.rs`, `tests/reference/race.py`). Grain is the relative error against 4096
+samples. It halves with four times the samples, which gives the last column.
+
+| Scene | fframes | Cycles | Grain of fframes | Grain of Cycles | Speed at the same grain |
+| --- | --- | --- | --- | --- | --- |
+| room | 2.98 s | 8.39 s | 0.235 | 0.206 | 2.2 times |
+| studio | 1.32 s | 4.61 s | 0.099 | 0.059 | 1.2 times |
+| sunlight | 0.73 s | 4.52 s | 0.047 | 0.048 | 6 times |
+| bulbs | 1.11 s | 3.60 s | 0.047 | 0.048 | 3.5 times |
+
+The studio misses the target of 2. Its softboxes are sampled with plain random numbers, where
+Cycles has a low discrepancy sequence. M3 starts there.
+
 M4 and M6 hold the most work and the most risk, hair above all.
 
 ## 7. Risks
@@ -134,6 +154,6 @@ M4 and M6 hold the most work and the most risk, hair above all.
 | --- | --- |
 | wgpu ray queries are experimental and may break | Versions are pinned, the CPU tracer checks them, and the shader keeps all ray calls in one function |
 | Long dispatches block the screen or time out | Samples are split over many short dispatches |
-| Textures: Metal through wgpu limits bindings | A texture array atlas; measured in M2 |
+| Textures: Metal through wgpu limits bindings | Solved: all images are in one storage buffer, filtered in the shader |
 | Denoised video flickers | Temporal filter with motion vectors, G3 as a gate |
 | The upstream project makes its own tracer public | The API is one method on `Renderer`; the back end can be swapped |

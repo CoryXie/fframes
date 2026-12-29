@@ -1,0 +1,35 @@
+"""The time and the grain of Cycles for the `speed` benchmark of tests/cycles.rs.
+
+    blender -b --factory-startup --python-exit-code 1 -P tests/reference/race.py -- DIR
+
+DIR is the directory of the `export` test, see cycles.py.
+"""
+
+import json
+import os
+import runpy
+import sys
+
+import numpy as np
+
+here = os.path.dirname(os.path.abspath(__file__))
+folder = sys.argv[sys.argv.index("--") + 1]
+# The functions of cycles.py, without its scenes.
+sys.argv[sys.argv.index("--") + 1 :] = [here]
+cycles = runpy.run_path(os.path.join(here, "cycles.py"))
+render, load = cycles["render"], cycles["load"]
+render.__globals__["folder"] = folder
+
+for name in ("room", "studio", "sunlight", "bulbs"):
+    with open(os.path.join(folder, name + ".json")) as f:
+        spec = json.load(f)
+    spec.update(width=1920, height=1080)
+    results = []
+    for samples, seed in ((1, 0), (64, 1), (4096, 2)):
+        spec["samples"] = samples
+        render.__globals__["seed"] = seed
+        results.append(render(load(spec), spec))
+    (image, seconds), (exact, _) = results[1:]
+    light = exact.mean(axis=2)
+    error = ((image - exact) ** 2).mean(axis=2) / (light**2 + 0.01)
+    print(f"RACE {name}: {seconds:.2f} s, grain {np.sqrt(np.minimum(error, 10).mean()):.4f}")

@@ -190,6 +190,10 @@ impl Renderer {
     /// Whether frames render on the GPU: [`Renderer::gpu`] is set and a GPU was found.
     pub fn uses_gpu(&self) -> bool {
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+        if self.path_tracing.is_some() {
+            return self.gpu && crate::trace::gpu::is_available();
+        }
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         return self.gpu && crate::gpu::gpu().is_some();
         #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
         return false;
@@ -250,7 +254,8 @@ impl Renderer {
         self.pixels(&[(scene, camera)])
     }
 
-    /// Renders the light of a frame before exposure, bloom and tone mapping, on the CPU.
+    /// Renders the light of a frame before exposure, bloom and tone mapping. Only
+    /// path tracing uses the GPU for it.
     pub fn render_linear(&self, scene: &Scene, camera: &Camera) -> LinearPixels {
         LinearPixels {
             width: self.width,
@@ -355,7 +360,7 @@ impl Renderer {
     fn render_hdr(&self, scene: &Scene, camera: &Camera, moment: u32) -> Vec<Vec4> {
         let (width, height) = (self.width as usize, self.height as usize);
         if let Some(settings) = &self.path_tracing {
-            return crate::trace::render(scene, camera, width, height, settings, moment);
+            return crate::trace::render(scene, camera, width, height, settings, moment, self.gpu);
         }
         let (mut world, lights) = prepare::build_world(scene);
         let shadows: Vec<Option<ShadowMap>> = lights

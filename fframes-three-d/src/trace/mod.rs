@@ -6,6 +6,8 @@
 
 mod bsdf;
 mod bvh;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub(crate) mod gpu;
 mod sampler;
 mod sky;
 
@@ -33,7 +35,10 @@ use sky::Sky;
 ///
 /// Not supported yet: fog, particles, [`Material::shadow_catcher`](crate::Material::shadow_catcher)
 /// (it is invisible), the `Reflector` (reflections need none) and `ao_map` (corners darken by
-/// themselves). Everything renders on the CPU.
+/// themselves).
+///
+/// With the `wgpu` feature of fframes it uses the ray tracing hardware of the GPU, and the CPU
+/// where there is none. Both make the same picture, the CPU about a hundred times slower.
 ///
 /// ```rust,ignore
 /// let draft = Renderer::new(1920, 1080);
@@ -82,11 +87,18 @@ pub(crate) fn render(
     height: usize,
     settings: &PathTracing,
     moment: u32,
+    gpu: bool,
 ) -> Vec<Vec4> {
-    let tracer = Tracer::new(scene, settings);
+    let seed = settings.seed ^ moment.wrapping_mul(0x9e37_79b9);
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    if gpu && let Some(pixels) = gpu::render(scene, camera, width, height, settings, seed) {
+        return pixels;
+    }
+    let _ = gpu;
+    let mut tracer = Tracer::without_bvh(scene, settings);
+    tracer.build_bvh();
     let lens = Lens::new(camera, width, height);
     let samples = settings.samples.max(1);
-    let seed = settings.seed ^ moment.wrapping_mul(0x9e37_79b9);
     let mut pixels = vec![Vec4::ZERO; width * height];
     pixels.par_iter_mut().enumerate().for_each(|(i, pixel)| {
         let position = Vec2::new((i % width) as f32, (i / width) as f32);
@@ -202,7 +214,8 @@ struct Point {
 }
 
 impl<'s> Tracer<'s> {
-    fn new(scene: &'s Scene, settings: &'s PathTracing) -> Self {
+    /// Everything except the structure that the CPU needs to find triangles.
+    fn without_bvh(scene: &'s Scene, settings: &'s PathTracing) -> Self {
         let (mut world, lights) = prepare::build_world(scene);
         let World { tris, draws, .. } = &mut world;
         tris.retain(|t| draws[t.draw as usize].material.shading != Shading::ShadowCatcher);
@@ -232,7 +245,7 @@ impl<'s> Tracer<'s> {
             }
         }
         Self {
-            bvh: Bvh::new(&corners),
+            bvh: Bvh::new(&[]),
             emitter_choice: Distribution::new(power),
             emitters,
             emitter_of,
@@ -242,6 +255,15 @@ impl<'s> Tracer<'s> {
             lights,
             settings,
         }
+    }
+
+    fn build_bvh(&mut self) {
+        let World { streams, tris, .. } = &self.world;
+        let corners: Vec<[Vec3; 3]> = tris
+            .iter()
+            .map(|t| t.v.map(|i| streams.pos[i as usize]))
+            .collect();
+        self.bvh = Bvh::new(&corners);
     }
 
     /// The premultiplied light and the coverage that a camera ray sees.

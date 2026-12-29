@@ -211,6 +211,14 @@ fn compare(name: &str) {
     } else {
         (1024, 0.05)
     };
+    let samples = if Renderer::new(1, 1)
+        .path_traced(PathTracing::default())
+        .uses_gpu()
+    {
+        8192
+    } else {
+        samples
+    };
     let settings = PathTracing {
         clamp: 0.0,
         ..PathTracing::samples(samples)
@@ -227,8 +235,9 @@ fn compare(name: &str) {
             .render_pixels(&scene, &camera),
     );
     let (whole, most) = errors(&blocks(&image), &reference(name));
+    let device = if renderer.uses_gpu() { "GPU" } else { "CPU" };
     eprintln!(
-        "{name}: mean {:.2} %, 95 % of the blocks {:.2} %, {seconds:.1?}",
+        "{name} on the {device}: mean {:.2} %, 95 % of the blocks {:.2} %, {seconds:.1?}",
         whole * 100.0,
         most * 100.0
     );
@@ -253,6 +262,41 @@ fn sunlight_matches_cycles() {
 #[test]
 fn bulbs_match_cycles() {
     compare("bulbs");
+}
+
+/// The time and the grain of 1080p pictures with 64 samples, against 4096 samples. It takes
+/// about seven minutes.
+#[test]
+#[ignore = "a benchmark"]
+fn speed() {
+    for (name, build) in SCENES {
+        let (scene, camera) = build();
+        let render = |samples, seed| {
+            let settings = PathTracing {
+                clamp: 0.0,
+                seed,
+                ..PathTracing::samples(samples)
+            };
+            let start = std::time::Instant::now();
+            let image = Renderer::new(1920, 1080)
+                .path_traced(settings)
+                .render_linear(&scene, &camera);
+            (image, start.elapsed())
+        };
+        render(1, 0);
+        let (image, time) = render(64, 1);
+        let (exact, _) = render(4096, 2);
+        // As `tests/reference/race.py` for Cycles.
+        let error: f64 = (image.rgba.iter().zip(&exact.rgba))
+            .map(|(a, b)| {
+                let square = |i: usize| f64::from(a[i] - b[i]).powi(2);
+                let light = f64::from(b[0] + b[1] + b[2]) / 3.0;
+                ((square(0) + square(1) + square(2)) / 3.0 / (light * light + 0.01)).min(10.0)
+            })
+            .sum::<f64>()
+            / image.rgba.len() as f64;
+        println!("{name}: {time:.2?}, grain {:.4}", error.sqrt());
+    }
 }
 
 /// Writes the scenes for `tests/reference/cycles.py`.

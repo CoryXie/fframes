@@ -11,15 +11,15 @@ use crate::environment::rotate_y;
 use crate::render::prepare::Lights;
 use crate::{Environment, EnvironmentMap, Scene};
 
-const WIDTH: usize = 512;
-const HEIGHT: usize = WIDTH / 2;
+pub(crate) const WIDTH: usize = 512;
+pub(crate) const HEIGHT: usize = WIDTH / 2;
 
 /// The environment together with the ambient and hemisphere lights, which are a plain sky.
 pub(crate) struct Sky<'s> {
     environment: &'s Environment,
     baked: Option<Arc<EnvironmentMap>>,
     /// The ambient light at the horizon, and what the direction up adds to it.
-    ambient: (Vec3, Vec3),
+    pub ambient: (Vec3, Vec3),
     /// The power of each row of a grid over the panorama, and of the cells of each row.
     rows: Distribution,
     cells: Vec<Distribution>,
@@ -86,6 +86,53 @@ impl<'s> Sky<'s> {
             }
             (environment, _) => environment.radiance(dir, blur),
         }
+    }
+
+    /// The brightness of the panorama and its rotation around Y.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub fn placement(&self) -> (f32, f32) {
+        match self.environment {
+            Environment::None => (0.0, 0.0),
+            Environment::Studio(studio) => (studio.intensity, studio.rotation),
+            Environment::Map {
+                intensity,
+                rotation,
+                ..
+            } => (*intensity, *rotation),
+        }
+    }
+
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    fn map(&self) -> Option<&EnvironmentMap> {
+        match self.environment {
+            Environment::Map { map, .. } => Some(map),
+            _ => self.baked.as_deref(),
+        }
+    }
+
+    /// The width, the height and the texels of the panorama without its placement.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub fn panorama(&self) -> Option<(usize, usize, &[Vec3])> {
+        self.map()?.levels().next()
+    }
+
+    /// The panorama without its placement, out of focus.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub fn panorama_blurred(&self, dir: Vec3, blur: f32) -> Vec3 {
+        self.map().map_or(Vec3::ZERO, |map| map.sample(dir, blur))
+    }
+
+    /// The probability and the running sum of the rows, then of the cells of each row.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub fn cell_table(&self) -> Vec<Vec2> {
+        if !self.is_sampled() {
+            return Vec::new();
+        }
+        let mut table = self.rows.table(HEIGHT);
+        for row in &self.cells {
+            table.extend(row.table(WIDTH));
+        }
+        table
     }
 
     /// Whether [`Sky::sample`] works. A plain sky has no bright parts to look for.

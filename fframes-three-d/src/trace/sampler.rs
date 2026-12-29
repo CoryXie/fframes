@@ -123,6 +123,15 @@ impl Distribution {
         self.cumulative.is_empty()
     }
 
+    /// The probability and the running sum of each index, zeros when all weights are 0.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub fn table(&self, len: usize) -> Vec<Vec2> {
+        let at = |v: &[f32], i: usize| v.get(i).copied().unwrap_or(0.0);
+        (0..len)
+            .map(|i| Vec2::new(at(&self.probabilities, i), at(&self.cumulative, i)))
+            .collect()
+    }
+
     /// The probability of `index`.
     pub fn probability(&self, index: usize) -> f32 {
         self.probabilities[index]

@@ -387,7 +387,7 @@ impl<'a> ResolvedFont<'a> {
         Self::from_face(face, query.size)
     }
 
-    fn from_face(face: Box<dyn FontFace<'a> + 'a>, size: usize) -> Option<Self> {
+    pub(crate) fn from_face(face: Box<dyn FontFace<'a> + 'a>, size: usize) -> Option<Self> {
         let variant = face.font_variant(size)?;
         Some(Self {
             face,
@@ -556,6 +556,13 @@ pub(crate) fn text_wrap_impl<
         .into_iter()
         .enumerate()
         .map(|(index, (words, line_width))| {
+            let text = words.join(" ");
+            // Next to each other, readings may take less room than the words did on their own.
+            let line_width = if reading_size.is_some() {
+                measured.width(&text)
+            } else {
+                line_width
+            };
             let dx = match align {
                 TextAlign::Left => 0,
                 TextAlign::Center => width.saturating_sub(line_width) / 2,
@@ -563,7 +570,7 @@ pub(crate) fn text_wrap_impl<
             };
 
             WrappedTextLine {
-                runs: measured.lay_out(&words.join(" ")),
+                runs: measured.lay_out(&text),
                 words,
                 width: line_width,
                 dx,
@@ -824,15 +831,16 @@ mod tests {
             reading: reading.map(|(text, x)| (text.into(), x)),
         };
 
-        // Every glyph is 10 px wide: the reading (40) is wider than its base (20).
+        // Every glyph is 10 px wide: the reading (40) is wider than its base (20)
+        // and hangs 7 px over the plain text before it.
         assert_eq!(
             text.lines[0].runs,
             [
                 run("駅で", 0, None),
-                run("雨宿", 30, Some(("あまやど", 20))),
+                run("雨宿", 23, Some(("あまやど", 13))),
             ]
         );
-        assert_eq!(text.lines[0].width, 60);
+        assert_eq!(text.lines[0].width, 53);
         assert_eq!(text.lines[1].runs, [run("り", 0, None)]);
         // One em for the text and 1.1 times the reading size above it.
         assert_eq!(text.lines[1].dy, 31);

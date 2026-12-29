@@ -367,8 +367,8 @@ fn readings_make_lines_higher_and_are_placed_over_their_base() {
     let (mut frame, ctx) = (Frame::new(0, 0, 10), context(Some(&fonts), None));
     let words = component.words_at(0.6, &mut frame, &ctx).unwrap();
 
-    // 40 px for the reading and 10 for り, next to 20 px of plain text.
-    assert_eq!([words[0].rect.width, words[1].rect.width], [20.0, 50.0]);
+    // 40 px for the reading, which hangs 4 px over the 10 px of り.
+    assert_eq!([words[0].rect.width, words[1].rect.width], [20.0, 46.0]);
     assert_eq!(words[1].rect.x, words[0].rect.x + 20.0);
     assert_eq!(words[1].runs[0].text, "雨宿");
     assert_eq!(words[1].runs[0].x, 10);

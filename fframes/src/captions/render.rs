@@ -472,6 +472,7 @@ impl Captions {
                     .enumerate()
                     .flat_map(|(line_index, line)| {
                         cjk_break::pieces(line, self.ruby.is_some())
+                            .into_iter()
                             .enumerate()
                             .map(move |(index, (text, space_before))| {
                                 let start = text.as_ptr() as usize - cue.text.as_ptr() as usize;
@@ -569,6 +570,19 @@ impl Captions {
                         }),
                     }
                     *line_width += separator + width;
+                }
+            }
+            if self.ruby.is_some() {
+                for (words, line_width) in &mut lines {
+                    // Pieces joined into one token can take less room than on their own.
+                    let mut saved = 0.0;
+                    for word in words {
+                        let width = font.width(word.token.text(cue)) as f64;
+                        word.rect.x -= saved;
+                        saved += word.rect.width - width;
+                        word.rect.width = width;
+                    }
+                    *line_width -= saved;
                 }
             }
             let height = lines.len() as f64 * line_height;

@@ -1,4 +1,5 @@
-//! Readings above the text (furigana, pinyin), written inline as `[雨宿|あまやど]り`.
+//! Readings above the text (furigana, pinyin), written inline as `[雨宿|あまやど]り`. A
+//! reading wider than its base hangs over neighbouring text that has no reading itself.
 
 use crate::text::ResolvedFont;
 
@@ -18,9 +19,7 @@ pub(crate) fn markup(text: &str) -> Option<(&str, &str, usize)> {
     let inside = text.strip_prefix('[')?;
     let inside = &inside[..inside.find(']')?];
     let (base, reading) = inside.split_once('|')?;
-    let valid = |part: &str| {
-        !part.is_empty() && !part.contains(|c: char| matches!(c, '[' | '|') || c.is_whitespace())
-    };
+    let valid = |part: &str| !part.trim().is_empty() && !part.contains(['[', '|', '\n']);
     (valid(base) && valid(reading)).then_some((base, reading, inside.len() + 2))
 }
 
@@ -60,42 +59,45 @@ impl<'f, 'a> RubyFont<'f, 'a> {
 
     pub(crate) fn width(&self, text: &str) -> usize {
         match self.reading_size {
-            Some(size) if text.contains('[') => runs(text)
-                .into_iter()
-                .map(|(base, reading)| self.run_widths(base, reading, size).0)
-                .sum(),
+            Some(size) if text.contains('[') => self.place(text, size).1,
             _ => self.font.text_width(text),
         }
     }
 
     /// The runs of `text` from left to right, or none without a reading size.
     pub(crate) fn lay_out(&self, text: &str) -> Vec<RubyRun> {
-        let Some(size) = self.reading_size else {
-            return Vec::new();
-        };
-        let mut left = 0;
-        runs(text)
-            .into_iter()
-            .map(|(base, reading)| {
-                let (width, base_width, reading_width) = self.run_widths(base, reading, size);
-                let run = RubyRun {
-                    text: base.to_owned(),
-                    x: left + (width - base_width) / 2,
-                    reading: reading
-                        .map(|reading| (reading.to_owned(), left + (width - reading_width) / 2)),
-                };
-                left += width;
-                run
-            })
-            .collect()
+        self.reading_size
+            .map_or_else(Vec::new, |size| self.place(text, size).0)
     }
 
-    /// Width of the run, its base and its reading. The wider one sets the width of the run,
-    /// so neighbouring readings never touch.
-    fn run_widths(&self, base: &str, reading: Option<&str>, size: usize) -> (usize, usize, usize) {
-        let base = self.font.text_width(base);
-        let reading = reading.map_or(0, |reading| self.font.text_width_at(reading, size));
-        (base.max(reading), base, reading)
+    /// Places the runs of `text` and returns the width of all of them together.
+    fn place(&self, text: &str, size: usize) -> (Vec<RubyRun>, usize) {
+        let runs = runs(text);
+        // How far a reading may hang over the plain text at `index`: by one character of the
+        // reading (JIS X 4051). Readings on both sides of the text stay half of one apart.
+        let room = |index: Option<usize>| match index.and_then(|index| runs.get(index)) {
+            Some((text, None)) => size.min(self.font.text_width(text).saturating_sub(size / 2) / 2),
+            _ => 0,
+        };
+        let mut left = 0;
+        let mut placed = Vec::with_capacity(runs.len());
+        for (index, &(base, reading)) in runs.iter().enumerate() {
+            let base_width = self.font.text_width(base);
+            let reading_width = reading.map_or(0, |text| self.font.text_width_at(text, size));
+            let excess = reading_width.saturating_sub(base_width);
+            let before = room(index.checked_sub(1)).min(excess / 2);
+            let after = room(Some(index + 1)).min(excess - excess / 2);
+
+            let start = left - before;
+            let width = base_width.max(reading_width);
+            placed.push(RubyRun {
+                text: base.to_owned(),
+                x: start + excess / 2,
+                reading: reading.map(|text| (text.to_owned(), start + (width - reading_width) / 2)),
+            });
+            left = start + width - after;
+        }
+        (placed, left)
     }
 }
 
@@ -128,16 +130,51 @@ mod tests {
 
     #[test]
     fn incomplete_markup_stays_text() {
-        for text in [
-            "[雨宿]",
-            "[雨宿|]",
-            "[|あめ]",
-            "[雨|あめ",
-            "a[0] | b",
-            "[a b|c]",
-        ] {
+        for text in ["[雨宿]", "[雨宿|]", "[|あめ]", "[雨|あめ", "a[0] | b"] {
             assert_eq!(runs(text), [(text, None)], "{text}");
         }
         assert_eq!(runs("[[雨|あめ]"), [("[", None), ("雨", Some("あめ"))]);
+        assert_eq!(runs("[躲雨|duǒ yǔ]"), [("躲雨", Some("duǒ yǔ"))]);
+    }
+
+    /// Glyphs as wide as the font size, like kanji and kana.
+    #[derive(Debug)]
+    struct Square;
+
+    impl crate::FontFace<'_> for Square {
+        fn is_monospaced(&self) -> Option<bool> {
+            Some(false)
+        }
+
+        fn resolve_char_width(&self, size: usize, _: char) -> Option<usize> {
+            Some(size)
+        }
+    }
+
+    #[test]
+    fn a_wide_reading_hangs_over_plain_text_but_not_over_other_readings() {
+        let font = ResolvedFont::from_face(Box::new(Square), 20).unwrap();
+        let font = RubyFont::new(&font, Some(10));
+        let places = |text| {
+            font.lay_out(text)
+                .iter()
+                .map(|run| (run.x, run.reading.as_ref().map(|reading| reading.1)))
+                .collect::<Vec<_>>()
+        };
+
+        // 志 is 20 wide and its reading 50: 7 of the 15 on each side go over the kana.
+        assert_eq!(
+            places("の[志|こころざし]も"),
+            [(0, None), (28, Some(13)), (56, None)]
+        );
+        assert_eq!(font.width("の[志|こころざし]も"), 76);
+        // Alone, or next to another reading, it keeps its full width.
+        assert_eq!(font.width("[志|こころざし]"), 50);
+        assert_eq!(font.width("[志|こころざし][志|こころざし]"), 100);
+        // Readings on both sides of one kana leave each other room.
+        assert_eq!(
+            places("[志|こころざし]の[志|こころざし]"),
+            [(15, Some(0)), (43, None), (71, Some(56))]
+        );
     }
 }

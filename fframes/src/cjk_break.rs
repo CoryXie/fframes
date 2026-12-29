@@ -5,27 +5,36 @@
 /// Splits one line of text (without `\n`) into the pieces a new line may start with. The
 /// flag tells whether whitespace precedes the piece. With `ruby`, a base and its reading
 /// (see [`crate::ruby`]) stay one piece, which breaks like its base.
-pub(crate) fn pieces(line: &str, ruby: bool) -> impl Iterator<Item = (&str, bool)> {
-    line.split_whitespace().flat_map(move |chunk| {
-        let mut start = 0;
-        let mut previous = None;
-        let mut parts = Vec::new();
-        let mut at = 0;
-        while let Some(character) = chunk[at..].chars().next() {
-            let markup = ruby.then(|| crate::ruby::markup(&chunk[at..])).flatten();
-            let (base, length) =
-                markup.map_or(("", character.len_utf8()), |found| (found.0, found.2));
-            let next = base.chars().next().unwrap_or(character);
-            if previous.is_some_and(|previous| can_break(previous, next)) {
-                parts.push((&chunk[start..at], start == 0));
+pub(crate) fn pieces(line: &str, ruby: bool) -> Vec<(&str, bool)> {
+    let mut parts = Vec::new();
+    let mut space_before = true;
+    let mut start = 0;
+    let mut previous = None;
+    let mut at = 0;
+    while let Some(character) = line[at..].chars().next() {
+        let markup = ruby.then(|| crate::ruby::markup(&line[at..])).flatten();
+        let (base, length) = markup.map_or(("", character.len_utf8()), |found| (found.0, found.2));
+        let is_space = markup.is_none() && character.is_whitespace();
+        let next = base.chars().next().unwrap_or(character);
+        if previous.is_some_and(|previous| is_space || can_break(previous, next)) {
+            parts.push((&line[start..at], space_before));
+            space_before = false;
+            previous = None;
+        }
+        if is_space {
+            space_before = true;
+        } else {
+            if previous.is_none() {
                 start = at;
             }
             previous = Some(base.chars().next_back().unwrap_or(character));
-            at += length;
         }
-        parts.push((&chunk[start..], start == 0));
-        parts
-    })
+        at += length;
+    }
+    if previous.is_some() {
+        parts.push((&line[start..], space_before));
+    }
+    parts
 }
 
 /// Must `next` stay on the line of `previous`, written without a space between them? For
@@ -141,6 +150,7 @@ mod tests {
         );
         assert_eq!(split("「[雨宿|あまやど]り」"), "「[雨宿|あまやど]|り」");
         assert_eq!(split("use [API|x]s"), "use [API|x]s");
+        assert_eq!(split("去 [躲雨|duǒ yǔ]。"), "去 [躲雨|duǒ yǔ]。");
     }
 
     #[test]
@@ -151,11 +161,19 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_around_and_between_words_is_dropped() {
+        assert_eq!(split("  a \t b　雨  "), "a b 雨");
+        assert_eq!(split("  "), "");
+        assert_eq!(split(""), "");
+    }
+
+    #[test]
     fn pieces_join_back_into_the_text() {
         let text = "第3课：「雨宿り」(あまやどり)，意思是“躲雨”。";
         assert_eq!(
             pieces(text, false)
-                .map(|(text, _)| text)
+                .iter()
+                .map(|part| part.0)
                 .collect::<String>(),
             text
         );

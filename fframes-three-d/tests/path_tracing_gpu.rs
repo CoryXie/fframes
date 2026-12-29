@@ -186,6 +186,17 @@ fn pool() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Fur and a feather in the light of everything that shines.
+fn hairy() -> (Scene, Camera) {
+    let (mut scene, camera) = everything();
+    let ball = Geometry::sphere(0.4, 24, 12);
+    let fur = ball.fur(&Fur::new(1500, 0.3, 0.006));
+    scene.add(Node::mesh(fur, Material::hair(0xb07040, 0.3)).at(-0.8, 1.2, 1.2));
+    let feather = Geometry::feather(1.4, 0.5, 60, 1);
+    scene.add(Node::mesh(feather, Material::hair(0xf0f0ff, 0.5)).at(0.8, 0.8, 1.4));
+    (scene, camera)
+}
+
 fn culled() -> (Scene, Camera) {
     let mut scene = Scene::new();
     let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
@@ -261,6 +272,7 @@ fn assert_same(name: &str, (scene, camera): (Scene, Camera), limit: f32) {
 fn every_feature_is_the_same_on_the_gpu() {
     assert_same("everything", everything(), 0.005);
     assert_same("effects", effects(), 0.005);
+    assert_same("hairy", hairy(), 0.01);
     assert_same("pool", pool(), 0.01);
     assert_same("dusty", dusty(), 0.005);
     assert_same("orthographic", orthographic(), 0.005);

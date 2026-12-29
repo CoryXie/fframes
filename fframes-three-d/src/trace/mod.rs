@@ -13,6 +13,7 @@ mod denoise;
 pub(crate) mod film;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) mod gpu;
+mod hair;
 mod haze;
 mod lamp;
 mod sampler;
@@ -31,6 +32,7 @@ use crate::{Air, Blending, Camera, Fog, Scene, Shading, Side};
 use bsdf::{Bsdf, fresnel};
 use bvh::{Bvh, Hit, Ray};
 use caustics::{Casters, Medium, Photons};
+use hair::Hair;
 use haze::Haze;
 use lamp::View;
 pub(crate) use sampler::hash;
@@ -480,6 +482,26 @@ struct Point {
     uv: Vec2,
     color: Vec4,
     draw: usize,
+    /// The direction of a hair, and how thick it is. `None` for other surfaces.
+    strand: Option<(Vec3, f32)>,
+}
+
+impl Point {
+    /// Where light goes on from here. Light that goes through a hair starts behind it.
+    fn leave(&self, face: Vec3, direction: Vec3) -> Vec3 {
+        match self.strand {
+            Some((along, width)) if direction.dot(face) < 0.0 => {
+                let cos = along.dot(direction);
+                let across = (1.0 - cos * cos).max(0.01).sqrt();
+                offset(
+                    self.position + direction * (width / across),
+                    face,
+                    direction,
+                )
+            }
+            _ => offset(self.position, face, direction),
+        }
+    }
 }
 
 impl<'s> Tracer<'s> {
@@ -689,6 +711,7 @@ impl<'s> Tracer<'s> {
                     uv: Vec2::ZERO,
                     color: Vec4::ONE,
                     draw: 0,
+                    strand: None,
                 };
                 let scatter = |wi: Vec3| {
                     let phase = air::phase(air, ray.direction.dot(wi));
@@ -859,6 +882,37 @@ impl<'s> Tracer<'s> {
                 // A mirror shows the surfaces in it.
                 mirrors = bsdf.is_mirror().then_some(color);
             }
+            if let Some((along, _)) = point.strand {
+                let hair = Hair::new(along, wo, rng.next() * 2.0 - 1.0, base, material.roughness);
+                let shadows = self.world.draws[point.draw].receive_shadow;
+                let env = material.env_intensity;
+                let scatter = |wi: Vec3| hair.eval(wi);
+                let [direct, _] = self.direct(&point, face, shadows, true, env, scatter, rng);
+                light += limit(throughput * direct);
+                (quiet, through) = (false, false);
+                mirrors = None;
+                if bounce >= self.settings.bounces {
+                    break;
+                }
+                let direction = hair.sample(rng.next(), rng.next2(), rng.next());
+                let (f, p) = hair.eval(direction);
+                if p <= 0.0 || !p.is_finite() {
+                    break;
+                }
+                throughput *= f / p;
+                (density, env_intensity) = (p, env);
+                bounce += 1;
+                if !survives(&mut throughput, bounce, rng) {
+                    break;
+                }
+                ray = Ray {
+                    origin: point.leave(face, direction),
+                    direction,
+                    max: f32::INFINITY,
+                };
+                (travelled, start, fresh) = (0.0, ray.origin, true);
+                continue;
+            }
             let (mut wo, mut point) = (wo, point);
             let (light_below, chance) = bsdf.below(Vec3::Z * wo.dot(normal));
             if chance > 0.0 {
@@ -975,7 +1029,7 @@ impl<'s> Tracer<'s> {
                 return Vec3::ONE;
             }
             self.visibility(&Ray {
-                origin: offset(point.position, face, direction),
+                origin: point.leave(face, direction),
                 direction,
                 max: distance,
             })
@@ -1185,7 +1239,20 @@ impl<'s> Tracer<'s> {
         let s = &self.world.streams;
         let w = Vec3::new(1.0 - hit.uv.x - hit.uv.y, hit.uv.x, hit.uv.y);
         let (pa, pb, pc) = (s.pos[a], s.pos[b], s.pos[c]);
+        let material = self.world.draws[tri.draw as usize].material;
+        let strand = material.hair.then(|| {
+            let (e1, e2) = (pb - pa, pc - pa);
+            let (_, along) = uv_directions(e1, e2, s.uv[b] - s.uv[a], s.uv[c] - s.uv[a]);
+            // The side that goes around the hair is as long as the way through it.
+            let width = [(a, b), (b, c), (a, c)]
+                .into_iter()
+                .filter(|(i, k)| (s.uv[*i].y - s.uv[*k].y).abs() < 1e-6)
+                .map(|(i, k)| s.pos[i].distance(s.pos[k]))
+                .fold(0.0, f32::max);
+            (along.normalize_or(Vec3::Y), width)
+        });
         Point {
+            strand,
             position: pa * w.x + pb * w.y + pc * w.z,
             face: (pb - pa).cross(pc - pa).normalize_or(Vec3::Y),
             uv: s.uv[a] * w.x + s.uv[b] * w.y + s.uv[c] * w.z,

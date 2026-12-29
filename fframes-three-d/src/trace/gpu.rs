@@ -299,6 +299,7 @@ impl SceneData {
                     pane,
                     m.fog,
                     caustics::casts(m),
+                    m.hair,
                 ];
                 let bits = (bits.iter().enumerate()).map(|(i, on)| u32::from(*on) << i);
                 Material {
@@ -796,7 +797,9 @@ impl Device {
                 resource,
             })
             .collect();
-        let effects = !data.casters.is_empty()
+        let has_hair = tracer.world.draws.iter().any(|d| d.material.hair);
+        let effects = has_hair
+            || !data.casters.is_empty()
             || tracer.fog.is_some()
             || tracer.air.is_some()
             || !data.particles.is_empty()

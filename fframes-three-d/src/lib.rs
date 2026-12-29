@@ -108,6 +108,7 @@ mod material;
 pub mod math;
 mod render;
 mod scene;
+mod strands;
 mod texture;
 mod trace;
 mod waves;
@@ -128,6 +129,7 @@ pub use scene::{
     Air, Background, Fog, Instances, Mesh, Node, NodeId, Object, Particle, Particles, Reflector,
     Scene, Skin,
 };
+pub use strands::{Fur, Strand};
 pub use texture::Texture;
 pub use trace::PathTracing;
 pub use trace::film::TracedShot;

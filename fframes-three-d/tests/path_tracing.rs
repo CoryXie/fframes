@@ -606,3 +606,18 @@ fn the_ground_of_a_pool_is_as_bright_as_paths_find_it() {
         assert_close(look(true), look(false), 0.03);
     }
 }
+
+#[test]
+fn white_hair_vanishes_in_a_white_sky() {
+    // Also much of it, where light goes from hair to hair.
+    let ball = Geometry::sphere(0.6, 48, 24);
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    let fur = ball.fur(&Fur::new(3000, 0.4, 0.006));
+    scene.add(Node::mesh(fur, Material::hair(Rgb::WHITE, 0.3)));
+    scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
+    let settings = PathTracing {
+        bounces: 100,
+        ..exact(256)
+    };
+    assert_close(middle(&scene, &above(), settings), Vec3::ONE, 0.02);
+}

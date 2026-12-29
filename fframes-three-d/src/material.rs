@@ -112,6 +112,10 @@ pub struct Material {
     pub sheen_color: Rgb,
     /// 0.3 for silk velvet to 0.8 for wool. Default 0.5.
     pub sheen_roughness: f32,
+    /// Light on it as on a hair, for the meshes of [`Geometry::fur`](crate::Geometry::fur) and
+    /// [`Geometry::strands`](crate::Geometry::strands). `color` is that of much hair together.
+    /// Default `false`. Only path tracing shows it.
+    pub hair: bool,
     /// How much of the [`Reflector`](crate::Reflector) of the scene the surface shows instead
     /// of the environment reflection, `0..1`. Default 0. Roughness blurs it. Only surfaces on
     /// the plane of the reflector can use it.
@@ -170,6 +174,7 @@ impl Default for Material {
             sheen: 0.0,
             sheen_color: Rgb::WHITE,
             sheen_roughness: 0.5,
+            hair: false,
             reflection: 0.0,
             env_intensity: 1.0,
             flat_shading: false,
@@ -231,6 +236,15 @@ impl Material {
         let mut cloth = Self::standard(color).roughness(0.9).specular(0.3);
         cloth.sheen = sheen;
         cloth
+    }
+
+    /// Hair, fur, feathers or grass for path tracing, see [`Material::hair`]. A `roughness` of
+    /// 0.2 is shiny hair and 0.5 is dull wool.
+    pub fn hair(color: impl Into<Rgb>, roughness: f32) -> Self {
+        Self {
+            hair: true,
+            ..Self::standard(color).roughness(roughness)
+        }
     }
 
     /// A surface without lighting, three.js `MeshBasicMaterial`.

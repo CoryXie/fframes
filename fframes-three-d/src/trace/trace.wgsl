@@ -58,7 +58,7 @@ struct Material {
     sheen: vec3f, sheen_roughness: f32,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
-const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u;
+const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u; const HAIR = 1024u;
 
 struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f };
 struct Emitter { triangle: u32, area: f32, probability: f32, cumulative: f32 };
@@ -480,6 +480,8 @@ struct Point {
     position: vec3f, material: u32,
     face: vec3f, uv: vec2f,
     normal: vec3f, color: vec4f,
+    // The direction of a hair, and how thick it is.
+    along: vec3f, width: f32,
 };
 fn point_at(index: u32, w1: f32, w2: f32) -> Point {
     let t = triangles[index];
@@ -496,6 +498,16 @@ fn point_at(index: u32, w1: f32, w2: f32) -> Point {
     if (m.bits & FLAT) == 0u {
         let smooth_normal = a.normal * w0 + b.normal * w1 + c.normal * w2;
         if dot(smooth_normal, smooth_normal) > 1e-12 { n = normalize(smooth_normal); }
+    }
+    if EFFECTS && (m.bits & HAIR) != 0u {
+        let e1 = b.position - a.position; let e2 = c.position - a.position;
+        let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
+        let along = (e2 * d1.x - e1 * d2.x) * sign(d1.x * d2.y - d1.y * d2.x);
+        p.along = select(vec3f(0.0, 1.0, 0.0), normalize(along), dot(along, along) > 1e-30);
+        p.width = 0.0;
+        if abs(a.v - b.v) < 1e-6 { p.width = distance(a.position, b.position); }
+        if abs(b.v - c.v) < 1e-6 { p.width = max(p.width, distance(b.position, c.position)); }
+        if abs(a.v - c.v) < 1e-6 { p.width = max(p.width, distance(a.position, c.position)); }
     }
     if m.maps.w != NONE && (m.bits & HAS_UV) != 0u {
         let e1 = b.position - a.position; let e2 = c.position - a.position;
@@ -783,11 +795,132 @@ fn air_turn(direction: vec3f, r: vec2f) -> vec3f {
     return axes.t * (s * cos(TAU * r.y)) + axes.b * (s * sin(TAU * r.y)) + direction * c;
 }
 
+// ---- hair, `hair.rs`
+
+struct Hair {
+    along: vec3f, toward: vec3f, across: vec3f,
+    sin_out: f32, cos_out: f32, around: f32, outside: f32, inside: f32,
+    variance: f32,
+    light: array<vec3f, 4>,
+    chance: vec4f,
+};
+var<private> hair: Hair;
+var<private> hair_width: f32;
+// What catches the light is `hair`.
+var<private> is_hair: bool;
+
+fn make_hair(along: vec3f, wo: vec3f, place: f32, color: vec3f, roughness: f32) {
+    let ior = 1.55;
+    let sin_out = clamp(dot(wo, along), -1.0, 1.0);
+    let cos_out = sqrt(max(1.0 - sin_out * sin_out, 0.0));
+    let r = clamp(roughness, 0.05, 1.0);
+    let spread_along = 0.726 * r + 0.812 * r * r + 3.7 * pow(r, 20.0);
+    let d = 5.969 + r * (-0.215 + r * (2.532 + r * (-10.73 + r * (5.574 + r * 0.245))));
+    let part = log(clamp(color, vec3f(1e-3), vec3f(1.0))) / d;
+    let h = clamp(place, -0.9999, 0.9999);
+    let sin_t = sin_out / ior;
+    let cos_t = sqrt(max(1.0 - sin_t * sin_t, 0.0));
+    let h_t = h * cos_out / sqrt(ior * ior - sin_out * sin_out);
+    let through = 2.0 * sqrt(max(1.0 - h_t * h_t, 0.0)) / cos_t;
+    let left = exp(-part * part * through);
+    let f = fresnel(cos_out * sqrt(1.0 - h * h), ior);
+    let once = left * ((1.0 - f) * (1.0 - f));
+    let back = once * left * f;
+    let rest = back * left * f / max(1.0 - left * f, vec3f(1e-6));
+    hair.along = along;
+    hair.toward = safe_normal(wo - along * sin_out);
+    if dot(hair.toward, hair.toward) < 0.5 { hair.toward = basis(along).t; }
+    hair.across = cross(along, hair.toward);
+    hair.sin_out = sin_out; hair.cos_out = cos_out;
+    hair.variance = spread_along * spread_along;
+    hair.around = sqrt(PI / 8.0) * (0.265 * r + 1.194 * r * r + 5.372 * pow(r, 22.0));
+    hair.outside = asin(h); hair.inside = asin(h_t);
+    hair.light = array<vec3f, 4>(vec3f(f), once, back, rest);
+    let one = vec3f(1.0);
+    let sums = vec4f(3.0 * f, dot(once, one), dot(back, one), dot(rest, one));
+    hair.chance = sums / max(sums.x + sums.y + sums.z + sums.w, 1e-9);
+}
+fn hair_variance(p: u32) -> f32 {
+    return hair.variance * array<f32, 4>(1.0, 0.25, 4.0, 4.0)[p];
+}
+fn hair_tilted(p: u32) -> vec2f {
+    let tilt = 0.034906585;
+    let turn = array<f32, 4>(2.0 * tilt, -tilt, -4.0 * tilt, 0.0)[p];
+    let s = sin(turn); let c = cos(turn);
+    return vec2f(hair.sin_out * c + hair.cos_out * s, abs(hair.cos_out * c - hair.sin_out * s));
+}
+fn hair_turned(p: u32) -> f32 {
+    return 2.0 * f32(p) * hair.inside - 2.0 * hair.outside + f32(p) * PI;
+}
+fn bessel(x: f32) -> f32 {
+    let q = x * x * 0.25;
+    var sum = 1.0; var term = 1.0;
+    for (var i = 1u; i < 12u; i++) { term *= q / f32(i * i); sum += term; }
+    return sum;
+}
+fn longitudinal(sin_in: f32, cos_in: f32, o: vec2f, v: f32) -> f32 {
+    let a = cos_in * o.y / v; let b = sin_in * o.x / v;
+    if v <= 0.1 {
+        var l = log(bessel(min(a, 12.0)));
+        if a > 12.0 { l = a + 0.5 * (1.0 / (8.0 * a) - log(TAU) - log(a)); }
+        return exp(l - b - 1.0 / v + 0.6931472 + log(0.5 / v));
+    }
+    return exp(-b) * bessel(a) / (sinh(1.0 / v) * 2.0 * v);
+}
+fn sum_up_to(x: f32, s: f32) -> f32 { return 1.0 / (1.0 + exp(-x / s)); }
+fn scatter_hair(wi: vec3f) -> Scattered {
+    let sin_in = clamp(dot(wi, hair.along), -1.0, 1.0);
+    let cos_in = sqrt(max(1.0 - sin_in * sin_in, 0.0));
+    let angle = atan2(dot(wi, hair.across), dot(wi, hair.toward));
+    var found = Scattered(vec3f(0.0), 0.0);
+    let whole = 1.0 - 2.0 * sum_up_to(-PI, hair.around);
+    for (var p = 0u; p < 4u; p++) {
+        var n = 1.0 / TAU;
+        if p < 3u {
+            let away = angle - hair_turned(p);
+            let x = away - TAU * floor((away + PI) / TAU);
+            let e = exp(-abs(x) / hair.around);
+            n = e / (hair.around * (1.0 + e) * (1.0 + e)) / whole;
+        }
+        n *= longitudinal(sin_in, cos_in, hair_tilted(p), hair_variance(p));
+        found.f += hair.light[p] * n;
+        found.density += hair.chance[p] * n;
+    }
+    return found;
+}
+fn choose_hair(which: f32, r: vec2f, around: f32) -> vec3f {
+    var p = 0u; var rest = which;
+    while p < 3u && rest >= hair.chance[p] { rest -= hair.chance[p]; p++; }
+    let v = hair_variance(p);
+    let o = hair_tilted(p);
+    let x = max(r.x, 1e-5);
+    let c = clamp(1.0 + v * log(x + (1.0 - x) * exp(-2.0 / v)), -1.0, 1.0);
+    let s = sqrt(max(1.0 - c * c, 0.0));
+    let sin_in = clamp(-c * o.x + s * cos(TAU * r.y) * o.y, -1.0, 1.0);
+    let cos_in = sqrt(max(1.0 - sin_in * sin_in, 0.0));
+    var angle = TAU * around;
+    if p < 3u {
+        let low = sum_up_to(-PI, hair.around);
+        let t = around * (1.0 - 2.0 * low) + low;
+        angle = hair_turned(p) + clamp(-hair.around * log(1.0 / t - 1.0), -PI, PI);
+    }
+    return hair.along * sin_in + (hair.toward * cos(angle) + hair.across * sin(angle)) * cos_in;
+}
+/// Where light goes on from a surface. Light that goes through a hair starts behind it.
+fn leave(p: vec3f, face: vec3f, direction: vec3f) -> vec3f {
+    if EFFECTS && is_hair && dot(direction, face) < 0.0 {
+        let c = dot(hair.along, direction);
+        return offset_point(p + direction * (hair_width / sqrt(max(1.0 - c * c, 0.01))), face, direction);
+    }
+    return offset_point(p, face, direction);
+}
+
 // A shadow catcher takes light as white paper does.
 var<private> is_paper: bool;
 // What catches the light is the air. `Frame::wo` is the direction in which it goes to the eye.
 var<private> is_air: bool;
 fn scatter_world(f: Frame, wi: vec3f) -> Scattered {
+    if EFFECTS && is_hair { return scatter_hair(wi); }
     if EFFECTS && is_air {
         let p = air_phase(dot(f.wo, wi));
         return Scattered(vec3f(p), p);
@@ -846,7 +979,7 @@ fn met_lamps(origin: vec3f, direction: vec3f, travelled: f32, end: f32, density:
 }
 fn lit(origin: vec3f, f: Frame, direction: vec3f, distance: f32, shadows: bool) -> vec3f {
     if !shadows { return vec3f(1.0); }
-    return visibility(offset_point(origin, f.face, direction), direction, distance);
+    return visibility(leave(origin, f.face, direction), direction, distance);
 }
 // The light of `direct` without anything in the way.
 var<private> open_light: vec3f;
@@ -1168,7 +1301,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     guide_albedo = vec3f(0.0); guide_normal = vec3f(0.0);
     var open = 1.0; var travelled = 0.0; var start = origin;
     var before = vec4f(0.0); var catch_opacity = -1.0;
-    is_paper = false; is_air = false; shade = vec4f(0.0); caught = vec2f(0.0);
+    is_paper = false; is_air = false; is_hair = false; shade = vec4f(0.0); caught = vec2f(0.0);
     loop {
         if fresh { fresh = false; rng_dimension = (bounce + 1u) << 16u; }
         let camera_ray = bounce == 0u;
@@ -1307,6 +1440,33 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             mirrors *= unit((f.bsdf.base + glow) * (1.0 - fog) + mist);
             guide_albedo = mirrors; guide_normal = f.n;
             guided = max(f.bsdf.metalness, f.bsdf.transmission) <= 0.9 || f.bsdf.alpha >= 0.01;
+        }
+        if EFFECTS && (m.bits & HAIR) != 0u {
+            make_hair(p.along, view, random() * 2.0 - 1.0, base.xyz, m.roughness);
+            hair_width = p.width;
+            is_hair = true;
+            light += limited(throughput * direct(p, f, (m.bits & RECEIVES) != 0u, true, m.env_intensity), bounce);
+            quiet = false; through = false; guided = true;
+            let which = random(); let r = random2();
+            let next = choose_hair(which, r, random());
+            let s = scatter_hair(next);
+            let behind = leave(p.position, f.face, next);
+            is_hair = false;
+            if bounce >= u.run.w || !(s.density > 0.0 && s.density < 1e30) { break; }
+            throughput *= s.f / s.density;
+            density = s.density;
+            env_intensity = m.env_intensity;
+            bounce++;
+            if bounce > 2u {
+                let survival = min(max(throughput.x, max(throughput.y, throughput.z)), 0.95);
+                if random() >= survival { break; }
+                throughput /= survival;
+            }
+            origin = behind;
+            direction = next;
+            end = 1e30;
+            travelled = 0.0; start = origin; fresh = true;
+            continue;
         }
         var toward = view;
         let below = light_below(f.bsdf, dot(view, f.n));

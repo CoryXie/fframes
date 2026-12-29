@@ -95,6 +95,39 @@ def spark(name, color):
     return material
 
 
+def hair(scene, strands):
+    """Round curves. The straight parts are short, so the smooth curves of Cycles fit."""
+    curves = bpy.data.hair_curves.new("hair")
+    curves.add_curves([len(s["points"]) // 3 for s in strands])
+    points = np.concatenate([np.array(s["points"]) for s in strands])
+    curves.points.foreach_set("position", points)
+    radii = [np.linspace(s["root"], s["tip"], len(s["points"]) // 3) for s in strands]
+    curves.points.foreach_set("radius", np.concatenate(radii))
+    material = bpy.data.materials.new("hair")
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    node = tree.nodes.new("ShaderNodeBsdfHairPrincipled")
+    node.model = "CHIANG"
+    node.parametrization = "COLOR"
+    node.inputs["Color"].default_value = (*strands[0]["color"], 1)
+    for name, value in {
+        "Roughness": strands[0]["roughness"],
+        "Radial Roughness": strands[0]["roughness"],
+        "Coat": 0.0,
+        "IOR": 1.55,
+        "Offset": math.radians(2),
+        "Random Roughness": 0.0,
+    }.items():
+        node.inputs[name].default_value = value
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    tree.links.new(node.outputs[0], output.inputs["Surface"])
+    curves.materials.append(material)
+    scene.collection.objects.link(bpy.data.objects.new("hair", curves))
+    scene.cycles_curves.shape = "THICK"
+    scene.cycles_curves.subdivisions = 3
+
+
 def air(spec):
     """A box with a volume."""
     low, high = Vector(spec["min"]), Vector(spec["max"])
@@ -150,6 +183,8 @@ def load(spec):
             scene.render.use_motion_blur = True
             scene.render.motion_blur_shutter = 1.0
             scene.render.motion_blur_position = "CENTER"
+    if spec["strands"]:
+        hair(scene, spec["strands"])
     if spec["air"]:
         air(spec["air"])
     for i, item in enumerate(spec["particles"]):

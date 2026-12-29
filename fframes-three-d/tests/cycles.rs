@@ -421,8 +421,37 @@ fn water() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// A ball with long fur, in the sun and in front of a pale ground.
+fn fur() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(gray(1.0), PI * 0.25)));
+    let sun = Light::sun(gray(1.0), 3.0, vec3(-0.7, 1.0, 0.5));
+    scene.add(Node::light(sun.softness(0.1)));
+    let ground = Material::standard(gray(0.5)).specular(0.0);
+    let ground = Node::mesh(Geometry::cuboid(8.0, 0.02, 8.0), ground);
+    scene.add(ground.at(0.0, -0.01, 0.0));
+    let skin = Material::standard(gray(0.05)).specular(0.0);
+    scene.add(Node::mesh(Geometry::sphere(BALL, 64, 32), skin).at(0.0, 0.75, 0.0));
+    let hair = Material::hair(Rgb::linear(0.55, 0.28, 0.12), 0.3);
+    let hairs = Geometry::strands(&hairs());
+    scene.add(Node::mesh(hairs, hair).named("fur").at(0.0, 0.75, 0.0));
+    let camera = Camera::perspective(26.0)
+        .at(0.0, 1.3, 4.2)
+        .look_at(vec3(0.0, 0.7, 0.0));
+    (scene, camera)
+}
+const BALL: f32 = 0.45;
+fn hairs() -> Vec<Strand> {
+    let fur = Fur {
+        segments: 10,
+        ..Fur::new(9000, 0.3, 0.003)
+    };
+    Geometry::sphere(BALL, 64, 32).fur_strands(&fur)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 12] = [
+const SCENES: [(&str, Build); 13] = [
+    ("fur", fur),
     ("water", water),
     ("beams", beams),
     ("lens", lens),
@@ -663,6 +692,11 @@ fn water_matches_cycles() {
 }
 
 #[test]
+fn fur_matches_cycles() {
+    compare("fur");
+}
+
+#[test]
 fn sparks_match_cycles() {
     compare("sparks");
 }
@@ -695,10 +729,25 @@ fn export() {
         let (scene, camera) = build();
         let (mut meshes, mut lights) = (Vec::new(), Vec::new());
         let mut particles = Vec::new();
+        let mut strands = Vec::new();
         let mut ambient = Vec3::ZERO;
         for (_, node) in scene.nodes() {
             let m = node.local_matrix();
             match &node.object {
+                Object::Mesh(mesh) if mesh.material.hair => {
+                    let color = list(&[mesh.material.color.0]);
+                    let roughness = mesh.material.roughness;
+                    strands.extend(hairs().iter().map(|s| {
+                        let points: Vec<Vec3> =
+                            (s.points.iter()).map(|p| m.transform_point3(*p)).collect();
+                        format!(
+                            r#"{{"points":{},"root":{},"tip":{},"color":{color},"roughness":{roughness}}}"#,
+                            list(&points),
+                            s.root,
+                            s.tip
+                        )
+                    }));
+                }
                 Object::Mesh(mesh) => {
                     let g = &mesh.geometry;
                     let place = |p: &Vec3| m.transform_point3(*p);
@@ -779,9 +828,10 @@ fn export() {
             (f.blur / 540.0 * half * f.distance, f.distance)
         });
         let json = format!(
-            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"particles":[{}],"backdrop":{},"air":{air},"lights":[{}],"camera":{{"aperture":{aperture},"focus":{focus},"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
+            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"particles":[{}],"strands":[{}],"backdrop":{},"air":{air},"lights":[{}],"camera":{{"aperture":{aperture},"focus":{focus},"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
             meshes.join(","),
             particles.join(","),
+            strands.join(","),
             list(&[backdrop]),
             lights.join(","),
             camera.fov,

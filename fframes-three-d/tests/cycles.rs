@@ -738,6 +738,40 @@ fn speed() {
 
 /// How much the pictures of a shot with a moving camera differ between two sets of random
 /// numbers, which is what flickers. 960 x 540 with 64 samples.
+/// The time and the error with and without a limit for the grain, all with the denoiser.
+#[test]
+#[ignore = "a benchmark"]
+fn adaptive() {
+    let only = std::env::var("SCENES").unwrap_or_default();
+    for (name, build) in SCENES {
+        if name == "lens" || name == "catcher" || !(only.is_empty() || only.contains(name)) {
+            continue;
+        }
+        let (scene, camera) = build();
+        let render = |samples, noise, denoise, seed| {
+            let settings = PathTracing {
+                noise,
+                denoise,
+                seed,
+                ..PathTracing::samples(samples)
+            };
+            let renderer = Renderer::new(1280, 720).path_traced(settings);
+            let start = std::time::Instant::now();
+            let image = renderer.render_linear(&scene, &camera);
+            (image, start.elapsed().as_secs_f32())
+        };
+        render(1, 0.0, true, 0);
+        let (exact, _) = render(4096, 0.0, false, 2);
+        let mut line = format!("{name}:");
+        for (samples, noise) in [(128, 0.0), (256, 0.0), (256, 0.04), (512, 0.04)] {
+            let (image, time) = render(samples, noise, true, 1);
+            let error = common::error(&image, &exact);
+            write!(line, "  {samples}/{noise} {time:.2} s {error:.4}").unwrap();
+        }
+        println!("{line}");
+    }
+}
+
 #[test]
 #[ignore = "a benchmark"]
 fn flicker() {

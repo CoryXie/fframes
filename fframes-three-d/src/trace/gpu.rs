@@ -47,7 +47,7 @@ struct Uniforms {
     solid: u32,
     particles: u32,
     first_sample: u32,
-    pad: u32,
+    noise: f32,
     air_min: [f32; 3],
     air_density: f32,
     air_max: [f32; 3],
@@ -154,6 +154,8 @@ struct Device {
     pipelines: [wgpu::ComputePipeline; 2],
     /// Sends photons out.
     shine: wgpu::ComputePipeline,
+    /// Looks for the blocks of the picture that are clean.
+    judge: wgpu::ComputePipeline,
     albedos: wgpu::Buffer,
 }
 
@@ -221,7 +223,16 @@ pub(crate) fn render(
                 let middle = i == moments.len() / 2;
                 // The middle one is needed also for a picture that nobody will see.
                 if middle || !stopped() {
-                    device.trace(&tracer, &data, &lens, picture, range, middle, stopped)?;
+                    let limit = super::noise_limit(settings, moments.len(), data.catches());
+                    device.trace(
+                        &tracer,
+                        &data,
+                        &lens,
+                        picture,
+                        (range, limit),
+                        middle,
+                        stopped,
+                    )?;
                 }
                 if middle {
                     surfaces = tracer.into_triangles();
@@ -229,7 +240,7 @@ pub(crate) fn render(
             }
         }
         let mut traced = match &picture {
-            Some(picture) => lock().read(picture, super::sample_count(settings, moments.len()))?,
+            Some(picture) => lock().read(picture)?,
             None => Traced::default(),
         };
         (traced.positions, traced.triangles) = surfaces;
@@ -277,6 +288,11 @@ struct SceneData {
 }
 
 impl SceneData {
+    /// Whether there are shadow catchers.
+    fn catches(&self) -> bool {
+        self.solid < self.triangles.len()
+    }
+
     fn new(tracer: &Tracer) -> Self {
         let world = &tracer.world;
         let s = &world.streams;
@@ -574,7 +590,7 @@ impl Device {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::include_wgsl!("trace.wgsl"));
         // Both take the same buffers, also those that one of them does not read.
-        let entries: Vec<_> = (0..18)
+        let entries: Vec<_> = (0..19)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -586,7 +602,7 @@ impl Device {
                         ty: match binding {
                             1 => wgpu::BufferBindingType::Uniform,
                             _ => wgpu::BufferBindingType::Storage {
-                                read_only: !matches!(binding, 13 | 16 | 17),
+                                read_only: !matches!(binding, 13 | 16..),
                             },
                         },
                         has_dynamic_offset: false,
@@ -620,6 +636,7 @@ impl Device {
         };
         let pipelines = [0.0, 1.0].map(|effects| pipeline("main", effects));
         let shine = pipeline("shine", 1.0);
+        let judge = pipeline("judge", 0.0);
         if let Some(error) = scope.pop().await {
             return Err(error.to_string());
         }
@@ -637,6 +654,7 @@ impl Device {
             queue,
             pipelines,
             shine,
+            judge,
             albedos,
         })
     }
@@ -765,7 +783,7 @@ impl Device {
         data: &SceneData,
         lens: &Lens,
         picture: &Picture,
-        range: Range<u32>,
+        (range, noise): (Range<u32>, f32),
         middle: bool,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), String> {
@@ -776,7 +794,7 @@ impl Device {
         let indices = self.buffer(&data.indices, Usage::BLAS_INPUT);
         let shells = self.buffer(&data.shells, Usage::BLAS_INPUT);
         let structure = self.structure(&vertices, &indices, &shells, data);
-        let catches = data.solid < data.triangles.len();
+        let catches = data.catches();
         let (width, height) = picture.size;
         let uniforms = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
@@ -828,9 +846,11 @@ impl Device {
                 mapped_at_creation: false,
             })
         };
+        let blocks = room(u64::from(width.div_ceil(8) * height.div_ceil(8)) * 4);
         let (photons, lists) = (room(count * 64), room(u64::from(caustics::LISTS) * 4));
         entries.push(photons.as_entire_binding());
         entries.push(lists.as_entire_binding());
+        entries.push(blocks.as_entire_binding());
         let entries: Vec<_> = (entries.into_iter().enumerate())
             .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
@@ -865,13 +885,15 @@ impl Device {
             // same picture.
             let since = (done - range.start) % caustics::REFRESH;
             let shines = !data.casters.is_empty();
-            if shines {
+            if shines || noise > 0.0 {
                 count = count.min(caustics::REFRESH - since);
             }
+            let judges = noise > 0.0 && since == 0 && done >= range.start + super::LEAST;
             let run = [done, count, tracer.settings.seed, tracer.settings.bounces];
             let mut values = uniform_values(tracer, data, lens, [width, height], run);
             values.first_sample = if middle { range.start } else { NONE };
             values.stride = picture.stride as u32;
+            values.noise = noise;
             values.round = done - since;
             self.queue
                 .write_buffer(&uniforms, 0, bytemuck::bytes_of(&values));
@@ -885,6 +907,12 @@ impl Device {
                 pass.set_pipeline(&self.shine);
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(caustics::PHOTONS / 64, 1, 1);
+            }
+            if judges {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.judge);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(width.div_ceil(64), height.div_ceil(64), 1);
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -907,8 +935,8 @@ impl Device {
         Ok(())
     }
 
-    /// The picture as the mean of `samples` samples.
-    fn read(&self, picture: &Picture, samples: u32) -> Result<Traced, String> {
+    /// The picture as the mean of the samples of each pixel.
+    fn read(&self, picture: &Picture) -> Result<Traced, String> {
         use wgpu::BufferUsages as Usage;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -945,7 +973,15 @@ impl Device {
             let pixels = values.par_chunks_exact(stride);
             let plane = |k: usize| -> Vec<Vec4> {
                 (pixels.clone())
-                    .map(|p| Vec4::from_array(p[k]) / samples as f32)
+                    .map(|p| {
+                        // The fourth number of the albedo is that of the samples.
+                        let mean = Vec4::from_array(p[k]) / p[1][3].max(1.0);
+                        if k == 1 || k == 2 {
+                            mean.with_w(0.0)
+                        } else {
+                            mean
+                        }
+                    })
                     .collect()
             };
             let shadow = |k: usize| if stride > 4 { plane(k) } else { Vec::new() };
@@ -1039,7 +1075,7 @@ fn uniform_values(
         },
         particles: data.particles.len() as u32,
         first_sample: 0,
-        pad: 0,
+        noise: 0.0,
         air_min: air.bounds.min.to_array(),
         air_density: air.density,
         air_max: air.bounds.max.to_array(),

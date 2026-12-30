@@ -29,8 +29,9 @@ struct Uniforms {
     fog_range: vec3f, reach: f32,
     // The first triangle of the shadow catchers, and the number of particles.
     solid: u32, particles: u32,
-    // `x` is the first sample of the moment that gives the surfaces.
-    pad: vec2u,
+    // The first sample of the moment that gives the surfaces, and the grain at which blocks of
+    // the picture stop.
+    first: u32, noise: f32,
     air_min: vec3f, air_density: f32,
     air_max: vec3f, air_forward: f32,
     air_color: vec4f,
@@ -109,6 +110,8 @@ struct Light {
 @group(0) @binding(15) var<storage, read> casters: array<Emitter>;
 @group(0) @binding(16) var<storage, read_write> photons: array<Photon>;
 @group(0) @binding(17) var<storage, read_write> photon_lists: array<atomic<u32>>;
+// 1 for each block of 8 x 8 pixels that is clean.
+@group(0) @binding(18) var<storage, read_write> clean: array<u32>;
 
 // Fog, air, particles, shadow catchers, hair, brushed metal, films, rainbows and maps of
 // numbers. Without them the shader is faster.
@@ -1739,15 +1742,48 @@ fn is_finite(v: vec4f) -> bool {
     return all((bitcast<vec4u>(v) & vec4u(0x7f800000u)) != vec4u(0x7f800000u));
 }
 
+/// Looks at the grain of a block, `is_noisy` in `mod.rs`.
+@compute @workgroup_size(8, 8)
+fn judge(@builtin(global_invocation_id) id: vec3u) {
+    let columns = (u.size.x + 7u) / 8u;
+    if id.x >= columns || id.y >= (u.size.y + 7u) / 8u { return; }
+    var error = 0.0; var brightness = 0.0; var count = 0.0;
+    for (var y = id.y * 8u; y < min(id.y * 8u + 8u, u.size.y); y++) {
+        for (var x = id.x * 8u; x < min(id.x * 8u + 8u, u.size.x); x++) {
+            let at = (y * u.size.x + x) * u.stride;
+            let n = max(output[at + 1u].w, 2.0);
+            let mean = dot(output[at].xyz, vec3f(1.0)) / (3.0 * n);
+            error += max(output[at + 2u].w / n - mean * mean, 0.0) / (n - 1.0);
+            brightness += max(mean, 0.0);
+            count += 1.0;
+        }
+    }
+    clean[id.y * columns + id.x] = select(1u, 0u, error > u.noise * u.noise * (brightness + 0.01 * count));
+}
+/// Whether the block of a pixel and all beside it are clean.
+fn is_done(pixel: vec2u) -> bool {
+    if u.noise <= 0.0 { return false; }
+    let size = vec2i((u.size + 7u) / 8u);
+    let at = vec2i(pixel / 8u);
+    for (var i = 0; i < 9; i++) {
+        let near = at + vec2i(i % 3, i / 3) - 1;
+        if all(near >= vec2i(0)) && all(near < size) && clean[near.y * size.x + near.x] == 0u { return false; }
+    }
+    return true;
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= u.size.x || id.y >= u.size.y { return; }
+    if is_done(id.xy) { return; }
     let index = id.y * u.size.x + id.x;
+    let done = u32(output[index * u.stride + 1u].w);
+    var squares = 0.0;
     var sum = vec4f(0.0); var albedo_sum = vec3f(0.0); var normal_sum = vec3f(0.0);
     var shade_sum = vec4f(0.0); var caught_sum = vec2f(0.0);
     for (var i = 0u; i < u.run.y; i++) {
         rng_pixel = hash(index ^ hash(u.run.z));
-        rng_sample = u.run.x + i;
+        rng_sample = done + i;
         rng_dimension = 0u;
         let pixel = vec2f(id.xy) + random2();
         let p = pixel / vec2f(u.size) * 2.0 - 1.0 - vec2f(u.shift.x, -u.shift.y);
@@ -1767,19 +1803,23 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let stretch = length(direction) / dot(direction, u.forward);
         direction = normalize(direction);
         let light = radiance(origin + direction * (u.near * stretch), direction, (u.far - u.near) * stretch);
-        if is_finite(light) { sum += light; }
+        if is_finite(light) {
+            sum += light;
+            let bright = dot(light.xyz, vec3f(1.0)) / 3.0;
+            squares += bright * bright;
+        }
         albedo_sum += guide_albedo; normal_sum += guide_normal;
         if EFFECTS { shade_sum += shade; caught_sum += caught; }
     }
     let at = index * u.stride;
     output[at] += sum;
-    output[at + 1u] += vec4f(albedo_sum, 0.0);
-    output[at + 2u] += vec4f(normal_sum, 0.0);
+    output[at + 1u] += vec4f(albedo_sum, f32(u.run.y));
+    output[at + 2u] += vec4f(normal_sum, squares);
     if u.stride > 4u {
         output[at + 4u] += shade_sum;
         output[at + 5u] += vec4f(caught_sum, 0.0, 0.0);
     }
-    if u.run.x == u.pad.x {
+    if u.run.x == u.first {
         let p = (vec2f(id.xy) + 0.5) / vec2f(u.size) * 2.0 - 1.0 - vec2f(u.shift.x, -u.shift.y);
         let across = u.right * p.x - u.up * p.y;
         let straight = (u.flags & 1u) != 0u;

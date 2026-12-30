@@ -312,6 +312,59 @@ fn every_feature_is_the_same_on_the_gpu() {
 }
 
 #[test]
+fn clean_blocks_stop_early() {
+    let (scene, camera) = everything();
+    let picture = |samples: u32, noise: f32, cpu: bool| {
+        let settings = PathTracing {
+            noise,
+            denoise: false,
+            ..PathTracing::samples(samples)
+        };
+        let renderer = Renderer::new(160, 96).path_traced(settings);
+        let renderer = if cpu { renderer.cpu() } else { renderer };
+        let start = std::time::Instant::now();
+        let image = renderer.render_linear(&scene, &camera);
+        (image, start.elapsed().as_secs_f32())
+    };
+    let (truth, _) = picture(4096, 0.0, false);
+    let error = |image: &LinearPixels| {
+        let part = |(a, b): (&[f32; 4], &[f32; 4])| {
+            let bright = (b[0] + b[1] + b[2]).max(0.0) / 3.0;
+            (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() / (bright + 0.01)
+        };
+        (image.rgba.iter().zip(&truth.rgba).map(part).sum::<f32>() / 3.0 / truth.rgba.len() as f32)
+            .sqrt()
+    };
+    // Both versions stop at the same places.
+    let (found, _) = picture(128, 0.06, false);
+    let (expected, _) = picture(128, 0.06, true);
+    let apart = |a: &LinearPixels, b: &LinearPixels| {
+        let (a, b) = (means(a), means(b));
+        a.iter()
+            .zip(&b)
+            .map(|(a, b)| (*a - *b).abs().element_sum())
+            .sum::<f32>()
+            / a.len() as f32
+    };
+    assert!(
+        apart(&found, &expected) < 1e-3,
+        "{}",
+        apart(&found, &expected)
+    );
+    // Everything that stops is as clean as asked, and without a limit it is the same as before.
+    let (all, all_time) = picture(2048, 0.0, false);
+    let (some, some_time) = picture(2048, 0.03, false);
+    eprintln!(
+        "error {} in {all_time} s, {} in {some_time} s",
+        error(&all),
+        error(&some)
+    );
+    assert!(error(&some) < 0.045, "{}", error(&some));
+    assert!(some_time < all_time);
+    assert!(apart(&picture(128, 1e-6, false).0, &picture(128, 0.0, false).0) < 1e-6);
+}
+
+#[test]
 fn an_empty_scene_is_transparent_on_the_gpu() {
     let renderer = Renderer::new(8, 8).path_traced(PathTracing::samples(1));
     let image = renderer.render_pixels(&Scene::new(), &Camera::default());

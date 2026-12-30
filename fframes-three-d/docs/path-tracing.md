@@ -244,10 +244,23 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | Sky and sun, `Daylight` | `the_sky_is_that_of_blender`, multiple scattering of Blender 5.3: 15 %, 10 % and 7 % of the light is at another place or of another color with the sun 3, 20 and 60 degrees high | Done |
 | Brushed metal (`anisotropy`), thin films (`film`, `Material::bubble`), rainbows (`dispersion`) | G1, and `thin_film.rs` against the sum of all waves | Done, see the scenes brushed, films and rainbow |
 | Maps for eleven numbers of a material (`value_map`), bumps, patterns (`noise`, `Texture::bake`, `Geometry::unwrapped`), the glTF extensions with their textures | `maps_multiply_the_numbers_of_a_material`, `bumps_bend_the_normals`, `baked_patterns_are_at_their_places` | Done |
-| Adaptive sampling | The same error in less time | Open |
+| Adaptive sampling (`noise`, `PathTracing::until_clean`) | `clean_blocks_stop_early`, and less time for the same error | Done, opt-in, see below |
 | Instances without copies | The same picture with less memory | Open |
 | Subdivision and displacement | Closed forms | Open |
 | Smoke, fire and clouds | G1 | Open |
+
+Adaptive sampling looks at the grain of each block of 8 x 8 pixels after 32 samples and then after
+every 16. A block stops when it and the eight around it are clean. At 1280 x 720 with the denoiser
+(`adaptive` in `tests/cycles.rs`):
+
+| Scene | 256 samples | up to 256, `noise` 0.04 | up to 512, `noise` 0.04 |
+| --- | --- | --- | --- |
+| films | 6.2 s, error 0.0102 | 3.7 s, 0.0104 | 5.1 s, 0.0099 |
+| studio | 3.3 s, 0.0110 | 2.3 s, 0.0112 | 2.9 s, 0.0109 |
+| sunlight | 1.9 s, 0.0047 | 0.8 s, 0.0060 | 0.9 s, 0.0060 |
+| room | 6.9 s, 0.0248 | 6.5 s, 0.0248 | 9.4 s, 0.0246 |
+
+It helps where a part of the picture is grainy. In the room everything is.
 
 ## 7. Risks
 

@@ -2118,6 +2118,7 @@ impl Gpu {
             ToneMapping::Linear => 0.0,
             ToneMapping::Aces => 1.0,
             ToneMapping::Neutral => 2.0,
+            ToneMapping::AgX => 3.0,
         };
         pass(
             PostUniform {

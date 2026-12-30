@@ -225,6 +225,21 @@ such as a reflection, only mixes where it looks the same, and flickers as before
 
 M4 and M6 hold the most work and the most risk, hair above all.
 
+### After M7: what Blender has and fframes had not
+
+Each part has its tests first, and where Blender has the same thing it is the reference.
+
+| Part | Check | Status |
+| --- | --- | --- |
+| AgX colors, `ToneMapping::AgX` | `agx_is_that_of_blender`: 0.0023 mean difference in sRGB values, 0.08 at most | Done |
+| Sky and sun, `Daylight` | `the_sky_is_that_of_blender`, multiple scattering of Blender 5.3: 15 %, 10 % and 7 % of the light is at another place or of another color with the sun 3, 20 and 60 degrees high | Done |
+| Brushed metal, thin films, dispersion | G1 | Open |
+| More maps, procedural textures | G1 | Open |
+| Adaptive sampling | The same error in less time | Open |
+| Instances without copies | The same picture with less memory | Open |
+| Subdivision and displacement | Closed forms | Open |
+| Smoke, fire and clouds | G1 | Open |
+
 ## 7. Risks
 
 | Risk | Answer |

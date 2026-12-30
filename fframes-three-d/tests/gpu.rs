@@ -233,3 +233,29 @@ fn gpu_casters_beyond_the_shadow_bounds_cast() {
         assert!(shaded < lit * 0.6, "{name}: {shaded} {lit}");
     }
 }
+
+#[test]
+fn gpu_tone_mapping_matches_cpu() {
+    let Some(()) = Renderer::new(1, 1).gpu().uses_gpu().then_some(()) else {
+        eprintln!("no GPU, skipped");
+        return;
+    };
+    let mut scene = Scene::new();
+    for i in 0..64 {
+        let (x, y) = ((i % 8) as f32, (i / 8) as f32);
+        let light = 0.02 * 2.0f32.powf(y * 1.3);
+        let color = Rgb::linear(light, light * x / 7.0, light * (1.0 - x / 7.0));
+        let tile = Node::mesh(Geometry::plane(1.0, 1.0), Material::unlit(color));
+        scene.add(tile.at(x - 3.5, y - 3.5, 0.0));
+    }
+    let camera = Camera::orthographic(8.0).at(0.0, 0.0, 5.0);
+    for tone in [ToneMapping::Aces, ToneMapping::Neutral, ToneMapping::AgX] {
+        let renderer = Renderer::new(64, 64).tone_mapping(tone);
+        let a = renderer.clone().gpu().render_pixels(&scene, &camera);
+        let b = renderer.cpu().render_pixels(&scene, &camera);
+        let most = (a.rgba.iter().zip(&b.rgba))
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(most.unwrap() <= 3, "{tone:?}: {most:?}");
+    }
+}

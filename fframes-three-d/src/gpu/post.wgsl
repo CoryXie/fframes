@@ -6,7 +6,7 @@ struct Post {
     dof: vec4f,
     // threshold, knee, up weight, strength
     bloom: vec4f,
-    // exposure, tone mapping (0 linear, 1 aces, 2 neutral), has bloom, accumulate weight
+    // exposure, tone mapping (0 linear, 1 aces, 2 neutral, 3 agx), has bloom, accumulate weight
     encode: vec4f,
     // texel size of the source (1 / width, 1 / height), 0, 0
     texel: vec4f,
@@ -298,6 +298,31 @@ fn bayer(p: vec2i) -> f32 {
     return (f32(4 * fine + coarse) + 0.5) / 16.0;
 }
 
+fn agx_bend(x: f32, power: f32) -> f32 { return x / pow(1.0 + pow(x, power), 1.0 / power); }
+fn agx_curve(v: f32) -> f32 {
+    let x = clamp((log2(max(v, 1e-10)) + 9.301714) / 13.354983, 0.0, 1.0) - 0.494808;
+    if (x < 0.0) {
+        return 0.424476 - 0.424476 * agx_bend(-x * 1.574283 / 0.424476, 1.702518) / agx_bend(0.494808 * 1.574283 / 0.424476, 1.702518);
+    }
+    return 0.424476 + 0.575524 * agx_bend(x * 1.574283 / 0.575524, 1.592425) / agx_bend(0.505192 * 1.574283 / 0.575524, 1.592425);
+}
+// The default look of Blender, a fit.
+fn agx(color: vec3f) -> vec3f {
+    let input = mat3x3f(
+        vec3f(0.731106, 0.079635, 0.058306),
+        vec3f(0.212655, 0.811037, 0.121210),
+        vec3f(0.056239, 0.109328, 0.820484),
+    );
+    let output = mat3x3f(
+        vec3f(1.324741, -0.094606, -0.084650),
+        vec3f(-0.250524, 1.119187, -0.148267),
+        vec3f(-0.074217, -0.024581, 1.232917),
+    );
+    let v = input * color;
+    let mapped = clamp(output * vec3f(agx_curve(v.x), agx_curve(v.y), agx_curve(v.z)), vec3f(0.0), vec3f(1.0));
+    return select(pow((mapped + 0.055) / 1.055, vec3f(2.4)), mapped / 12.92, mapped <= vec3f(0.04045));
+}
+
 // Adds the bloom, applies the exposure and the tone mapping, and encodes premultiplied sRGB
 // with ordered dithering.
 @fragment
@@ -320,6 +345,8 @@ fn fs_encode(in: FullscreenOut) -> @location(0) vec4f {
         mapped = aces(straight);
     } else if (tone == 2) {
         mapped = clamp(neutral(straight), vec3f(0.0), vec3f(1.0));
+    } else if (tone == 3) {
+        mapped = agx(straight);
     }
     let a8 = floor(alpha * 255.0 + 0.5) / 255.0;
     let dither = (bayer(p) - 0.5) / 255.0;

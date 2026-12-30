@@ -98,6 +98,7 @@
 mod animation;
 mod camera;
 mod color;
+mod daylight;
 mod environment;
 mod geometry;
 mod gltf;
@@ -116,6 +117,7 @@ mod waves;
 pub use animation::{AnimationClip, Channel, Interpolation, Keyframes};
 pub use camera::{Camera, Focus};
 pub use color::Rgb;
+pub use daylight::Daylight;
 pub use environment::{Environment, EnvironmentMap, SoftBox, Studio};
 pub use geometry::{
     Geometry, Glyph, GlyphShapes, MorphTarget, Shape, SkinWeights, StlError, TextError,

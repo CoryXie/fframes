@@ -7,7 +7,7 @@ use glam::{Mat3, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
 use super::reflection::{MAX_LEVELS, level_count};
-use crate::color::linear_to_srgb;
+use crate::color::{linear_to_srgb, srgb_to_linear};
 
 /// Glow around bright pixels, like the three.js `UnrealBloomPass`.
 ///
@@ -60,6 +60,10 @@ pub enum ToneMapping {
     /// [`Renderer::exposure`](super::Renderer::exposure), or [`ToneMapping::Linear`] for exact
     /// flat colors.
     Neutral,
+    /// The default look of Blender (AgX): soft highlights, and bright colors that fade to white
+    /// as on film instead of turning into a flat patch. It has less contrast than
+    /// [`ToneMapping::Aces`]. Best for realistic pictures with strong light.
+    AgX,
 }
 
 /// An image of linear premultiplied colors, row major. The bloom and the reflection filter
@@ -237,6 +241,38 @@ fn neutral(mut color: Vec3) -> Vec3 {
     color.lerp(Vec3::splat(new_peak), g).max(Vec3::ZERO)
 }
 
+/// A fit of the `AgX` view of Blender 5.3. The mean difference is 0.002, of the sRGB value.
+fn agx(color: Vec3) -> Vec3 {
+    const INPUT: Mat3 = Mat3::from_cols(
+        Vec3::new(0.731106, 0.079635, 0.058306),
+        Vec3::new(0.212655, 0.811037, 0.121210),
+        Vec3::new(0.056239, 0.109328, 0.820484),
+    );
+    const OUTPUT: Mat3 = Mat3::from_cols(
+        Vec3::new(1.324741, -0.094606, -0.084650),
+        Vec3::new(-0.250524, 1.119187, -0.148267),
+        Vec3::new(-0.074217, -0.024581, 1.232917),
+    );
+    const LOW: f32 = -9.301714;
+    const HIGH: f32 = 4.053269;
+    // An S curve over the stops of light with a straight part of this slope in the middle.
+    const MIDDLE: f32 = 0.494808;
+    const VALUE: f32 = 0.424476;
+    const SLOPE: f32 = 1.574283;
+    let curve = |v: f32| {
+        let x = ((v.max(1e-10).log2() - LOW) / (HIGH - LOW)).clamp(0.0, 1.0) - MIDDLE;
+        let (reach, room, power) = if x < 0.0 {
+            (MIDDLE, VALUE, 1.702518)
+        } else {
+            (1.0 - MIDDLE, 1.0 - VALUE, 1.592425)
+        };
+        let bend = |x: f32| x / (1.0 + x.powf(power)).powf(1.0 / power);
+        VALUE + room.copysign(x) * bend(x.abs() * SLOPE / room) / bend(reach * SLOPE / room)
+    };
+    let mapped = OUTPUT * (INPUT * color).map(curve);
+    (mapped.clamp(Vec3::ZERO, Vec3::ONE)).map(srgb_to_linear)
+}
+
 const LUT_SIZE: usize = 16384;
 
 /// The sRGB bytes of `LUT_SIZE` linear values in `0..1`.
@@ -277,6 +313,7 @@ pub(crate) fn encode(
                     ToneMapping::Linear => straight.clamp(Vec3::ZERO, Vec3::ONE),
                     ToneMapping::Aces => aces(straight),
                     ToneMapping::Neutral => neutral(straight).clamp(Vec3::ZERO, Vec3::ONE),
+                    ToneMapping::AgX => agx(straight),
                 };
                 let a8 = (alpha * 255.0 + 0.5) as u8;
                 let alpha = f32::from(a8) / 255.0;
@@ -413,4 +450,25 @@ pub(crate) fn depth_of_field(
             *out = sum / count;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agx_is_that_of_blender() {
+        // Linear colors, and what the `AgX` view of Blender 5.3 makes of them.
+        let (mut total, mut count) = (0.0, 0.0);
+        for line in include_str!("../../tests/reference/agx.txt").lines() {
+            let v: Vec<f32> = line.split(' ').map(|v| v.parse().unwrap()).collect();
+            let found = agx(Vec3::new(v[0], v[1], v[2])).map(linear_to_srgb);
+            let away = (found - Vec3::new(v[3], v[4], v[5])).abs();
+            // Only the dark channel of very saturated colors is off by more than 0.02.
+            assert!(away.max_element() < 0.08, "{line}: {found}");
+            total += away.element_sum();
+            count += 3.0;
+        }
+        assert!(total / count < 0.012, "{}", total / count);
+    }
 }

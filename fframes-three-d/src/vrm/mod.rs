@@ -138,6 +138,37 @@ impl Model {
         true
     }
 
+    /// Turns a bone from its rest in the axes of [`Model::turn`], but whatever the bones above it do.
+    /// Those have to have their pose already.
+    pub(crate) fn aim(
+        &self,
+        scene: &mut Scene,
+        instance: &ModelInstance,
+        bone: &str,
+        turn: Quat,
+    ) -> bool {
+        let Some(character) = self.character.as_deref() else {
+            return false;
+        };
+        let Some(&id) = character.bones.get(bone) else {
+            return false;
+        };
+        let axes = character.axes();
+        let turn = axes * turn * axes.inverse() * character.rest(id);
+        let node = instance.node(id);
+        let root = rotation(&scene.world_matrix(instance.root));
+        let above = scene[node].parent();
+        let above = above.map_or(Quat::IDENTITY, |p| rotation(&scene.world_matrix(p)));
+        scene[node].rotation = (above.inverse() * root * turn).normalize();
+        true
+    }
+
+    /// The rotation of a bone at rest, in the space of the model.
+    pub(crate) fn rest_of(&self, bone: &str) -> Option<Quat> {
+        let character = self.character.as_deref()?;
+        Some(character.rest(*character.bones.get(bone)?))
+    }
+
     /// The direction that a character looks to at rest: +Z, and -Z for those of VRM 0.x.
     pub fn front(&self) -> Vec3 {
         self.character.as_deref().map_or(Vec3::Z, |c| c.front)

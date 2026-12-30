@@ -266,6 +266,9 @@ impl Video for MyVideo<'_> {
 - 3D shots (products, devices, logos in a material, camera moves through a set) come from
   `fframes::three_d` (feature `3d`), a three.js style scene graph that renders into an `<image>` with SVG below
   and above it. Build the scene once, pose it per frame. See `references/3d.md`.
+- A story with people who walk, sit, take things and talk (anime characters, `.vrm`): write it as a
+  `Play`. It stages the actors, moves the mouths, cuts between the shots and reviews itself. Read
+  `references/films.md` first.
 
 ## 5. Sound
 

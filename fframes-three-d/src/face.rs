@@ -431,6 +431,11 @@ impl LipSync {
         Self { steps }.smooth(0.03)
     }
 
+    /// The length of the speech in seconds.
+    pub fn length(&self) -> f32 {
+        self.steps.len() as f32 / STEPS
+    }
+
     /// The mouth at `time` seconds. It is closed before and after the speech.
     pub fn at(&self, time: f32) -> Mouth {
         let x = time * STEPS;

@@ -36,6 +36,16 @@ impl Scene {
         let Some(upper) = self[lower].parent() else {
             return false;
         };
+        self.bend_limb([upper, lower, end], target, bend)
+    }
+
+    /// [`Scene::reach`] for limbs with more bones between those that turn.
+    pub(crate) fn bend_limb(
+        &mut self,
+        [upper, lower, end]: [NodeId; 3],
+        target: Vec3,
+        bend: Option<Vec3>,
+    ) -> bool {
         let direction = self.world_rotation(end);
         let place = |s: &Self, id: NodeId| s.world_position(id);
         let (a, b, c) = (place(self, upper), place(self, lower), place(self, end));

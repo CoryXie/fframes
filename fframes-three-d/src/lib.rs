@@ -115,6 +115,7 @@ mod look;
 mod material;
 pub mod math;
 pub mod noise;
+mod play;
 mod render;
 mod report;
 mod scene;
@@ -148,6 +149,10 @@ pub use material::{
     Wrinkles,
 };
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
+pub use play::{
+    CastError, Film, Flaw, FlawKind, Gesture, Hand, Line, Look, Place, Play, Role, Shot,
+    SoundError, Subtitle,
+};
 pub use render::{Bloom, LinearPixels, Pixels, Renderer, ToneMapping};
 pub use report::{Finding, Report};
 pub use scene::{

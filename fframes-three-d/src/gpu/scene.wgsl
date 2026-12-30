@@ -78,7 +78,7 @@ struct Draw {
     flags: vec4f,
     // has map, has emissive map, has metal rough map, receives shadows
     maps: vec4f,
-    // has uv, has color, reflection, 0
+    // has uv, has color, reflection, blended but hides what is behind
     attrs: vec4f,
     // the uv repeat and offset of each map: color, emissive, metal rough, normal, occlusion
     uv_transforms: array<vec4f, 5>,
@@ -89,7 +89,7 @@ struct Draw {
 // The pipeline constants of a material (`Variant` in `mod.rs`). A material compiles only the
 // paths that it uses. This keeps the shader small enough to run at full SIMD width. The
 // background and particle pipelines use the default values.
-override SHADING: u32 = 0u; // 0 standard, 1 unlit, 2 shadow catcher, 3 normals
+override SHADING: u32 = 0u; // 0 standard, 1 unlit, 2 shadow catcher, 3 normals, 4 drawing
 override ENVIRONMENT: u32 = 255u; // 0 none, 1 studio, 2 map, 255 from the frame
 override CLEARCOAT: bool = true;
 override TEXTURED: bool = true;
@@ -115,6 +115,37 @@ override NORMAL_MAP: bool = false;
 @group(1) @binding(4) var tex_sampler: sampler;
 @group(1) @binding(5) var normal_tex: texture_2d<f32>;
 @group(1) @binding(6) var ao_tex: texture_2d<f32>;
+
+// The light of a drawing, `Toon` in `material.rs`.
+struct Toon {
+    // rgb, shift
+    shade: vec4f,
+    // rgb, hardness
+    matcap: vec4f,
+    // rgb, power
+    rim: vec4f,
+    // rgb of an outline, how much light changes it (-1 for other surfaces)
+    ink: vec4f,
+    // lift and lighting of the rim, evenness, scale of the shift
+    more: vec4f,
+    // xy place and z turn of the textures, 1 when they move
+    motion: vec4f,
+    // which maps there are: shade, shift, matcap, rim
+    has: vec4f,
+    // the uv repeat and offset of each map: shade, shift, rim, motion
+    uv_transforms: array<vec4f, 4>,
+}
+@group(2) @binding(0) var<uniform> toon: Toon;
+@group(2) @binding(1) var shade_tex: texture_2d<f32>;
+@group(2) @binding(2) var shift_tex: texture_2d<f32>;
+@group(2) @binding(3) var matcap_tex: texture_2d<f32>;
+@group(2) @binding(4) var rim_tex: texture_2d<f32>;
+@group(2) @binding(5) var motion_tex: texture_2d<f32>;
+
+fn toon_uv(uv: vec2f, index: i32) -> vec2f {
+    let t = toon.uv_transforms[index];
+    return uv * t.xy + t.zw;
+}
 
 // The smoothstep of `render/shade.rs`. The formula is explicit, so that both renderers
 // compute the same value.
@@ -358,15 +389,34 @@ fn fs_main(in: VertexOut) -> FragmentOut {
     let dnx = dpdx(n_smooth);
     let dny = dpdy(n_smooth);
     let normal_variation = dot(dnx, dnx) + dot(dny, dny);
+    // The textures of a drawing can move (`Toon::place`).
+    var at = in.uv;
+    var turned = vec2f(1.0, 0.0);
+    var shade_color = vec3f(1.0);
+    var shift = 0.0;
+    var rim_color = vec3f(1.0);
+    if (SHADING == 4u) {
+        if (toon.motion.w > 0.5) {
+            let speed = textureSample(motion_tex, tex_sampler, toon_uv(in.uv, 3)).b;
+            let angle = toon.motion.z * speed;
+            turned = vec2f(cos(angle), sin(angle));
+            let v = in.uv - 0.5;
+            at = vec2f(turned.x * v.x + turned.y * v.y, turned.x * v.y - turned.y * v.x)
+                + 0.5 + toon.motion.xy * speed;
+        }
+        shade_color = textureSample(shade_tex, tex_sampler, toon_uv(at, 0)).rgb;
+        shift = textureSample(shift_tex, tex_sampler, toon_uv(at, 1)).r;
+        rim_color = textureSample(rim_tex, tex_sampler, toon_uv(at, 2)).rgb;
+    }
     var texel = vec4f(1.0);
     var emissive_texel = vec4f(1.0);
     var mr_texel = vec4f(1.0);
     var ao_texel = vec4f(1.0);
     if (TEXTURED) {
-        texel = textureSample(map_tex, tex_sampler, map_uv(in.uv, 0));
-        emissive_texel = textureSample(emissive_tex, tex_sampler, map_uv(in.uv, 1));
-        mr_texel = textureSample(mr_tex, tex_sampler, map_uv(in.uv, 2));
-        ao_texel = textureSample(ao_tex, tex_sampler, map_uv(in.uv, 4));
+        texel = textureSample(map_tex, tex_sampler, map_uv(at, 0));
+        emissive_texel = textureSample(emissive_tex, tex_sampler, map_uv(at, 1));
+        mr_texel = textureSample(mr_tex, tex_sampler, map_uv(at, 2));
+        ao_texel = textureSample(ao_tex, tex_sampler, map_uv(at, 4));
     }
     // The normal map, and the directions of +U and +V on the triangle (`uv_directions` in
     // `shade.rs`).
@@ -374,7 +424,7 @@ fn fs_main(in: VertexOut) -> FragmentOut {
     var dpdu = vec3f(0.0);
     var dpdv = vec3f(0.0);
     if (NORMAL_MAP) {
-        let uv = map_uv(in.uv, 3);
+        let uv = map_uv(at, 3);
         normal_texel = textureSample(normal_tex, tex_sampler, uv);
         let uv_x = dpdx(uv);
         let uv_y = dpdy(uv);
@@ -382,6 +432,7 @@ fn fs_main(in: VertexOut) -> FragmentOut {
         let duvx = uv_x * uv_step;
         let duvy = uv_y * uv_step;
         let side = sign(duvx.x * duvy.y - duvy.x * duvx.y);
+        // These are the axes of the texture as it lies now, also when it has turned.
         dpdu = (dx * duvy.y - dy * duvx.y) * side;
         dpdv = (dy * duvx.x - dx * duvy.x) * side;
     }
@@ -425,7 +476,7 @@ fn fs_main(in: VertexOut) -> FragmentOut {
     // The shadow maps come next. Each map needs sixteen samples and many registers. Few
     // other values are live at this point.
     var shadows = vec2f(1.0);
-    if (SHADING == 0u && draw.maps.w > 0.5) {
+    if ((SHADING == 0u || SHADING == 4u) && draw.maps.w > 0.5) {
         shadows = shadow_factors(world, face);
     }
     var n = n_smooth;
@@ -437,7 +488,8 @@ fn fs_main(in: VertexOut) -> FragmentOut {
     }
     // A back face, or a smooth normal that points away from the camera near a silhouette,
     // turns around.
-    if (dot(n, face) < 0.0) {
+    // An outline keeps the normal of its mesh, though its inside shows.
+    if (dot(n, face) < 0.0 && !(SHADING == 4u && toon.ink.w >= 0.0)) {
         n = -n;
     }
 
@@ -450,6 +502,9 @@ fn fs_main(in: VertexOut) -> FragmentOut {
         rgb = base + emissive;
     } else if (SHADING == 3u) {
         rgb = n * 0.5 + 0.5;
+    } else if (SHADING == 4u) {
+        rgb = drawing(in.rel, base, n, v, occlusion, shadows, toon.shade.rgb * shade_color,
+            toon.shade.w + shift * toon.more.w * toon.has.y, rim_color) + emissive;
     } else if (SHADING == 2u) {
         var shadow = 1.0;
         for (var i = 0; i < light_count(); i++) {
@@ -483,6 +538,10 @@ fn fs_main(in: VertexOut) -> FragmentOut {
     // An opaque surface covers its pixels whatever the alpha of its texture.
     if (draw.flags.w < 0.5) {
         alpha = 1.0;
+    }
+    // Where a surface that hides others is clear, it hides nothing.
+    if (draw.attrs.w > 0.5 && alpha <= 1.0 / 255.0) {
+        discard;
     }
     if (draw.flags.y > 0.5) {
         out.color = vec4f(rgb * alpha, 0.0);
@@ -627,6 +686,67 @@ fn standard(rel: vec3f, screen: vec2f, base: vec3f, n: vec3f, face: vec3f, v: ve
         direct += lit;
     }
     return direct + indirect;
+}
+
+// The color of a drawing, `drawing` in `shade.rs`.
+fn drawing(rel: vec3f, base: vec3f, n: vec3f, v: vec3f, occlusion: f32, shadows: vec2f, shade_color: vec3f, shift: f32, rim_color: vec3f) -> vec3f {
+    let edge = clamp(1.0 - dot(n, v) + toon.more.x, 0.0, 1.0);
+    var rim = toon.rim.rgb * pow(edge, max(toon.rim.w, 1e-5));
+    if (toon.has.z > 0.5) {
+        let x = normalize_or(vec3f(v.z, 0.0, -v.x), vec3f(1.0, 0.0, 0.0));
+        let y = cross(v, x);
+        let uv = vec2f(dot(x, n), -dot(y, n)) * 0.495 + 0.5;
+        rim += toon.matcap.rgb * textureSampleLevel(matcap_tex, tex_sampler, uv, 0.0).rgb;
+    }
+    rim *= rim_color;
+    var color = vec3f(0.0);
+    var light = vec3f(0.0);
+    let half = max(1.0 - toon.matcap.w, 1e-3);
+    for (var i = 0; i < light_count(); i++) {
+        let lamp = &frame.lights[i];
+        let kind = i32(lamp.color.w);
+        var l = vec3f(0.0);
+        var radiance = lamp.color.rgb / PI;
+        var visible = 1.0;
+        if (kind == 0) {
+            l = -lamp.direction.xyz;
+            let index = i32(lamp.params.z);
+            if (index >= 0 && index <= 1) {
+                visible = shadows[index];
+            }
+        } else {
+            let d = (lamp.position.xyz - frame.camera.xyz) - rel;
+            let dist = length(d);
+            l = d / max(dist, 1e-6);
+            radiance *= attenuation(dist, lamp.position.w, lamp.direction.w);
+            if (kind == 2) {
+                radiance *= smooth_step(lamp.params.x, lamp.params.y, dot(-l, lamp.direction.xyz));
+            }
+        }
+        let lit = clamp((dot(n, l) + shift + half) / (2.0 * half), 0.0, 1.0) * visible;
+        color += radiance * mix(shade_color, base, lit);
+        light += radiance;
+    }
+    let even = (around(vec3f(0.0, 1.0, 0.0)) + around(vec3f(0.0, -1.0, 0.0))) * 0.5;
+    let ambient = mix(around(n), even, clamp(toon.more.z, 0.0, 1.0)) * occlusion;
+    let lighting = toon.more.y;
+    let sum = color + base * ambient + rim * (1.0 - lighting) + rim * lighting * (light + ambient);
+    if (toon.ink.w >= 0.0) {
+        return toon.ink.rgb * mix(vec3f(1.0), sum, toon.ink.w);
+    }
+    return sum;
+}
+
+// The light from all around on a surface that looks to `n`.
+fn around(n: vec3f) -> vec3f {
+    var sum = frame.ambient.rgb / PI;
+    if (frame.ambient.w > 0.5) {
+        sum += mix(frame.hemi_ground.rgb, frame.hemi_sky.rgb, n.y * 0.5 + 0.5) / PI;
+    }
+    if (env_kind() != 0) {
+        sum += env_irradiance(n) * draw.emissive.w;
+    }
+    return sum;
 }
 
 // The background.

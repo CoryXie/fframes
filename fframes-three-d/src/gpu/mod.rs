@@ -159,6 +159,20 @@ struct DrawUniform {
     detail: [f32; 4],
 }
 
+/// `Toon` in `scene.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ToonUniform {
+    shade: [f32; 4],
+    matcap: [f32; 4],
+    rim: [f32; 4],
+    ink: [f32; 4],
+    more: [f32; 4],
+    motion: [f32; 4],
+    has: [f32; 4],
+    uv_transforms: [[f32; 4]; 4],
+}
+
 /// `Post` in `post.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -272,6 +286,7 @@ impl Variant {
         Self {
             lights: 0,
             shading: match m.shading {
+                Shading::Standard if m.toon.is_some() => 4,
                 Shading::Standard => 0,
                 Shading::Unlit => 1,
                 Shading::ShadowCatcher => 2,
@@ -343,6 +358,7 @@ pub(crate) struct Gpu {
     scene_module: wgpu::ShaderModule,
     frame_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
+    toon_layout: wgpu::BindGroupLayout,
     shadow_layout: wgpu::BindGroupLayout,
     shadow_draw_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
@@ -698,6 +714,17 @@ impl Gpu {
                 float_2d(6),
             ],
         );
+        let toon_layout = bind_group_layout(
+            "toon",
+            &[
+                uniform(0, false, wgpu::ShaderStages::FRAGMENT),
+                float_2d(1),
+                float_2d(2),
+                float_2d(3),
+                float_2d(4),
+                float_2d(5),
+            ],
+        );
         let shadow_layout = bind_group_layout(
             "shadow pass",
             &[uniform(0, false, wgpu::ShaderStages::VERTEX)],
@@ -726,8 +753,10 @@ impl Gpu {
                 ..Default::default()
             })
         };
-        let scene_pipeline_layout =
-            pipeline_layout("scene", &[Some(&frame_layout), Some(&draw_layout)]);
+        let scene_pipeline_layout = pipeline_layout(
+            "scene",
+            &[Some(&frame_layout), Some(&draw_layout), Some(&toon_layout)],
+        );
         let shadow_pipeline_layout =
             pipeline_layout("shadow", &[Some(&shadow_layout), Some(&shadow_draw_layout)]);
         let frame_only_layout = pipeline_layout("frame only", &[Some(&frame_layout)]);
@@ -947,6 +976,7 @@ impl Gpu {
             scene_module,
             frame_layout,
             draw_layout,
+            toon_layout,
             shadow_layout,
             shadow_draw_layout,
             post_layout,
@@ -1292,6 +1322,67 @@ impl Gpu {
                 wgpu::BindingResource::TextureView(&occlusion),
             ],
         )
+    }
+
+    /// The bind group of the light of a drawing. Other surfaces do not read it.
+    fn toon_group(&self, material: Option<(&Material, bool)>) -> wgpu::BindGroup {
+        let plain = crate::Toon::default();
+        let (toon, has_uv) = material
+            .and_then(|(m, has_uv)| Some((m.drawn()?, has_uv)))
+            .unwrap_or((&plain, false));
+        let view = |t: &Option<Arc<Texture>>, on: bool| {
+            (t.as_ref().filter(|_| on)).map_or_else(|| self.white.clone(), |t| self.texture(t))
+        };
+        let maps = [
+            view(&toon.shade_map, has_uv),
+            view(&toon.shift_map, has_uv),
+            view(&toon.matcap, true),
+            view(&toon.rim_map, has_uv),
+            view(&toon.motion_map, has_uv),
+        ];
+        let place = |t: &Option<Arc<Texture>>| {
+            t.as_ref().map_or([1.0, 1.0, 0.0, 0.0], |t| {
+                [t.repeat.x, t.repeat.y, t.offset.x, t.offset.y]
+            })
+        };
+        let has = |on: bool| f32::from(on);
+        let (ink, lighting) = toon.ink.unwrap_or((crate::Rgb::BLACK, -1.0));
+        let scroll = toon.scroll * toon.time;
+        let uniform = ToonUniform {
+            shade: toon.shade.0.extend(toon.shift).to_array(),
+            matcap: toon.matcap_color.0.extend(toon.hardness).to_array(),
+            rim: toon.rim.0.extend(toon.rim_power).to_array(),
+            ink: ink.0.extend(lighting).to_array(),
+            more: [
+                toon.rim_lift,
+                toon.rim_lighting.clamp(0.0, 1.0),
+                toon.evenness,
+                toon.shift_scale,
+            ],
+            motion: [scroll.x, scroll.y, toon.spin * toon.time, has(toon.moves())],
+            has: [
+                has(toon.shade_map.is_some()),
+                has(toon.shift_map.is_some() && has_uv),
+                has(toon.matcap.is_some()),
+                has(toon.rim_map.is_some()),
+            ],
+            uv_transforms: [
+                place(&toon.shade_map),
+                place(&toon.shift_map),
+                place(&toon.rim_map),
+                place(&toon.motion_map),
+            ],
+        };
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("toon"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let [a, b, c, d, e] = maps.each_ref().map(wgpu::BindingResource::TextureView);
+        let uniform = buffer.as_entire_binding();
+        self.bind_group("toon", &self.toon_layout, &[uniform, a, b, c, d, e])
     }
 
     /// A bind group of `post.wgsl` with the uniform in `slot` of the post buffer. The
@@ -1698,8 +1789,20 @@ impl Gpu {
             .iter()
             .map(|item| self.draw_group(cx, item.material))
             .collect();
+        let toon_groups: Vec<Option<wgpu::BindGroup>> = (items.iter())
+            .map(|item| {
+                item.material.drawn()?;
+                let has_uv = item.uniform.attrs[0] > 0.5;
+                Some(self.toon_group(Some((item.material, has_uv))))
+            })
+            .collect();
+        let no_toon = self.toon_group(None);
+        let groups = |slot: usize| {
+            let toon = toon_groups[slot].as_ref().unwrap_or(&no_toon);
+            [&draw_groups[slot], toon]
+        };
         let draw_meshes = |pass: &mut wgpu::RenderPass<'_>, reflection_pass: bool| {
-            self.draw_items(pass, &items, &order, &draw_groups, cx, reflection_pass);
+            self.draw_items(pass, &items, &order, &groups, cx, reflection_pass);
         };
 
         let mut encoder = self
@@ -2010,12 +2113,12 @@ impl Gpu {
 
     /// Draws the meshes in `order`. The reflection pass skips the reflectors and culls the
     /// other faces, because the mirror turns the triangles around.
-    fn draw_items(
+    fn draw_items<'g>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         items: &[DrawItem],
         order: &[usize],
-        draw_groups: &[wgpu::BindGroup],
+        groups: &dyn Fn(usize) -> [&'g wgpu::BindGroup; 2],
         cx: &FrameContext,
         reflection_pass: bool,
     ) {
@@ -2039,7 +2142,9 @@ impl Gpu {
                 variant: item.variant,
                 reflection_pass,
             }));
-            pass.set_bind_group(1, &draw_groups[slot], &[(slot as u64 * DRAW_STRIDE) as u32]);
+            let [draw, toon] = groups(slot);
+            pass.set_bind_group(1, draw, &[(slot as u64 * DRAW_STRIDE) as u32]);
+            pass.set_bind_group(2, toon, &[]);
             item.draw(pass, cx);
         }
     }
@@ -2393,7 +2498,7 @@ fn draw_uniform(mesh: &Mesh, model: Mat4, normal_matrix: Mat4) -> DrawUniform {
                         .is_some_and(|i| !i.colors.is_empty()),
             ),
             m.reflection,
-            0.0,
+            f32::from(m.is_blended() && m.depth_write),
         ],
         uv_transforms,
         detail: [
@@ -2492,6 +2597,7 @@ fn batch(items: &mut Vec<DrawItem>, streamed: &mut Vec<Vertex>) -> Vec<u32> {
         if item.vertices.is_none()
             || item.first_instance != 0
             || item.material.is_blended()
+            || item.material.drawn().is_some()
             || item.index_count > BATCH_MAX_INDICES
         {
             continue;
@@ -2597,7 +2703,9 @@ fn draw_order(items: &[DrawItem]) -> Vec<usize> {
                 .pipeline_rank()
                 .cmp(&ib.pipeline_rank())
                 .then(ia.depth.total_cmp(&ib.depth)),
-            (true, true) => ib.depth.total_cmp(&ia.depth),
+            (true, true) => {
+                (ia.material.order.cmp(&ib.material.order)).then(ib.depth.total_cmp(&ia.depth))
+            }
         }
     });
     order

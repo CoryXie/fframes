@@ -2,6 +2,7 @@
 //! (the CPU backend, the Skia backend, the wasm editor) and gives the same pixels on all
 //! of them.
 
+pub(crate) mod outline;
 pub(crate) mod plan;
 mod post;
 pub(crate) mod prepare;
@@ -10,6 +11,7 @@ pub(crate) mod reflection;
 pub(crate) mod shade;
 pub(crate) mod shadow;
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::{Vec2, Vec4};
@@ -18,6 +20,7 @@ use rayon::prelude::*;
 pub use post::{Bloom, ToneMapping};
 
 use crate::{Camera, PathTracing, Scene};
+use outline::with_outlines;
 use plan::Plan;
 use prepare::{Viewport, World};
 use raster::Blended;
@@ -332,6 +335,8 @@ impl Renderer {
     /// The average of the moments as an image. It stays on the GPU when the backend shares
     /// its GPU.
     pub(crate) fn image(&self, moments: &[(&Scene, &Camera)]) -> fframes_media::ImageData<'static> {
+        let lined = lined(moments);
+        let moments = &pairs(&lined);
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if self.gpu
             && self.path_tracing.is_none()
@@ -344,6 +349,8 @@ impl Renderer {
 
     /// The average of the moments as pixels.
     fn pixels(&self, moments: &[(&Scene, &Camera)]) -> Pixels {
+        let lined = lined(moments);
+        let moments = &pairs(&lined);
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if self.gpu
             && self.path_tracing.is_none()
@@ -362,6 +369,8 @@ impl Renderer {
 
     /// The average of the moments before bloom and tone mapping.
     fn cpu_light(&self, moments: &[(&Scene, &Camera)]) -> Vec<Vec4> {
+        let lined = lined(moments);
+        let moments = &pairs(&lined);
         if let Some(settings) = &self.path_tracing {
             let size = (self.width as usize, self.height as usize);
             return crate::trace::render(moments, size, settings, self.gpu);
@@ -400,6 +409,7 @@ impl Renderer {
 
     /// Premultiplied linear HDR pixels, before bloom and tone mapping.
     fn render_hdr(&self, scene: &Scene, camera: &Camera) -> Vec<Vec4> {
+        let scene = &*with_outlines(scene, camera);
         let (width, height) = (self.width as usize, self.height as usize);
         if let Some(settings) = &self.path_tracing {
             return crate::trace::render(&[(scene, camera)], (width, height), settings, self.gpu);
@@ -482,6 +492,19 @@ impl Renderer {
     }
 }
 
+/// The moments with the lines around anime characters. It does nothing when they are there.
+fn lined<'s>(moments: &[(&'s Scene, &'s Camera)]) -> Vec<(Cow<'s, Scene>, &'s Camera)> {
+    (moments.iter())
+        .map(|(scene, camera)| (with_outlines(scene, camera), *camera))
+        .collect()
+}
+
+fn pairs<'a>(moments: &'a [(Cow<'_, Scene>, &'a Camera)]) -> Vec<(&'a Scene, &'a Camera)> {
+    (moments.iter())
+        .map(|(scene, camera)| (&**scene, *camera))
+        .collect()
+}
+
 /// The moments of a shutter that is centered on the frame, in `-0.5..0.5`.
 pub(crate) fn shutter_offsets(samples: usize) -> impl Iterator<Item = f32> {
     let samples = samples.max(1);
@@ -514,7 +537,15 @@ fn render_view(
         .map(Blended::Tri)
         .chain(sprites.iter().map(Blended::Sprite))
         .collect();
-    blended.sort_by(|a, b| b.depth().total_cmp(&a.depth()));
+    let order = |item: &Blended| match item {
+        Blended::Tri(t) => world.draws[t.draw as usize].material.order,
+        Blended::Sprite(_) => 0,
+    };
+    blended.sort_by(|a, b| {
+        order(a)
+            .cmp(&order(b))
+            .then(b.depth().total_cmp(&a.depth()))
+    });
     raster::rasterize(&raster::Frame {
         width: viewport.size.x as usize,
         height: viewport.size.y as usize,

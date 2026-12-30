@@ -1410,6 +1410,7 @@ dependencies = [
  "png 0.17.16",
  "pollster",
  "rayon",
+ "serde_json",
  "ttf-parser",
  "usvgr",
  "wgpu",

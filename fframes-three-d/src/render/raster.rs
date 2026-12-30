@@ -221,7 +221,9 @@ fn render_tile(
     for &bi in blended {
         match frame.blended[bi as usize] {
             Blended::Tri(t) => {
-                let additive = frame.draws[t.draw as usize].material.blending == Blending::Additive;
+                let material = frame.draws[t.draw as usize].material;
+                let additive = material.blending == Blending::Additive;
+                let writes = material.depth_write && !additive;
                 let r = t.bounds.intersect(tile);
                 for y in r.y0..r.y1 {
                     for x in r.x0..r.x1 {
@@ -243,9 +245,13 @@ fn render_tile(
                             continue;
                         }
                         let src = shade_tri(frame, t, center + centroid / mask.count_ones() as f32);
-                        for s in 0..ns {
+                        let covers = writes && src.w > 1.0 / 255.0;
+                        for (s, o) in samples.iter().enumerate() {
                             if mask & (1 << s) != 0 {
                                 colors[base + s] = blend(colors[base + s], src, additive);
+                                if covers {
+                                    depth[base + s] = t.key(center.x + o.x, center.y + o.y);
+                                }
                             }
                         }
                     }

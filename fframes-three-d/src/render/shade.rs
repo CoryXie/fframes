@@ -4,10 +4,10 @@ use std::f32::consts::PI;
 
 use glam::{Vec2, Vec3, Vec4};
 
-use super::prepare::{Draw, LightKind, Lights};
+use super::prepare::{Draw, LightInfo, LightKind, Lights};
 use super::reflection::ReflectionMap;
 use super::shadow::ShadowMap;
-use crate::material::Shading;
+use crate::material::{Drawn, Shading, turned};
 use crate::math::smoothstep;
 use crate::scene::{Background, Fog};
 use crate::{Blending, Environment};
@@ -87,15 +87,24 @@ pub(crate) fn shade(ctx: &ShadeContext, draw: &Draw, s: &Surface) -> Vec4 {
         s.face_normal
     };
     let mut n = if m.flat_shading { face } else { s.normal };
-    let sample = |map: &crate::Texture| map.sample_grad(s.uv, s.uv_dx, s.uv_dy);
+    let toon = m.drawn();
+    let (mut uv, mut turn) = (s.uv, Vec2::X);
+    if let Some(toon) = toon.filter(|t| t.moves()) {
+        (uv, turn) = toon.place(uv);
+    }
+    let (uv_dx, uv_dy) = (turned(s.uv_dx, turn), turned(s.uv_dy, turn));
+    let sample = |map: &crate::Texture| map.sample_grad(uv, uv_dx, uv_dy);
     if draw.has_uv
         && let Some(map) = &m.normal_map
     {
-        n = bend(n, s.dpdu, s.dpdv, sample(map), m.normal_scale);
+        let dpdu = s.dpdu * turn.x + s.dpdv * turn.y;
+        let dpdv = s.dpdv * turn.x - s.dpdu * turn.y;
+        n = bend(n, dpdu, dpdv, sample(map), m.normal_scale);
     }
     // A back face, or a smooth normal that points away from the camera near a silhouette,
     // turns around. A normal map bends the normal before, as for the front face.
-    if n.dot(face) < 0.0 {
+    // An outline keeps the normal of its mesh, though its inside shows.
+    if n.dot(face) < 0.0 && toon.is_none_or(|t| t.ink.is_none()) {
         n = -n;
     }
     let n_dot_v = n.dot(v).max(1e-4);
@@ -136,6 +145,24 @@ pub(crate) fn shade(ctx: &ShadeContext, draw: &Draw, s: &Surface) -> Vec4 {
                 }
             }
             return Vec4::new(0.0, 0.0, 0.0, (1.0 - lit) * m.opacity);
+        }
+        Shading::Standard if let Some(toon) = toon => {
+            let blank = |_: &crate::Texture| Vec4::ONE;
+            let drawn = if draw.has_uv {
+                toon.at(base, n, v, sample)
+            } else {
+                toon.at(base, n, v, blank)
+            };
+            let occlusion = match &m.ao_map {
+                Some(map) if draw.has_uv => sample(map).x,
+                _ => 1.0,
+            };
+            let rgb = drawing(ctx, draw, s, &drawn, n, face, occlusion);
+            let rgb = match toon.ink {
+                Some((color, lighting)) => color.0 * Vec3::ONE.lerp(rgb, lighting),
+                None => rgb,
+            };
+            rgb + emissive
         }
         Shading::Standard => standard(ctx, draw, s, base, n, face, v, n_dot_v) + emissive,
     };
@@ -179,6 +206,101 @@ pub(crate) fn uv_directions(e1: Vec3, e2: Vec3, d1: Vec2, d2: Vec2) -> (Vec3, Ve
         (e1 * d2.y - e2 * d1.y) * sign,
         (e2 * d1.x - e1 * d2.x) * sign,
     )
+}
+
+/// The direction to a light, its color at the surface, and the part of it that no shadow takes.
+fn arriving(
+    ctx: &ShadeContext,
+    draw: &Draw,
+    position: Vec3,
+    face: Vec3,
+    light: &LightInfo,
+) -> (Vec3, Vec3, f32) {
+    match &light.kind {
+        LightKind::Directional {
+            direction, shadow, ..
+        } => {
+            let l = -*direction;
+            let n_dot_l = face.dot(l);
+            let mut visible = 1.0;
+            if draw.receive_shadow
+                && n_dot_l > 0.0
+                && let Some(map) = ctx.shadow(*shadow)
+            {
+                visible = map.visibility(position, face, n_dot_l);
+            }
+            (l, light.color, visible)
+        }
+        LightKind::Point {
+            position: lamp,
+            distance,
+            decay,
+            ..
+        } => {
+            let d = *lamp - position;
+            let dist = d.length();
+            (
+                d / dist.max(1e-6),
+                light.color * attenuation(dist, *distance, *decay),
+                1.0,
+            )
+        }
+        LightKind::Spot {
+            position: lamp,
+            direction,
+            distance,
+            decay,
+            cos_outer,
+            cos_inner,
+            ..
+        } => {
+            let d = *lamp - position;
+            let dist = d.length();
+            let l = d / dist.max(1e-6);
+            let cone = smoothstep(*cos_outer, *cos_inner, (-l).dot(*direction));
+            (
+                l,
+                light.color * attenuation(dist, *distance, *decay) * cone,
+                1.0,
+            )
+        }
+    }
+}
+
+/// The color of a [`crate::Toon`] surface.
+fn drawing(
+    ctx: &ShadeContext,
+    draw: &Draw,
+    s: &Surface,
+    drawn: &Drawn,
+    n: Vec3,
+    face: Vec3,
+    occlusion: f32,
+) -> Vec3 {
+    let mut color = Vec3::ZERO;
+    let mut light = Vec3::ZERO;
+    for lamp in &ctx.lights.direct {
+        let (l, radiance, visible) = arriving(ctx, draw, s.position, face, lamp);
+        let radiance = radiance / PI;
+        let lit = drawn.lit(n.dot(l)) * visible;
+        color += radiance * drawn.shade.lerp(drawn.base, lit);
+        light += radiance;
+    }
+    let env = ctx.environment;
+    let around = |n: Vec3| {
+        let mut sum = ctx.lights.ambient / PI;
+        if let Some((sky, ground)) = ctx.lights.hemisphere {
+            sum += ground.lerp(sky, n.y * 0.5 + 0.5) / PI;
+        }
+        if !matches!(env, Environment::None) {
+            sum += env.irradiance(n) * draw.material.env_intensity;
+        }
+        sum
+    };
+    let evenness = draw.material.toon.as_ref().map_or(0.0, |t| t.evenness);
+    let even = (around(Vec3::Y) + around(Vec3::NEG_Y)) * 0.5;
+    let around = around(n).lerp(even, evenness.clamp(0.0, 1.0)) * occlusion;
+    color + drawn.base * around + drawn.glow() + drawn.sheen() * (light + around)
 }
 
 /// The metal and roughness PBR color of a surface: the direct light, then the ambient
@@ -225,50 +347,8 @@ fn standard(
 
     let mut direct = Vec3::ZERO;
     for light in &ctx.lights.direct {
-        let (l, radiance) = match &light.kind {
-            LightKind::Directional {
-                direction, shadow, ..
-            } => {
-                let l = -*direction;
-                let mut radiance = light.color;
-                let n_dot_l = face.dot(l);
-                if draw.receive_shadow
-                    && n_dot_l > 0.0
-                    && let Some(map) = ctx.shadow(*shadow)
-                {
-                    radiance *= map.visibility(s.position, face, n_dot_l);
-                }
-                (l, radiance)
-            }
-            LightKind::Point {
-                position,
-                distance,
-                decay,
-                ..
-            } => {
-                let d = *position - s.position;
-                let dist = d.length();
-                (
-                    d / dist.max(1e-6),
-                    light.color * attenuation(dist, *distance, *decay),
-                )
-            }
-            LightKind::Spot {
-                position,
-                direction,
-                distance,
-                decay,
-                cos_outer,
-                cos_inner,
-                ..
-            } => {
-                let d = *position - s.position;
-                let dist = d.length();
-                let l = d / dist.max(1e-6);
-                let cone = smoothstep(*cos_outer, *cos_inner, (-l).dot(*direction));
-                (l, light.color * attenuation(dist, *distance, *decay) * cone)
-            }
-        };
+        let (l, mut radiance, visible) = arriving(ctx, draw, s.position, face, light);
+        radiance *= visible;
         let n_dot_l = n.dot(l);
         if n_dot_l <= 0.0 || radiance.max_element() <= 0.0 {
             continue;

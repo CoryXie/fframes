@@ -137,7 +137,8 @@ pub use gltf::{Model, ModelCamera, ModelError, ModelInstance};
 pub use groom::Groom;
 pub use light::{DirectionalLight, Light, PointLight, Shadow, SpotLight};
 pub use material::{
-    Blending, Material, MaterialValue, Shading, Side, TextureChannel, ValueMap, Wrinkles,
+    Blending, Material, MaterialValue, Outline, Shading, Side, TextureChannel, Toon, ValueMap,
+    Wrinkles,
 };
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
 pub use render::{Bloom, LinearPixels, Pixels, Renderer, ToneMapping};
@@ -150,4 +151,5 @@ pub use strands::{Fur, Strand};
 pub use texture::Texture;
 pub use trace::PathTracing;
 pub use trace::film::TracedShot;
+pub use vrm::{Expression, Swing};
 pub use waves::Waves;

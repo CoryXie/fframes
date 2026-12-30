@@ -159,6 +159,7 @@ fn can_share(mesh: &Mesh) -> bool {
         && mesh.morph_weights.iter().all(|w| *w == 0.0)
         && dark
         && plain
+        && m.toon.is_none()
         && m.transmission <= 0.0
 }
 

@@ -131,6 +131,27 @@ struct Map {
     pad: u32,
 }
 
+/// The light of a drawing, for each material when there are any.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Toon {
+    /// The color in the shade and where the edge is.
+    shade: [f32; 4],
+    /// The color of the picture of a ball, and how sharp the edge is.
+    matcap: [f32; 4],
+    rim: [f32; 4],
+    /// The color of an outline and how much light changes it, -1 for other surfaces.
+    ink: [f32; 4],
+    /// The lift and the lighting of the rim, how even the light is, and the scale of the shift.
+    more: [f32; 4],
+    /// How far the textures are, their turn, and 1 when they move.
+    motion: [f32; 4],
+    /// The maps of the shade, the shift, the ball and the rim.
+    maps: [u32; 4],
+    motion_map: u32,
+    pad: [u32; 3],
+}
+
 /// Smoke in a box.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -306,6 +327,7 @@ struct SceneData {
     indices: Vec<u32>,
     triangles: Vec<[u32; 4]>,
     materials: Vec<Material>,
+    toons: Vec<Toon>,
     maps: Vec<Map>,
     texels: Vec<[u8; 4]>,
     emitters: Vec<Emitter>,
@@ -396,6 +418,8 @@ impl SceneData {
                     m.fog,
                     caustics::casts(m),
                     m.hair,
+                    m.drawn().is_some(),
+                    m.drawn().is_some_and(|toon| toon.ink.is_some()),
                 ];
                 let bits = (bits.iter().enumerate()).map(|(i, on)| u32::from(*on) << i);
                 Material {
@@ -439,6 +463,14 @@ impl SceneData {
                 }
             })
             .collect();
+
+        let toons = if world.draws.iter().any(|d| d.material.drawn().is_some()) {
+            (world.draws.iter())
+                .map(|draw| toon(draw, &mut images))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let mut cumulative = 0f64;
         let emitters = (tracer.emitters.iter().enumerate())
@@ -565,6 +597,7 @@ impl SceneData {
                 .map(|t| [t.v[0], t.v[1], t.v[2], t.draw])
                 .collect(),
             materials,
+            toons,
             maps: images.maps,
             texels: images.texels,
             emitters,
@@ -589,6 +622,43 @@ impl SceneData {
             culls,
             blends,
         }
+    }
+}
+
+fn toon(draw: &crate::render::prepare::Draw, images: &mut Images) -> Toon {
+    let Some(toon) = draw.material.drawn() else {
+        return Toon::zeroed();
+    };
+    let mut index = |map: &Option<Arc<Texture>>| {
+        let map = map.as_ref().filter(|_| draw.has_uv);
+        map.map_or(NONE, |map| images.add(map))
+    };
+    let maps = [&toon.shade_map, &toon.shift_map, &None, &toon.rim_map].map(&mut index);
+    let motion_map = index(&toon.motion_map);
+    // This one needs no texture coordinates.
+    let ball = toon.matcap.as_ref().map_or(NONE, |map| images.add(map));
+    let (ink, lighting) = toon.ink.unwrap_or((crate::Rgb::BLACK, -1.0));
+    let scroll = toon.scroll * toon.time;
+    Toon {
+        shade: toon.shade.0.extend(toon.shift).to_array(),
+        matcap: toon.matcap_color.0.extend(toon.hardness).to_array(),
+        rim: toon.rim.0.extend(toon.rim_power).to_array(),
+        ink: ink.0.extend(lighting).to_array(),
+        more: [
+            toon.rim_lift,
+            toon.rim_lighting.clamp(0.0, 1.0),
+            toon.evenness.clamp(0.0, 1.0),
+            toon.shift_scale,
+        ],
+        motion: [
+            scroll.x,
+            scroll.y,
+            toon.spin * toon.time,
+            f32::from(toon.moves()),
+        ],
+        maps: [maps[0], maps[1], ball, maps[3]],
+        motion_map,
+        pad: [0; 3],
     }
 }
 
@@ -701,7 +771,7 @@ impl Device {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::include_wgsl!("trace.wgsl"));
         // Both take the same buffers, also those that one of them does not read.
-        let entries: Vec<_> = (0..23)
+        let entries: Vec<_> = (0..24)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -983,6 +1053,8 @@ impl Device {
             self.buffer(&blocks, none),
         ];
         entries.extend(smoke.iter().map(wgpu::Buffer::as_entire_binding));
+        let toons = self.buffer(&data.toons, none);
+        entries.push(toons.as_entire_binding());
         let entries: Vec<_> = (entries.into_iter().enumerate())
             .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
@@ -991,6 +1063,7 @@ impl Device {
             .collect();
         let special = |m: &crate::Material| {
             m.hair
+                || m.toon.is_some()
                 || m.anisotropy > 0.0
                 || m.film_thickness > 0.0
                 || m.dispersion > 0.0
@@ -1169,6 +1242,7 @@ fn uniform_values(
         data.culls,
         tracer.haze.dims,
         !tracer.haze.choice.is_empty(),
+        !data.toons.is_empty(),
     ];
     let (fog, near, far, density) = match tracer.fog {
         None => (0, 0.0, 0.0, 0.0),

@@ -219,7 +219,7 @@ impl Tracer<'_> {
             max: lamp.distance,
         };
         let dice = rng.dice();
-        flux *= self.visibility(&ray, &dice);
+        flux *= self.visibility(&ray, &dice, false);
         let bright = flux.max_element();
         if bright <= 0.0 {
             return None;

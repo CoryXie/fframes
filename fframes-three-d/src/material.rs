@@ -197,6 +197,11 @@ pub struct Material {
     /// [`Geometry::strands`](crate::Geometry::strands). `color` is that of much hair together.
     /// Default `false`. Only path tracing shows it.
     pub hair: bool,
+    /// Light on it as in a drawing, see [`Toon`]. Default `None`.
+    pub toon: Option<Toon>,
+    /// Blended surfaces with a higher number are drawn later, whatever their distance is. Path
+    /// tracing does not need it. Default 0.
+    pub order: i32,
     /// How much of the [`Reflector`](crate::Reflector) of the scene the surface shows instead
     /// of the environment reflection, `0..1`. Default 0. Roughness blurs it. Only surfaces on
     /// the plane of the reflector can use it.
@@ -272,6 +277,8 @@ impl Default for Material {
             film_ior: 1.33,
             dispersion: 0.0,
             hair: false,
+            toon: None,
+            order: 0,
             reflection: 0.0,
             env_intensity: 1.0,
             flat_shading: false,
@@ -294,7 +301,225 @@ impl Default for Material {
     }
 }
 
+/// The light on anime characters, as VRM models have it (`MToon`): one color in the light and one in
+/// the shade, with an edge between them. The color of the material is that in the light. Shadows
+/// fall on it as shade. Vertex colors only change the color in the light.
+#[derive(Debug, Clone)]
+pub struct Toon {
+    /// The color in the shade. Skin has a warm one. Default black.
+    pub shade: Rgb,
+    /// It multiplies `shade`. It is often the same as the color map.
+    pub shade_map: Option<Arc<Texture>>,
+    /// Where the edge is, `-1..1`. 0 is where the light only just touches the surface, and higher
+    /// values make the lit part larger. Default 0.
+    pub shift: f32,
+    /// Its red channel times `shift_scale` adds to `shift`. Load it with
+    /// [`Texture::decode_linear`].
+    pub shift_map: Option<Arc<Texture>>,
+    pub shift_scale: f32,
+    /// How sharp the edge is: 1 is a hard line, and 0 is as soft as on a ball. Default 0.9.
+    pub hardness: f32,
+    /// How much the light of the sky and of the surroundings is the same on all sides, `0..1`.
+    /// Default 0.9.
+    pub evenness: f32,
+    /// A picture of a ball in some light. Each place shows the part of it that faces the same way,
+    /// for shiny hair and metal.
+    pub matcap: Option<Arc<Texture>>,
+    /// It multiplies `matcap`. Default white.
+    pub matcap_color: Rgb,
+    /// Light that glows along the outline, as from a lamp behind. Default black.
+    pub rim: Rgb,
+    /// How thin the rim is: 2 is wide, and 5 is a thin line. Default 5.
+    pub rim_power: f32,
+    /// Moves the rim inwards. Default 0.
+    pub rim_lift: f32,
+    /// It multiplies the rim and the matcap.
+    pub rim_map: Option<Arc<Texture>>,
+    /// How much the rim and the matcap need light, `0..1`. At 0 they glow by themselves. Default 1.
+    pub rim_lighting: f32,
+    /// The line around the shape. Default `None`.
+    pub outline: Option<Outline>,
+    /// How far the textures move in a second, as a part of their size.
+    pub scroll: Vec2,
+    /// How far the textures turn around their middle in a second, in radians.
+    pub spin: f32,
+    /// Its blue channel multiplies `scroll` and `spin`. Load it with [`Texture::decode_linear`].
+    pub motion_map: Option<Arc<Texture>>,
+    /// The time in seconds for `scroll` and `spin`.
+    pub time: f32,
+    /// The mesh is an outline: its color, and how much light changes it.
+    pub(crate) ink: Option<(Rgb, f32)>,
+}
+
+/// The line around a [`Toon`] mesh, drawn as a slightly larger copy of which only the inside shows.
+#[derive(Debug, Clone)]
+pub struct Outline {
+    /// In meters, or as a part of the height of the picture with `on_screen`.
+    pub width: f32,
+    /// The line is as wide in the distance as it is near.
+    pub on_screen: bool,
+    /// Its green channel multiplies the width. Load it with [`Texture::decode_linear`].
+    pub width_map: Option<Arc<Texture>>,
+    /// Default black.
+    pub color: Rgb,
+    /// How much the look of the surface changes the color, `0..1`. Default 0.
+    pub lighting: f32,
+}
+
+impl Outline {
+    /// A line of `width` meters.
+    pub fn new(width: f32, color: impl Into<Rgb>) -> Self {
+        Self {
+            width,
+            on_screen: false,
+            width_map: None,
+            color: color.into(),
+            lighting: 0.0,
+        }
+    }
+}
+
+impl Default for Toon {
+    fn default() -> Self {
+        Self {
+            shade: Rgb::BLACK,
+            shade_map: None,
+            shift: 0.0,
+            shift_map: None,
+            shift_scale: 1.0,
+            hardness: 0.9,
+            evenness: 0.9,
+            matcap: None,
+            matcap_color: Rgb::WHITE,
+            rim: Rgb::BLACK,
+            rim_power: 5.0,
+            rim_lift: 0.0,
+            rim_map: None,
+            rim_lighting: 1.0,
+            outline: None,
+            scroll: Vec2::ZERO,
+            spin: 0.0,
+            motion_map: None,
+            time: 0.0,
+            ink: None,
+        }
+    }
+}
+
+/// The colors of a [`Toon`] surface at a point.
+pub(crate) struct Drawn {
+    pub base: Vec3,
+    pub shade: Vec3,
+    shift: f32,
+    hardness: f32,
+    /// The rim and the matcap, and the part of them that needs light.
+    rim: Vec3,
+    lighting: f32,
+}
+
+impl Toon {
+    /// The place of the textures at `uv` now, and the cosine and sine of their turn.
+    pub(crate) fn place(&self, uv: Vec2) -> (Vec2, Vec2) {
+        let speed = match &self.motion_map {
+            Some(map) if self.moves() => map.sample(uv).z,
+            _ => 1.0,
+        };
+        let time = self.time * speed;
+        let turn = Vec2::from_angle(self.spin * time);
+        let middle = Vec2::splat(0.5);
+        (
+            turned(uv - middle, turn) + middle + self.scroll * time,
+            turn,
+        )
+    }
+
+    pub(crate) fn moves(&self) -> bool {
+        self.time != 0.0 && (self.scroll != Vec2::ZERO || self.spin != 0.0)
+    }
+
+    /// The colors where the surface has the color `base` and the normal `n`, seen from `v`.
+    /// `sample` reads a texture there.
+    pub(crate) fn at(
+        &self,
+        base: Vec3,
+        n: Vec3,
+        v: Vec3,
+        sample: impl Fn(&Texture) -> glam::Vec4,
+    ) -> Drawn {
+        let color =
+            |map: &Option<Arc<Texture>>| map.as_ref().map_or(Vec3::ONE, |m| sample(m).truncate());
+        let shift = self.shift_map.as_ref().map_or(0.0, |m| sample(m).x);
+        let edge = (1.0 - n.dot(v) + self.rim_lift).clamp(0.0, 1.0);
+        let mut rim = self.rim.0 * edge.powf(self.rim_power.max(1e-5));
+        if let Some(matcap) = &self.matcap {
+            rim += self.matcap_color.0 * matcap.sample(matcap_uv(n, v)).truncate();
+        }
+        Drawn {
+            base,
+            shade: self.shade.0 * color(&self.shade_map),
+            shift: self.shift + shift * self.shift_scale,
+            hardness: self.hardness,
+            rim: rim * color(&self.rim_map),
+            lighting: self.rim_lighting.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// `v` turned as the textures of `KHR_texture_transform`: `turn` holds the cosine and the sine.
+pub(crate) fn turned(v: Vec2, turn: Vec2) -> Vec2 {
+    Vec2::new(turn.x * v.x + turn.y * v.y, turn.x * v.y - turn.y * v.x)
+}
+
+/// The place on the picture of a ball that faces the same way.
+fn matcap_uv(n: Vec3, v: Vec3) -> Vec2 {
+    let x = Vec3::new(v.z, 0.0, -v.x).normalize_or(Vec3::X);
+    let y = v.cross(x);
+    Vec2::new(x.dot(n), -y.dot(n)) * 0.495 + 0.5
+}
+
+impl Drawn {
+    /// How lit the surface is where the direction of the light has the cosine `cos` to it.
+    pub(crate) fn lit(&self, cos: f32) -> f32 {
+        let half = (1.0 - self.hardness).max(1e-3);
+        ((cos + self.shift + half) / (2.0 * half)).clamp(0.0, 1.0)
+    }
+
+    /// The part of the rim that glows by itself.
+    pub(crate) fn glow(&self) -> Vec3 {
+        self.rim * (1.0 - self.lighting)
+    }
+
+    /// The part of the rim that is a color, which light falls on.
+    pub(crate) fn sheen(&self) -> Vec3 {
+        self.rim * self.lighting
+    }
+}
+
 impl Material {
+    /// An anime surface with a color in the light and one in the shade, see [`Toon`].
+    pub fn toon(color: impl Into<Rgb>, shade: impl Into<Rgb>) -> Self {
+        Self {
+            toon: Some(Toon {
+                shade: shade.into(),
+                ..Toon::default()
+            }),
+            ..Self::standard(color)
+        }
+    }
+
+    /// Draws a line around a [`Material::toon`].
+    pub fn outline(mut self, outline: Outline) -> Self {
+        self.toon.get_or_insert_default().outline = Some(outline);
+        self
+    }
+
+    /// The light of a drawing, for the surfaces that have it.
+    pub(crate) fn drawn(&self) -> Option<&Toon> {
+        self.toon
+            .as_ref()
+            .filter(|_| self.shading == Shading::Standard)
+    }
+
     /// A dielectric such as plastic, paint or rubber, with roughness 0.5.
     pub fn standard(color: impl Into<Rgb>) -> Self {
         Self {

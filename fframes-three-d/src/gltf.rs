@@ -9,7 +9,10 @@
 //! Not supported: sampler wrap modes (textures repeat), and the textures for the colors of
 //! the specular and the sheen extension, for the thickness of a volume and for the direction of
 //! brushed metal. Path tracing shows the materials of the extensions clearcoat, sheen,
-//! transmission, volume, specular, anisotropy, iridescence and dispersion. A `MASK` material blends instead of cutting at `alphaCutoff`.
+//! transmission, volume, specular, anisotropy, iridescence and dispersion.
+//!
+//! It also reads what VRM characters add, versions 0.x and 1.0. See [`Model::bone`],
+//! [`Model::express`] and [`Swing`](crate::Swing).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,8 +27,8 @@ use crate::geometry::{MorphTarget, SkinWeights};
 use crate::math::Aabb;
 use crate::scene::Skin;
 use crate::{
-    Camera, Geometry, Light, Material, MaterialValue, Node, NodeId, Rgb, Scene, Shading, Side,
-    Texture, TextureChannel, ValueMap,
+    Camera, Geometry, Light, Material, MaterialValue, Node, NodeId, Outline, Rgb, Scene, Shading,
+    Side, Texture, TextureChannel, Toon, ValueMap,
 };
 
 /// The reason why a model does not load.
@@ -87,8 +90,8 @@ pub struct Model {
     pub cameras: Vec<ModelCamera>,
     /// The name of the material of each mesh node.
     pub(crate) materials: HashMap<NodeId, String>,
-    /// The bones that follow others, for [`Model::follow`].
-    pub(crate) constraints: Vec<crate::vrm::Constraint>,
+    /// The bones, the expressions and the hair of a VRM character.
+    pub(crate) character: Option<Arc<crate::vrm::Character>>,
 }
 
 /// A camera of a model. [`ModelInstance::camera`] puts it where its node is, so it moves with the
@@ -160,8 +163,9 @@ impl ModelInstance {
 
 impl Model {
     /// Loads a `.glb` file, or a `.gltf` file with its buffers and images embedded as data
-    /// URIs. The expressions of a `.vrm` character become shapes with the names of VRM 1.0 for
-    /// [`Scene::set_shape`], such as `aa`, `blink` and `happy`. Characters of VRM 0.x look to -Z.
+    /// URIs. A `.vrm` character has its toon materials, bones with common names for
+    /// [`Model::turn`], expressions for [`Model::express`] and hair for [`Swing`](crate::Swing).
+    /// Characters of VRM 0.x look to -Z, see [`Model::front`].
     pub fn from_gltf(bytes: &[u8]) -> Result<Self, ModelError> {
         Self::from_gltf_with(bytes, |_| None)
     }
@@ -172,7 +176,9 @@ impl Model {
         bytes: &[u8],
         resolve: impl Fn(&str) -> Option<Vec<u8>>,
     ) -> Result<Self, ModelError> {
-        let gltf = gltf::Gltf::from_slice(bytes)?;
+        let mut gltf = gltf::Gltf::from_slice(bytes)?;
+        crate::vrm::modernize(&mut gltf);
+        let gltf = gltf;
         let load_uri = |uri: &str| {
             let missing = || ModelError::MissingFile(uri.to_owned());
             match uri.strip_prefix("data:") {
@@ -222,6 +228,7 @@ impl Model {
             mesh_nodes: Vec::new(),
             cameras: Vec::new(),
             materials: HashMap::new(),
+            looks: HashMap::new(),
         };
         let roots: Vec<gltf::Node> =
             if let Some(scene) = gltf.default_scene().or_else(|| gltf.scenes().next()) {
@@ -240,11 +247,11 @@ impl Model {
             loader.add_node(&root, None);
         }
         loader.add_skins();
-        crate::vrm::add_expressions(&gltf, &loader.node_ids, &mut loader.scene);
         let animations = gltf.animations().map(|a| loader.animation(&a)).collect();
-        let constraints = crate::vrm::constraints(&gltf, &loader.node_ids, &loader.scene);
+        let character =
+            crate::vrm::Character::load(&gltf, &loader.node_ids, &loader.looks, &mut loader.scene);
         Ok(Model {
-            constraints,
+            character: character.map(Arc::new),
             scene: loader.scene,
             animations,
             cameras: loader.cameras,
@@ -260,7 +267,7 @@ impl Model {
             animations,
             cameras: Vec::new(),
             materials: HashMap::new(),
-            constraints: Vec::new(),
+            character: None,
         }
     }
 
@@ -309,6 +316,8 @@ struct Loader<'a, 'g> {
     mesh_nodes: Vec<(NodeId, gltf::Node<'g>)>,
     cameras: Vec<ModelCamera>,
     materials: HashMap<NodeId, String>,
+    /// The glTF material of each mesh node.
+    looks: HashMap<NodeId, usize>,
 }
 
 impl<'g> Loader<'_, 'g> {
@@ -322,26 +331,30 @@ impl<'g> Loader<'_, 'g> {
             return;
         }
         let (t, r, s) = gltf_node.transform().decomposed();
-        let meshes: Vec<(Node, String)> = gltf_node.mesh().map_or_else(Vec::new, |mesh| {
-            // the node overrides the default weights of the mesh
-            let weights = gltf_node.weights().or(mesh.weights()).unwrap_or_default();
-            let names = shape_names(&mesh);
-            mesh.primitives()
-                .filter(|p| p.mode() == gltf::mesh::Mode::Triangles)
-                .map(|primitive| {
-                    let mut node = self.mesh_node(&primitive);
-                    if let Some(mesh) = node.mesh_mut() {
-                        mesh.morph_weights = weights.to_vec();
-                        let shapes = Arc::get_mut(&mut mesh.geometry).into_iter();
-                        for (shape, name) in shapes.flat_map(|g| &mut g.morph_targets).zip(&names) {
-                            shape.name = Some(name.clone());
+        let meshes: Vec<(Node, (String, Option<usize>))> =
+            gltf_node.mesh().map_or_else(Vec::new, |mesh| {
+                // the node overrides the default weights of the mesh
+                let weights = gltf_node.weights().or(mesh.weights()).unwrap_or_default();
+                let names = shape_names(&mesh);
+                mesh.primitives()
+                    .filter(|p| p.mode() == gltf::mesh::Mode::Triangles)
+                    .map(|primitive| {
+                        let mut node = self.mesh_node(&primitive);
+                        if let Some(mesh) = node.mesh_mut() {
+                            mesh.morph_weights = weights.to_vec();
+                            let shapes = Arc::get_mut(&mut mesh.geometry).into_iter();
+                            for (shape, name) in
+                                shapes.flat_map(|g| &mut g.morph_targets).zip(&names)
+                            {
+                                shape.name = Some(name.clone());
+                            }
                         }
-                    }
-                    let material = primitive.material().name().unwrap_or_default();
-                    (node, material.to_owned())
-                })
-                .collect()
-        });
+                        let material = primitive.material();
+                        let name = material.name().unwrap_or_default().to_owned();
+                        (node, (name, material.index()))
+                    })
+                    .collect()
+            });
         let (base, look, meshes) = match <[_; 1]>::try_from(meshes) {
             Ok([(mesh, look)]) => (mesh, Some(look), Vec::new()),
             Err(meshes) => (Node::group(), None, meshes),
@@ -355,7 +368,9 @@ impl<'g> Loader<'_, 'g> {
         };
         let id = self.scene.insert(parent, node);
         self.node_ids.insert(gltf_node.index(), id);
-        self.materials.extend(look.map(|look| (id, look)));
+        if let Some(look) = look {
+            self.wears(id, look);
+        }
         if let Some(camera) = gltf_node.camera() {
             self.cameras.push(ModelCamera {
                 name: (gltf_node.name().or(camera.name()))
@@ -371,7 +386,7 @@ impl<'g> Loader<'_, 'g> {
         }
         for (mesh, look) in meshes {
             let id = self.scene.add_to(id, mesh);
-            self.materials.insert(id, look);
+            self.wears(id, look);
         }
         if gltf_node.mesh().is_some() {
             self.mesh_nodes.push((id, gltf_node.clone()));
@@ -380,6 +395,11 @@ impl<'g> Loader<'_, 'g> {
         for child in gltf_node.children() {
             self.add_node(&child, Some(id));
         }
+    }
+
+    fn wears(&mut self, id: NodeId, (name, index): (String, Option<usize>)) {
+        self.materials.insert(id, name);
+        self.looks.extend(index.map(|index| (id, index)));
     }
 
     /// Gives the skinned meshes their skins. It runs after all nodes have ids, because a
@@ -470,10 +490,14 @@ impl<'g> Loader<'_, 'g> {
     fn mesh_node(&mut self, primitive: &gltf::Primitive) -> Node {
         let source = primitive.material();
         let place = Place::of(&source);
-        let geometry = self.geometry(primitive, &place);
+        let mut geometry = self.geometry(primitive, &place);
         self.turned = place.rotation != 0.0;
         let mut material = self.material(&source);
         material.flat_shading |= primitive.get(&gltf::Semantic::Normals).is_none();
+        if material.toon.is_some() {
+            // MToon has no vertex colors, and old files have some without meaning.
+            geometry.colors.clear();
+        }
         Node::mesh(geometry, material)
     }
 
@@ -533,10 +557,10 @@ impl<'g> Loader<'_, 'g> {
     }
 
     /// The texture of a material extension that the `gltf` crate does not know.
-    fn extra(&mut self, info: Option<&Value>) -> Option<Arc<Texture>> {
+    fn extra(&mut self, info: Option<&Value>, srgb: bool) -> Option<Arc<Texture>> {
         let info = info?;
         let index = info.get("index")?.as_u64()? as usize;
-        let texture = self.texture(*self.sources.get(index)?, false)?;
+        let texture = self.texture(*self.sources.get(index)?, srgb)?;
         let place = info
             .get("extensions")
             .and_then(|e| e.get("KHR_texture_transform"))
@@ -569,7 +593,7 @@ impl<'g> Loader<'_, 'g> {
 
         let mut maps = Vec::new();
         let mut add = |loader: &mut Self, value, channel, info: Option<&Value>, low: f32| {
-            if let Some(texture) = loader.extra(info) {
+            if let Some(texture) = loader.extra(info, false) {
                 maps.push(ValueMap {
                     value,
                     texture,
@@ -738,7 +762,68 @@ impl<'g> Loader<'_, 'g> {
             ..Default::default()
         };
         self.extend(material, &mut m);
+        if alpha_mode == AlphaMode::Mask {
+            cut(&mut m, material.alpha_cutoff().unwrap_or(0.5));
+        }
+        if let Some(toon) = material.extension_value("VRMC_materials_mtoon") {
+            self.draw(toon, &mut m);
+        }
+        if let Some(more) = material.extension_value("VRMC_materials_hdr_emissiveMultiplier") {
+            let times = more.get("emissiveMultiplier").and_then(Value::as_f64);
+            m.emissive_intensity *= times.unwrap_or(1.0) as f32;
+        }
         m
+    }
+
+    /// Makes a drawing of a material, from the JSON of `VRMC_materials_mtoon`.
+    fn draw(&mut self, v: &Value, m: &mut Material) {
+        let number = |name: &str, or: f32| {
+            let number = v.get(name).and_then(Value::as_f64);
+            number.map_or(or, |v| v as f32)
+        };
+        let color = |name: &str, or: f32| Rgb(Vec3::from(numbers(v.get(name), or)));
+        let is_blended = m.transparent && m.order == 0;
+        if is_blended {
+            m.depth_write = v.get("transparentWithZWrite") == Some(&Value::Bool(true));
+            // Those that hide what is behind them come first.
+            m.order = number("renderQueueOffsetNumber", 0.0) as i32;
+            m.order -= if m.depth_write { 20 } else { 0 };
+        }
+        (m.shading, m.metalness, m.roughness) = (Shading::Standard, 0.0, 1.0);
+        let shift = v.get("shadingShiftTexture");
+        let width = number("outlineWidthFactor", 0.0);
+        let mode = v.get("outlineWidthMode").and_then(Value::as_str);
+        let has_outline = !matches!(mode, None | Some("none")) && width > 0.0;
+        m.toon = Some(Toon {
+            shade: color("shadeColorFactor", 0.0),
+            shade_map: self.extra(v.get("shadeMultiplyTexture"), true),
+            shift: number("shadingShiftFactor", 0.0),
+            shift_map: self.extra(shift, false),
+            shift_scale: (shift.and_then(|v| v.get("scale")?.as_f64())).map_or(1.0, |v| v as f32),
+            hardness: number("shadingToonyFactor", 0.9),
+            evenness: number("giEqualizationFactor", 0.9),
+            matcap: self.extra(v.get("matcapTexture"), true),
+            matcap_color: color("matcapFactor", 1.0),
+            rim: color("parametricRimColorFactor", 0.0),
+            rim_power: number("parametricRimFresnelPowerFactor", 5.0),
+            rim_lift: number("parametricRimLiftFactor", 0.0),
+            rim_map: self.extra(v.get("rimMultiplyTexture"), true),
+            rim_lighting: number("rimLightingMixFactor", 1.0),
+            outline: has_outline.then(|| Outline {
+                width,
+                on_screen: mode == Some("screenCoordinates"),
+                width_map: self.extra(v.get("outlineWidthMultiplyTexture"), false),
+                color: color("outlineColorFactor", 0.0),
+                lighting: number("outlineLightingMixFactor", 1.0),
+            }),
+            scroll: Vec2::new(
+                number("uvAnimationScrollXSpeedFactor", 0.0),
+                number("uvAnimationScrollYSpeedFactor", 0.0),
+            ),
+            spin: number("uvAnimationRotationSpeedFactor", 0.0),
+            motion_map: self.extra(v.get("uvAnimationMaskTexture"), false),
+            ..Toon::default()
+        });
     }
 }
 
@@ -831,6 +916,30 @@ fn lens(camera: &gltf::Camera) -> Camera {
             Camera::orthographic(o.ymag() * 2.0).clip(o.znear(), o.zfar())
         }
     }
+}
+
+/// Leaves out the parts of a `MASK` material with less alpha than `least`, and shows the others in
+/// full. A material without such parts becomes a solid one.
+fn cut(m: &mut Material, least: f32) {
+    let shown = |alpha: f32| alpha >= least;
+    let mut is_solid = true;
+    if let Some(map) = &mut m.map {
+        let opacity = m.opacity;
+        let texture = Texture::clone(map);
+        *map = Arc::new(texture.with_alpha(|alpha| {
+            let shown = shown(alpha * opacity);
+            is_solid &= shown;
+            f32::from(shown)
+        }));
+        m.opacity = 1.0;
+    } else {
+        is_solid = shown(m.opacity);
+        m.opacity = f32::from(is_solid);
+    }
+    m.transparent = !is_solid;
+    m.depth_write = true;
+    // They hide what is behind them, so they come before all that blends.
+    m.order = if is_solid { 0 } else { -30 };
 }
 
 /// The same image with another scale and place.

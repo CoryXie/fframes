@@ -156,6 +156,24 @@ impl Texture {
         )
     }
 
+    /// The same texture with another alpha in each texel.
+    pub(crate) fn with_alpha(&self, mut alpha: impl FnMut(f32) -> f32) -> Self {
+        let level = &self.cpu_levels()[0];
+        let mut level = Level {
+            width: level.width,
+            height: level.height,
+            data: level.data.clone(),
+        };
+        for texel in &mut level.data {
+            texel[3] = (alpha(f32::from(texel[3]) / 255.0) * 255.0).round() as u8;
+        }
+        Self {
+            repeat: self.repeat,
+            offset: self.offset,
+            ..Self::from_level(level, self.srgb)
+        }
+    }
+
     /// Decodes a PNG, JPEG or WebP image as a color texture. The bytes can come from
     /// `include_bytes!` or from an embedded media file.
     pub fn decode(bytes: &[u8]) -> Result<Self, image::ImageError> {

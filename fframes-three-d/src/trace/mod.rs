@@ -30,6 +30,8 @@ use std::sync::atomic::Ordering;
 use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
+use crate::material::{Drawn, turned};
+use crate::render::outline::with_outlines;
 use crate::render::prepare::{self, Lights, World, WorldTri};
 use crate::render::shade::{bend, uv_directions};
 use crate::scene::Background;
@@ -259,6 +261,11 @@ fn trace_now(
     gpu: bool,
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> Traced {
+    let lined: Vec<_> = (moments.iter())
+        .map(|(scene, camera)| (with_outlines(scene, camera), *camera))
+        .collect();
+    let moments: Vec<(&Scene, &Camera)> = lined.iter().map(|(s, c)| (&**s, *c)).collect();
+    let moments = &*moments;
     let cpu = || {
         let mut sum = Traced::default();
         for (i, (scene, camera)) in moments.iter().enumerate() {
@@ -599,6 +606,8 @@ struct Point {
     draw: usize,
     /// The direction of a hair, and how thick it is. `None` for other surfaces.
     strand: Option<(Vec3, f32)>,
+    /// How the textures of a drawing are turned, the cosine and the sine.
+    turn: Vec2,
 }
 
 impl Point {
@@ -611,6 +620,7 @@ impl Point {
             color: Vec4::ONE,
             draw: 0,
             strand: None,
+            turn: Vec2::X,
         }
     }
 
@@ -659,6 +669,10 @@ impl<'s> Tracer<'s> {
             let mut light = material.emissive.0 * material.emissive_intensity;
             if material.shading == Shading::Unlit {
                 light += material.color.0;
+            }
+            // Drawings do not shine on each other, and paths find the others by chance.
+            if material.drawn().is_some() {
+                light = Vec3::ZERO;
             }
             let area = (*b - *a).cross(*c - *a).length() * 0.5;
             let strength = light.element_sum() * area * material.opacity;
@@ -764,7 +778,8 @@ impl<'s> Tracer<'s> {
         };
         // As white paper.
         let scatter = |wi: Vec3| (Vec3::splat(face.dot(wi).max(0.0) / PI), 0.0);
-        let [mut lit, mut open] = self.direct(&point, face, true, true, 1.0, scatter, rng, dice);
+        let [mut lit, mut open] =
+            self.direct(&point, face, true, true, 1.0, false, scatter, rng, dice);
         if !self.sky.is_sampled() {
             let (t, b) = basis(face);
             let d = sampler::cosine_hemisphere(rng.next2());
@@ -781,6 +796,7 @@ impl<'s> Tracer<'s> {
                             max: f32::INFINITY,
                         },
                         dice,
+                        false,
                     );
             }
         }
@@ -818,6 +834,8 @@ impl<'s> Tracer<'s> {
         let mut quiet = false;
         // Whether the path went through glass since.
         let mut through = false;
+        // The ray comes from a drawing, and does not see others.
+        let mut ghost = false;
         // The glass or water around the ray.
         let mut inside = self.around;
         // The wavelength in nanometers after the path met glass that splits light, 0 before.
@@ -845,7 +863,11 @@ impl<'s> Tracer<'s> {
             let hit = self.bvh.intersect(&ray, |triangle| {
                 // The camera does not see the culled side, so a room can be filmed through
                 // its wall. For light every wall is solid.
-                !camera_ray || !self.is_culled(triangle, ray.direction)
+                if camera_ray {
+                    !self.is_culled(triangle, ray.direction)
+                } else {
+                    !self.is_lost(triangle, ghost)
+                }
             });
             let end = hit.map_or(ray.max, |hit| hit.t);
             let catcher = if camera_ray && shadow.is_none() {
@@ -886,8 +908,17 @@ impl<'s> Tracer<'s> {
                     let phase = smoke::phase(air.forward, ray.direction.dot(wi));
                     (Vec3::splat(phase), phase)
                 };
-                let [direct, _] =
-                    self.direct(&there, Vec3::ZERO, true, true, 1.0, scatter, rng, &dice);
+                let [direct, _] = self.direct(
+                    &there,
+                    Vec3::ZERO,
+                    true,
+                    true,
+                    1.0,
+                    false,
+                    scatter,
+                    rng,
+                    &dice,
+                );
                 let share = air.density * (-air.density * (t - part.0)).exp() / p;
                 light += limit(throughput * air.color.0 * direct * share);
                 let way = part.0 + air::free_way(air, rng.next());
@@ -923,8 +954,17 @@ impl<'s> Tracer<'s> {
                         let phase = smoke::phase(forward, ray.direction.dot(wi));
                         (Vec3::splat(phase), phase)
                     };
-                    let [direct, _] =
-                        self.direct(&there, Vec3::ZERO, true, true, 1.0, scatter, rng, &dice);
+                    let [direct, _] = self.direct(
+                        &there,
+                        Vec3::ZERO,
+                        true,
+                        true,
+                        1.0,
+                        false,
+                        scatter,
+                        rng,
+                        &dice,
+                    );
                     light += limit(throughput * direct);
                     drift = (drift + 1).min(DRIFT);
                 }
@@ -935,7 +975,7 @@ impl<'s> Tracer<'s> {
                 density = smoke::phase(forward, ray.direction.dot(direction));
                 env_intensity = 1.0;
                 bounce += 1;
-                (quiet, through) = (false, false);
+                (quiet, through, ghost) = (false, false, false);
                 if !survives(&mut throughput, bounce, rng) {
                     break;
                 }
@@ -1032,6 +1072,7 @@ impl<'s> Tracer<'s> {
             if camera_ray {
                 coverage += open;
             }
+            ghost = false;
             let mist = self.fog.map_or(Vec3::ZERO, |f| f.color().0) * fog;
             if fog > 0.0 {
                 light += throughput * mist;
@@ -1071,13 +1112,75 @@ impl<'s> Tracer<'s> {
                 // A mirror shows the surfaces in it.
                 mirrors = bsdf.is_mirror().then_some(color);
             }
+            if let Some(toon) = material.drawn() {
+                let draw = &self.world.draws[point.draw];
+                let look = |map: &crate::Texture| {
+                    if draw.has_uv {
+                        map.sample(point.uv)
+                    } else {
+                        Vec4::ONE
+                    }
+                };
+                if let Some((color, lighting)) = toon.ink {
+                    // Its inside shows, but it has the normal of its mesh.
+                    normal = self.normal(&hit, &point);
+                    light += limit(throughput * color.0 * (1.0 - lighting));
+                    throughput *= color.0 * lighting;
+                }
+                let drawn = toon.at(base, normal, wo, look);
+                let shadows = draw.receive_shadow;
+                let env = material.env_intensity;
+                let lifted = self.lifted(&hit, face);
+                let [lamps, lit] =
+                    self.draw(&point, lifted, face, normal, &drawn, shadows, rng, &dice);
+                // The rest of the light comes from all around. The drawing itself is not in its way.
+                let even = toon.evenness.clamp(0.0, 1.0);
+                let scatter = |wi: Vec3| {
+                    let p = even / (4.0 * PI) + (1.0 - even) * wi.dot(normal).max(0.0) / PI;
+                    (Vec3::splat(p), p)
+                };
+                let [rest, _] =
+                    self.direct(&point, face, shadows, false, env, true, scatter, rng, &dice);
+                let color = drawn.base + drawn.sheen();
+                light +=
+                    limit(throughput * (lamps + drawn.glow() + drawn.sheen() * lit + color * rest));
+                if bounce >= self.settings.bounces + drift {
+                    break;
+                }
+                let (which, r) = (rng.next(), rng.next2());
+                let direction = if which < even {
+                    sampler::sphere(r)
+                } else {
+                    let (t, b) = basis(normal);
+                    let d = sampler::cosine_hemisphere(r);
+                    t * d.x + b * d.y + normal * d.z
+                };
+                // Drawings can be brighter than white. Light must not grow.
+                let most = if bounce == 0 { f32::INFINITY } else { 0.95 };
+                throughput *= color.min(Vec3::splat(most));
+                (density, env_intensity) = (scatter(direction).1, env);
+                bounce += 1;
+                // The lamps are done.
+                (quiet, through, ghost) = (true, true, true);
+                mirrors = None;
+                if !survives(&mut throughput, bounce, rng) {
+                    break;
+                }
+                ray = Ray {
+                    origin: offset(point.position, face, direction),
+                    direction,
+                    max: f32::INFINITY,
+                };
+                (travelled, start, fresh) = (0.0, ray.origin, true);
+                continue;
+            }
             if let Some((along, _)) = point.strand {
                 let hair = Hair::new(along, wo, rng.next() * 2.0 - 1.0, base, material.roughness);
                 let shadows = self.world.draws[point.draw].receive_shadow;
                 let env = material.env_intensity;
                 let scatter = |wi: Vec3| hair.eval(wi);
                 let [direct, _] =
-                    self.direct(&point, face, shadows, true, env, scatter, rng, &dice);
+                    self.direct(&point, face, shadows, true, env, false, scatter, rng, &dice);
                 light += limit(throughput * direct);
                 (quiet, through) = (false, false);
                 mirrors = None;
@@ -1138,7 +1241,9 @@ impl<'s> Tracer<'s> {
             let casts = photons.is_some() && caustics::casts(material);
             let lamps = !(casts && quiet);
             let env = material.env_intensity;
-            let [direct, _] = self.direct(&point, face, shadows, lamps, env, scatter, rng, &dice);
+            let [direct, _] = self.direct(
+                &point, face, shadows, lamps, env, false, scatter, rng, &dice,
+            );
             light += limit(throughput * direct);
             if casts {
                 through = true;
@@ -1210,6 +1315,7 @@ impl<'s> Tracer<'s> {
         shadows: bool,
         lamps: bool,
         env_intensity: f32,
+        ghost: bool,
         scatter: impl Fn(Vec3) -> (Vec3, f32),
         rng: &mut Rng,
         dice: &Dice,
@@ -1226,6 +1332,7 @@ impl<'s> Tracer<'s> {
                     max: distance,
                 },
                 dice,
+                ghost,
             )
         };
         let mut add = |lit: Vec3, direction: Vec3, distance: f32| {
@@ -1350,6 +1457,55 @@ impl<'s> Tracer<'s> {
         None
     }
 
+    /// The light of the lamps and suns on a drawing: what it makes of the colors, and all of it.
+    /// Shadows of drawings leave the color in the shade. Those of other things also take that.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        point: &Point,
+        lifted: Vec3,
+        face: Vec3,
+        normal: Vec3,
+        drawn: &Drawn,
+        shadows: bool,
+        rng: &mut Rng,
+        dice: &Dice,
+    ) -> [Vec3; 2] {
+        let ink = (self.world.draws[point.draw].material.toon.as_ref())
+            .is_some_and(|toon| toon.ink.is_some());
+        let mut sum = [Vec3::ZERO; 2];
+        for light in &self.lights.direct {
+            let lamp = View::new(light, point.position);
+            let direction = lamp.sample(rng.next2());
+            if lamp.color == Vec3::ZERO {
+                continue;
+            }
+            let lit = drawn.lit(direction.dot(normal));
+            let (mut near, mut far) = (Vec3::ONE, Vec3::ONE);
+            if shadows {
+                let ray = Ray {
+                    origin: offset(lifted, face, direction),
+                    direction,
+                    max: lamp.distance,
+                };
+                // A side that looks away is lit as far as the edge says.
+                if !ink && lit > 0.0 && direction.dot(face) > 0.0 {
+                    near = self.visibility(&ray, dice, false);
+                }
+                far = if ink || near != Vec3::ONE || direction.dot(face) <= 0.0 {
+                    self.visibility(&ray, dice, true)
+                } else {
+                    near
+                };
+            }
+            let clear = self.clearness(point.position, direction, lamp.distance);
+            let color = lamp.color * far * (clear / PI);
+            sum[0] += color * (drawn.shade + (drawn.base - drawn.shade) * near * lit);
+            sum[1] += color;
+        }
+        sum
+    }
+
     /// The light of the lamps that a bounced ray meets before `end`. The ray bounced at `start`
     /// with `density`, and came `travelled` meters since.
     fn lamps(&self, ray: &Ray, start: Vec3, travelled: f32, end: f32, density: f32) -> Vec3 {
@@ -1374,14 +1530,18 @@ impl<'s> Tracer<'s> {
         (self.air.as_ref()).map_or(1.0, |air| air::clearness(air, origin, direction, distance))
     }
 
-    /// The part of the light that gets through what lies on the ray.
-    fn visibility(&self, ray: &Ray, dice: &Dice) -> Vec3 {
+    /// The part of the light that gets through what lies on the ray. Drawings do not count for a
+    /// `ghost`.
+    fn visibility(&self, ray: &Ray, dice: &Dice, ghost: bool) -> Vec3 {
         let clear = self.haze.clearness(ray, ray.max);
         let mut light = Vec3::splat(clear);
         self.bvh.traverse(ray, |hit| {
             let draw = &self.world.draws[self.world.tris[hit.triangle as usize].draw as usize];
             let material = draw.material;
-            if !draw.cast_shadow || material.blending == Blending::Additive {
+            if !draw.cast_shadow
+                || material.blending == Blending::Additive
+                || (ghost && material.drawn().is_some())
+            {
                 return None;
             }
             if material.is_blended() {
@@ -1435,6 +1595,35 @@ impl<'s> Tracer<'s> {
         front != (side == Side::Front)
     }
 
+    /// Whether bounced light passes a triangle: outlines are only for the camera, and a `ghost`
+    /// passes all drawings.
+    fn is_lost(&self, triangle: u32, ghost: bool) -> bool {
+        let draw = self.world.tris[triangle as usize].draw;
+        let toon = self.world.draws[draw as usize].material.drawn();
+        toon.is_some_and(|toon| ghost || toon.ink.is_some())
+    }
+
+    /// The place of a hit on the round shape that the normals of its triangle belong to. Shadows
+    /// from there do not show the corners of the mesh, which a hard edge of a drawing would.
+    /// After J. Hanika, "Hacking the Shadow Terminator".
+    fn lifted(&self, hit: &Hit, face: Vec3) -> Vec3 {
+        let tri = &self.world.tris[hit.triangle as usize];
+        let s = &self.world.streams;
+        let corners = tri.v.map(|i| s.pos[i as usize]);
+        let w = [1.0 - hit.uv.x - hit.uv.y, hit.uv.x, hit.uv.y];
+        let place = corners[0] * w[0] + corners[1] * w[1] + corners[2] * w[2];
+        if self.world.draws[tri.draw as usize].material.flat_shading {
+            return place;
+        }
+        let mut lift = Vec3::ZERO;
+        for i in 0..3 {
+            let n = s.nrm[tri.v[i] as usize].normalize_or_zero();
+            let n = if n.dot(face) < 0.0 { -n } else { n };
+            lift -= n * ((place - corners[i]).dot(n).min(0.0) * w[i]);
+        }
+        place + lift
+    }
+
     /// The point of a hit, exactly on its triangle.
     fn point_at(&self, hit: &Hit) -> Point {
         let tri = &self.world.tris[hit.triangle as usize];
@@ -1454,11 +1643,17 @@ impl<'s> Tracer<'s> {
                 .fold(0.0, f32::max);
             (along.normalize_or(Vec3::Y), width)
         });
+        let mut uv = s.uv[a] * w.x + s.uv[b] * w.y + s.uv[c] * w.z;
+        let mut turn = Vec2::X;
+        if let Some(toon) = material.drawn().filter(|t| t.moves()) {
+            (uv, turn) = toon.place(uv);
+        }
         Point {
             strand,
+            turn,
             position: pa * w.x + pb * w.y + pc * w.z,
             face: (pb - pa).cross(pc - pa).normalize_or(Vec3::Y),
-            uv: s.uv[a] * w.x + s.uv[b] * w.y + s.uv[c] * w.z,
+            uv,
             color: s.col[a] * w.x + s.col[b] * w.y + s.col[c] * w.z,
             draw: tri.draw as usize,
         }
@@ -1559,8 +1754,8 @@ impl<'s> Tracer<'s> {
             let (du, dv) = uv_directions(
                 s.pos[b] - s.pos[a],
                 s.pos[c] - s.pos[a],
-                s.uv[b] - s.uv[a],
-                s.uv[c] - s.uv[a],
+                turned(s.uv[b] - s.uv[a], point.turn),
+                turned(s.uv[c] - s.uv[a], point.turn),
             );
             return bend(normal, du, dv, map.sample(point.uv), material.normal_scale);
         }

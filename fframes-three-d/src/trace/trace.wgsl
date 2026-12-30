@@ -63,12 +63,16 @@ struct Material {
     first_map: u32, map_count: u32, first_bump: u32, bump_count: u32,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
-const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u; const HAIR = 1024u;
+const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u; const HAIR = 1024u; const TOON = 2048u; const INK = 4096u;
 
 struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f,
     // The number of a material that the texture changes, and how.
     value: u32, channel: u32, low: f32, pad: u32 };
 // Smoke in a box: the rows of the matrix from the world to cells, and the light of fire by its heat.
+// `Toon` in `gpu.rs`.
+struct Toon { shade: vec3f, shift: f32, matcap: vec3f, hardness: f32, rim: vec3f, rim_power: f32,
+    ink: vec3f, ink_lighting: f32, rim_lift: f32, rim_lighting: f32, evenness: f32, shift_scale: f32,
+    motion: vec4f, maps: vec4u, motion_map: u32, pad0: u32, pad1: u32, pad2: u32 };
 struct Volume { rows: array<vec4f, 3>, color: vec3f, forward: f32, size: vec3u, density: f32,
     blocks: vec3u, looks: f32, first_cell: u32, first_block: u32, burns: u32, pad: u32,
     ramp: array<vec4f, 32> };
@@ -598,6 +602,8 @@ fn sky_density(d: vec3f) -> f32 {
     return sky_cells[y].x * sky_cells[GRID.y + y * GRID.x + x].x / cell_angle(uv.y);
 }
 
+@group(0) @binding(23) var<storage, read> toons: array<Toon>;
+
 // ---- textures
 
 fn texel(map: Map, x: i32, y: i32) -> vec4f {
@@ -642,6 +648,7 @@ fn turn(n: vec3f, copy: u32) -> vec3f {
     let q = vec4f(n, 0.0);
     return safe_normal(vec3f(dot(copies[copy].normals[0], q), dot(copies[copy].normals[1], q), dot(copies[copy].normals[2], q)));
 }
+fn turn_uv(v: vec2f, by: vec2f) -> vec2f { return vec2f(by.x * v.x + by.y * v.y, by.x * v.y - by.y * v.x); }
 fn point_at(hit: Hit) -> Point {
     let w1 = hit.w1; let w2 = hit.w2;
     var t = triangles[hit.triangle];
@@ -659,6 +666,14 @@ fn point_at(hit: Hit) -> Point {
     p.copy = hit.copy;
     p.face = normalize(cross(b.position - a.position, c.position - a.position)) * side;
     p.uv = vec2f(a.u, a.v) * w0 + vec2f(b.u, b.v) * w1 + vec2f(c.u, c.v) * w2;
+    var turned_by = vec2f(1.0, 0.0);
+    if EFFECTS && (materials[t.w].bits & TOON) != 0u && toons[t.w].motion.w > 0.0 {
+        let motion = toons[t.w].motion;
+        var speed = 1.0;
+        if toons[t.w].motion_map != NONE { speed = sample_map(toons[t.w].motion_map, p.uv).z; }
+        turned_by = vec2f(cos(motion.z * speed), sin(motion.z * speed));
+        p.uv = turn_uv(p.uv - 0.5, turned_by) + 0.5 + motion.xy * speed;
+    }
     p.color = (a.color * w0 + b.color * w1 + c.color * w2) * tint;
     p.material = t.w;
     let m = materials[t.w];
@@ -700,7 +715,8 @@ fn point_at(hit: Hit) -> Point {
     }
     if m.maps.w != NONE && (m.bits & HAS_UV) != 0u {
         let e1 = b.position - a.position; let e2 = c.position - a.position;
-        let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
+        let d1 = turn_uv(vec2f(b.u - a.u, b.v - a.v), turned_by);
+        let d2 = turn_uv(vec2f(c.u - a.u, c.v - a.v), turned_by);
         let s = sign(d1.x * d2.y - d1.y * d2.x);
         let du = (e1 * d2.y - e2 * d1.y) * s; let dv = (e2 * d1.x - e1 * d2.x) * s;
         let x = sample_map(m.maps.w, p.uv).xyz * 2.0 - 1.0;
@@ -847,12 +863,37 @@ fn find_catcher(origin: vec3f, direction: vec3f, end: f32) -> Hit {
     }
     return Hit(end, NONE, 0.0, 0.0, 0u);
 }
+// The ray comes from a drawing, and does not see others.
+var<private> ghost: bool;
+/// Whether a ray passes the surface: the camera does not see the culled side, and other rays do not
+/// see outlines.
+fn is_passed(hit: Hit, direction: vec3f, camera_ray: bool) -> bool {
+    if camera_ray { return is_culled(hit, direction); }
+    if hit.copy != 0u { return false; }
+    let bits = materials[triangles[hit.triangle].w].bits;
+    return (bits & INK) != 0u || (ghost && (bits & TOON) != 0u);
+}
+fn lift_from(place_: vec3f, corner: vec3f, normal: vec3f, face: vec3f) -> vec3f {
+    if dot(normal, normal) < 1e-12 { return vec3f(0.0); }
+    var n = normalize(normal);
+    n = select(n, -n, dot(n, face) < 0.0);
+    return -n * min(dot(place_ - corner, n), 0.0);
+}
+/// `lifted` in `mod.rs`.
+fn lifted(hit: Hit, p: Point, face: vec3f) -> vec3f {
+    if (materials[p.material].bits & FLAT) != 0u { return p.position; }
+    let t = triangles[hit.triangle];
+    let a = vertices[t.x]; let b = vertices[t.y]; let c = vertices[t.z];
+    let q = p.position;
+    return q + lift_from(q, a.position, a.normal, face) * (1.0 - hit.w1 - hit.w2)
+        + lift_from(q, b.position, b.normal, face) * hit.w1 + lift_from(q, c.position, c.normal, face) * hit.w2;
+}
 /// The nearest surface that a ray stops at.
 fn find(origin: vec3f, direction: vec3f, end: f32, camera_ray: bool) -> Hit {
     var hit = nearest(origin, direction, 0.0, end);
-    if !camera_ray || (u.flags & 8u) == 0u { return hit; }
+    if (u.flags & select(64u, 8u, camera_ray)) == 0u { return hit; }
     for (var i = 0u; i < 256u && hit.triangle != NONE; i++) {
-        if !is_culled(hit, direction) { break; }
+        if !is_passed(hit, direction, camera_ray) { break; }
         hit = nearest(origin, direction, beyond(hit.t), end);
     }
     return hit;
@@ -866,7 +907,7 @@ fn visibility(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
     return light;
 }
 fn through_surfaces(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
-    if (u.flags & 4u) == 0u { return vec3f(select(1.0, 0.0, is_blocked(origin, direction, end))); }
+    if (u.flags & 4u) == 0u && !(EFFECTS && ghost) { return vec3f(select(1.0, 0.0, is_blocked(origin, direction, end))); }
     var light = vec3f(1.0); var start = 0.0;
     for (var i = 0u; i < 256u; i++) {
         let hit = nearest(origin, direction, start, end);
@@ -874,7 +915,7 @@ fn through_surfaces(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
         let p = point_at(hit);
         let m = materials[p.material];
         let bits = m.bits;
-        if (bits & CASTS) != 0u && (bits & ADDITIVE) == 0u {
+        if (bits & CASTS) != 0u && (bits & ADDITIVE) == 0u && !(EFFECTS && ghost && (bits & TOON) != 0u) {
             let base = base_color(p);
             if (bits & BLENDED) != 0u { light *= 1.0 - base.w; }
             if (bits & THIN) != 0u { light *= base.xyz * pane(material_at(p), dot(p.face, direction)); }
@@ -1170,6 +1211,9 @@ var<private> hair: Hair;
 var<private> hair_width: f32;
 // What catches the light is `hair`.
 var<private> is_hair: bool;
+// Or a drawing in the light from all around, and how even that is.
+var<private> evenness: f32;
+var<private> is_drawn: bool;
 
 fn make_hair(along: vec3f, wo: vec3f, place: f32, color: vec3f, roughness: f32) {
     let ior = 1.55;
@@ -1283,6 +1327,10 @@ var<private> is_paper: bool;
 var<private> is_air: bool;
 fn scatter_world(f: Frame, wi: vec3f) -> Scattered {
     if EFFECTS && is_hair { return scatter_hair(wi); }
+    if EFFECTS && is_drawn {
+        let p = evenness / (4.0 * PI) + (1.0 - evenness) * max(dot(wi, f.n), 0.0) / PI;
+        return Scattered(vec3f(p), p);
+    }
     if EFFECTS && is_air {
         let p = air_phase(dot(f.wo, wi));
         return Scattered(vec3f(p), p);
@@ -1683,11 +1731,12 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     var before = vec4f(0.0); var catch_opacity = -1.0;
     wave = 0.0; start_dice();
     var drift = 0u;
-    is_paper = false; is_air = false; is_hair = false; shade = vec4f(0.0); caught = vec2f(0.0);
+    is_paper = false; is_air = false; is_hair = false; is_drawn = false; ghost = false; shade = vec4f(0.0); caught = vec2f(0.0);
     loop {
         if fresh { fresh = false; rng_dimension = (bounce + 1u) << 16u; }
         let camera_ray = bounce == 0u;
         let hit = find(origin, direction, end, camera_ray);
+        let was_ghost = ghost; ghost = false;
         var catcher = Hit(hit.t, NONE, 0.0, 0.0, 0u);
         if EFFECTS && camera_ray && catch_opacity < 0.0 && u.solid != NONE {
             catcher = find_catcher(origin, direction, hit.t);
@@ -1831,6 +1880,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         }
         if passes && passed < 64u {
             passed++;
+            ghost = was_ghost;
             origin = offset_point(p.position, p.face, direction);
             end -= hit.t;
             travelled = far;
@@ -1855,6 +1905,89 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             mirrors *= unit((f.bsdf.base + glow) * (1.0 - fog) + mist);
             guide_albedo = mirrors; guide_normal = f.n;
             guided = max(f.bsdf.metalness, f.bsdf.transmission) <= 0.9 || f.bsdf.alpha >= 0.01;
+        }
+        if EFFECTS && (m.bits & TOON) != 0u {
+            // As in `mod.rs`.
+            let toon = toons[p.material];
+            let shadows = (m.bits & RECEIVES) != 0u;
+            let ink = (m.bits & INK) != 0u;
+            if ink {
+                f.n = p.normal;
+                light += limited(throughput * toon.ink * (1.0 - toon.ink_lighting), bounce);
+                throughput *= toon.ink * toon.ink_lighting;
+            }
+            var shade_color = toon.shade;
+            if toon.maps.x != NONE { shade_color *= sample_map(toon.maps.x, p.uv).xyz; }
+            var shift = toon.shift;
+            if toon.maps.y != NONE { shift += sample_map(toon.maps.y, p.uv).x * toon.shift_scale; }
+            var rim = toon.rim * pow(clamp(1.0 - dot(f.n, view) + toon.rim_lift, 0.0, 1.0), max(toon.rim_power, 1e-5));
+            if toon.maps.z != NONE {
+                var x = vec3f(view.z, 0.0, -view.x);
+                x = select(vec3f(1.0, 0.0, 0.0), normalize(x), dot(x, x) > 1e-20);
+                let y = cross(view, x);
+                rim += toon.matcap * sample_map(toon.maps.z, vec2f(dot(x, f.n), -dot(y, f.n)) * 0.495 + 0.5).xyz;
+            }
+            if toon.maps.w != NONE { rim *= sample_map(toon.maps.w, p.uv).xyz; }
+            let sheen = rim * toon.rim_lighting;
+            let half = max(1.0 - toon.hardness, 1e-3);
+            var lamps = vec3f(0.0); var all_light = vec3f(0.0);
+            let lift = lifted(hit, p, f.face);
+            for (var i = 0u; i < u.lights; i++) {
+                let lamp = view_lamp(lights[i], p.position);
+                let axes = basis(lamp.direction);
+                let d = cone(random2(), lamp.height);
+                if all(lamp.color == vec3f(0.0)) { continue; }
+                let toward = axes.t * d.x + axes.b * d.y + lamp.direction * d.z;
+                let bright = clamp((dot(toward, f.n) + shift + half) / (2.0 * half), 0.0, 1.0);
+                var near = vec3f(1.0); var far = vec3f(1.0);
+                if shadows {
+                    let from_ = offset_point(lift, f.face, toward);
+                    let front = dot(toward, f.face) > 0.0;
+                    if !ink && bright > 0.0 && front { near = visibility(from_, toward, lamp.distance); }
+                    far = near;
+                    if ink || !front || any(near != vec3f(1.0)) {
+                        ghost = true;
+                        far = visibility(from_, toward, lamp.distance);
+                        ghost = false;
+                    }
+                }
+                let c = lamp.color * far * (air_clearness(p.position, toward, lamp.distance) / PI);
+                lamps += c * (shade_color + (base.xyz - shade_color) * near * bright);
+                all_light += c;
+            }
+            is_drawn = true; ghost = true; evenness = toon.evenness;
+            let rest = direct(p, f, shadows, false, m.env_intensity);
+            ghost = false;
+            let color = base.xyz + sheen;
+            light += limited(throughput * (lamps + rim * (1.0 - toon.rim_lighting) + sheen * all_light + color * rest), bounce);
+            let which = random(); let r = random2();
+            var next: vec3f;
+            if which < evenness {
+                let z = 1.0 - 2.0 * r.x;
+                let across = sqrt(max(1.0 - z * z, 0.0));
+                next = vec3f(across * cos(TAU * r.y), across * sin(TAU * r.y), z);
+            } else {
+                let axes = basis(f.n);
+                let d = cosine(r);
+                next = axes.t * d.x + axes.b * d.y + f.n * d.z;
+            }
+            density = scatter_world(f, next).density;
+            is_drawn = false;
+            if bounce >= u.run.w + drift { break; }
+            throughput *= select(min(color, vec3f(0.95)), color, bounce == 0u);
+            env_intensity = m.env_intensity;
+            bounce++;
+            quiet = true; through = true; guided = true; ghost = true;
+            if bounce > 2u {
+                let survival = min(max(throughput.x, max(throughput.y, throughput.z)), 0.95);
+                if random() >= survival { break; }
+                throughput /= survival;
+            }
+            origin = offset_point(p.position, f.face, next);
+            direction = next;
+            end = 1e30;
+            travelled = 0.0; start = origin; fresh = true;
+            continue;
         }
         if EFFECTS && (m.bits & HAIR) != 0u {
             make_hair(p.along, view, random() * 2.0 - 1.0, base.xyz, m.roughness);

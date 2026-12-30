@@ -11,10 +11,11 @@ fframes: it writes the dependencies.
 
 - The story, and who is in it. Agree on the lines before you make voices.
 - **Characters** as `.vrm` files (VRoid Studio and others). Read their license:
-  `model.about("licenseUrl")`, `model.about("commercialUsage")`. Load one and look at it first: base models
+  `model.about("licenseUrl")`, `model.about("commercialUsage")`, and `model.about("creditNotation")`. With
+  `required`, write the name of the author into the credits. Load one and look at it first: base models
   may have no clothes.
-- **Voices**: one WAV file for each line. fframes does not make speech. Ask which voices to use. The times
-  of the sounds that AivisSpeech and VOICEVOX return make exact mouths, but they are not necessary.
+- **Voices**, see below: a free engine on this computer for Japanese, or one WAV file for each line from
+  anywhere. Ask which voices to use.
 - A font with the letters of the subtitles, for Japanese a Japanese one.
 
 ## The way
@@ -26,9 +27,11 @@ fframes: it writes the dependencies.
 3. **Script.** Put the actors on their marks and write down what they do. Each call returns when it is done.
 4. **Review.** Print `film.review()`. Correct what it says, or know why it is right as it is.
 5. **Look at it.** The review says when faces are hidden or not in the picture, when someone sits down,
-   waves or takes something where the camera does not look, when hands do not reach, and more. It does not
-   see hands that go through clothes, dull shots, bad colors or a light from the wrong side. So look at one
-   picture of each shot, and at a strip of each move.
+   waves or takes something where the camera does not look, when hands do not reach or go through a body,
+   when someone stands in the air, when a shot is too long, jumps or shows only backs, and more.
+   `film.review_pictures(&small)` with `Renderer::new(320, 180)` finds pictures that are too dark, too
+   bright or flat, and faces that have the color of the wall. Neither knows whether it is beautiful. So look
+   at one picture of each shot, and at a strip of each move.
 6. Render, and check the sound (`audio.md`).
 
 ## A whole film
@@ -116,6 +119,26 @@ The order in `main`: build the film, `std::fs::write("sound/voice.wav", film.wav
 `sound` with `MediaDirectory::read_folder` (see `audio.md`), then make the video with both. Place `AudioTrack::new("voice.wav", Second(0.)..Eof).voice()`, with music below that has
 `.duck_under_voice()`. `film.seconds()` is the length, and `film.vtt()` the subtitle file for players.
 
+## Voices
+
+`Voices` asks a speech engine on this computer that has the interface of VOICEVOX. AivisSpeech is free,
+sounds natural, and its voices have feelings. Start it first, for this computer only:
+`AivisSpeech-Engine/run --host 127.0.0.1 --port 10101`.
+
+```rust
+let voices = Voices::new("127.0.0.1:10101", "sound/voices"); // each line is made once and kept here
+for (name, _) in voices.list()? {
+    println!("{name}"); // name/style
+}
+let aoi = voices.find("まお/ノーマル")?;
+let glad = voices.find("まお/あまあま")?.speed(1.05).lively(1.2);
+let t = play.say(role, 0.8, &aoi.say("お待たせしました。")?);
+```
+
+Take another style of the same voice for another mood, and voices that are far apart for two people. Keep
+the folder: with it the film can be made again without the engine. The voices have their own licenses, which
+the engine shows. For other languages make WAV files with any engine: `Line::from_wav(text, &bytes)?`.
+
 ## What actors can do
 
 | Call | What |
@@ -129,7 +152,12 @@ The order in `main`: build the film, `std::fs::write("sound/voice.wav", film.wav
 | `look(who, t, Look::Role(other))` | also `At(place)`, `Node(ball)`, `Ahead`, `Camera` |
 | `gesture(who, t, Gesture::Nod)` | `Shake`, `Tilt`, `Bow`, `Wave`, `Point(place)`, `Think` |
 | `take(who, t, hand, node)`, `put(who, t, hand, place)` | within an arm's length. `place` is where it stands |
+| `give(who, t, hand, other, hand)` | to someone 0.8 m away. `take` from someone does the same |
 | `sip(who, t, hand)`, `bring(who, t, hand, Place::Mouth)` | with the thing in the hand |
+| `hug(a, b, t, 2.0)`, `shake_hands(a, b, t)` | a goes to b |
+| `hold_hands(a, b, t, until)` | also while both walk side by side, 0.5 m apart |
+| `dance(who, t, 8.0, Dance::Groove, 118.0)` | or `Cheer`, with the beats per minute of the music |
+| `waltz(a, b, t, 12.0, 90.0)` | a leads |
 | `feel(who, t, "happy", 0.4)` | the mood from then on: `sad`, `angry`, `surprised`, `relaxed` |
 | `fall(Body::new(ball).from(12.0).speed(2.0, 0.0, 0.0))` | a thing falls, rolls or flies from then on |
 | `perform(who, t, &motion)` | a `.vrma` motion on top |
@@ -137,6 +165,12 @@ The order in `main`: build the film, `std::fs::write("sound/voice.wav", film.wav
 
 `Line::from_wav(text, bytes)?` hears the vowels. `.sounds([("ko", 0.0, 0.1), ..])` with known times is
 more exact.
+
+Hands are `Hand::Left`, `Right`, and `Both` for boxes, trays and bowls. Knees bend for what lies low.
+
+Actors find the ground themselves: floors, hills, slopes and stairs of the set, up to 27 cm for a step. Only
+x and z of a place count then. Treads of 28 cm or more and risers of 15 to 18 cm look best. Show stairs from
+the side. Two people need 2 m of width.
 
 Shots: `cut(t, Shot::Wide)`, `Two(a, b)`, `Medium(a)`, `Close(a)`, `Over(a, b)` from behind a to the face of
 b, and `Fixed(camera)`. They find a free line to the faces, stay on the side of the audience
@@ -172,6 +206,8 @@ meter in front of it saves 3 s.
 
 ## Limits
 
-- Feet stay on flat ground. Stairs, lying down, hugging and dancing need `.vrma` motions.
-- Hands hold things from the side, upright. Two hands on one thing do not work yet.
+- Lying down, running, climbing and fighting need `.vrma` motions, and so does a real choreography: the
+  dances here are simple steps that repeat.
+- Hands hold things from the side, upright. A hug does not press clothes, and hands go into very large bags on
+  a back: the review says so.
 - Close faces are those of the model: it needs expressions and vowels. Without them, no mouth moves.

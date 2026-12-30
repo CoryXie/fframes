@@ -1,7 +1,7 @@
 //! Cameras by the names of the shots.
 
 use super::{Film, Role};
-use crate::{Camera, Object, Vec3, vec3};
+use crate::{Camera, ModelInstance, Object, Scene, Vec3, vec3};
 use rayon::prelude::*;
 
 /// What a camera shows. It finds its place itself: on the side of the audience, in front of the
@@ -145,6 +145,10 @@ impl Film {
     /// The meshes of all actors as they are at a time.
     pub(super) fn crowd(&self, time: f32) -> Crowd {
         let (scene, places) = self.staged(time);
+        Self::crowd_of(&scene, &places, time)
+    }
+
+    pub(super) fn crowd_of(scene: &Scene, places: &[ModelInstance], time: f32) -> Crowd {
         let people = (places.iter())
             .map(|at| {
                 let ids = scene.descendants(at.root).into_iter();

@@ -151,6 +151,12 @@ fn feet_do_not_slide_and_marks_are_met() {
             assert!(w[0].distance(w[1]) * 60.0 < 1.8, "the body jumps");
             assert!((0.78..0.9).contains(&w[0].y), "{}", w[0]);
         }
+        for name in ["leftFoot", "rightFoot"] {
+            let top = bone(&film, "A", name, 0.0, end + 1.0)
+                .iter()
+                .fold(0f32, |t, p| t.max(p.y));
+            assert!((0.12..0.26).contains(&top), "{name} is raised to {top}");
+        }
         // The balls of the feet stay on one place while they are down, in the picture as well.
         let feet = ["leftToes", "rightToes"].map(|n| bone(&film, "A", n, 0.0, end + 1.0));
         for i in 1..feet[0].len() {
@@ -786,4 +792,437 @@ fn silence_at_the_end_of_a_voice_is_cut() {
     let line = Line::new("あ", &voice(3.0, &[(0.0, 1.0)]), 24_000);
     assert!((line.seconds() - 1.05).abs() < 0.02, "{}", line.seconds());
     assert!(Line::new("", &vec![0.0; 24_000], 24_000).seconds() > 0.9);
+}
+
+/// A floor, a stair of 5 steps up to a landing, and a slope down from it.
+fn stair() -> Scene {
+    let mut s = Scene::new();
+    let mut add = |name: &str, g: Geometry, at: Vec3, tilt: f32| {
+        let mut n = Node::mesh(g, Material::default())
+            .with_position(at)
+            .named(name);
+        n.rotation = Quat::from_rotation_z(tilt);
+        s.add(n);
+    };
+    let floor = Geometry::cuboid(20.0, 0.1, 6.0);
+    add("floor", floor, vec3(0.0, -0.05, 0.0), 0.0);
+    for i in 0..5 {
+        let high = 0.17 * (i + 1) as f32;
+        let at = vec3(0.28 * i as f32 + 0.14, high / 2.0, 0.0);
+        add("tread", Geometry::cuboid(0.28, high, 2.0), at, 0.0);
+    }
+    add(
+        "landing",
+        Geometry::cuboid(1.6, 0.85, 2.0),
+        vec3(2.2, 0.425, 0.0),
+        0.0,
+    );
+    // From (3, 0.85) down to the floor at 15 degrees
+    let (tilt, long) = (-15f32.to_radians(), 0.85 / 15f32.to_radians().sin());
+    let middle = vec3(3.0 + long * tilt.cos() / 2.0, 0.425, 0.0);
+    let down = Quat::from_rotation_z(tilt) * vec3(0.0, -0.05, 0.0);
+    add(
+        "slope",
+        Geometry::cuboid(long, 0.1, 2.0),
+        middle + down,
+        tilt,
+    );
+    s
+}
+
+#[test]
+fn stairs_and_slopes_are_walked() {
+    let height = |x: f32| match x {
+        x if x < 0.0 => 0.0,
+        x if x < 1.4 => 0.17 * ((x / 0.28).floor() + 1.0),
+        x if x < 3.0 => 0.85,
+        x => (0.85 - (x - 3.0) * 15f32.to_radians().tan()).max(0.0),
+    };
+    for (from, to) in [(-1.5, 7.5), (7.5, -1.5)] {
+        let mut play = Play::new(stair());
+        let a = play
+            .cast("A", person(false), vec3(from, 0.0, 0.0), vec3(to, 0.0, 0.0))
+            .unwrap();
+        let end = play.walk(a, 0.3, &[vec3(to, 0.0, 0.0)]);
+        assert!((7.0..15.0).contains(&end), "{end}");
+        let film = play.ready(end + 0.5);
+        let hips = bone(&film, "A", "hips", 0.0, end + 0.5);
+        for w in hips.windows(2) {
+            assert!(w[0].distance(w[1]) * 60.0 < 2.0, "the body jumps");
+            let high = w[0].y - height(w[0].x);
+            assert!((0.6..1.1).contains(&high), "{high} over the ground");
+        }
+        assert!((hips.last().unwrap().x - to).abs() < 0.03);
+        let feet = ["leftToes", "rightToes"].map(|n| bone(&film, "A", n, 0.0, end + 0.5));
+        let heels = ["leftFoot", "rightFoot"].map(|n| bone(&film, "A", n, 0.0, end + 0.5));
+        for i in 1..feet[0].len() {
+            let slides = (feet.iter())
+                .map(|f| f[i].distance(f[i - 1]))
+                .fold(f32::MAX, f32::min);
+            assert!(
+                slides < 0.003,
+                "both feet slide at {}: {slides}",
+                i as f32 / 60.0
+            );
+            for (toe, heel) in feet.iter().zip(&heels) {
+                // The toes are 2 cm above the sole, and the ankle 7 cm.
+                let deep = height(toe[i].x) - toe[i].y;
+                assert!(deep < 0.005, "toes {deep} in the ground at {}", toe[i]);
+                let deep = height(heel[i].x) - heel[i].y;
+                assert!(deep < 0.0, "an ankle {deep} in the ground at {}", heel[i]);
+            }
+        }
+        assert!(
+            film.review().iter().all(|f| matches!(
+                f.kind,
+                FlawKind::Set(_) | FlawKind::Still | FlawKind::Long { .. }
+            )),
+            "{:?}",
+            film.review()
+        );
+    }
+}
+
+/// Two people who look at each other, `apart` meters from each other.
+fn pair(set: Scene, apart: f32) -> (Play, Role, Role) {
+    let (left, right) = (vec3(-apart / 2.0, 0.0, 1.0), vec3(apart / 2.0, 0.0, 1.0));
+    let mut play = Play::new(set);
+    let a = play.cast("A", person(false), left, right).unwrap();
+    let b = play.cast("B", person(true), right, left).unwrap();
+    (play, a, b)
+}
+
+/// The largest speed of a bone in m/s, and the least distance that one of the feet slides.
+fn fastest(film: &Film, name: &str, joint: &str) -> f32 {
+    let all = bone(film, name, joint, 0.0, film.seconds());
+    let steps = all.windows(2).map(|w| w[0].distance(w[1]) * 60.0);
+    steps.fold(0.0, f32::max)
+}
+
+#[test]
+fn a_box_is_carried_in_both_hands_and_given_on() {
+    let mut set = set().0;
+    let mesh = Node::mesh(Geometry::cuboid(0.3, 0.2, 0.24), Material::default());
+    let id = set.add(mesh.at(-0.4, 0.9, 1.0).named("box"));
+    let (mut play, a, b) = pair(set, 1.5);
+    let has = play.take(a, 0.2, Hand::Both, id);
+    let near = play.walk(b, 0.2, &[vec3(0.12, 0.0, 1.0)]);
+    let given = play.give(a, has.max(near), Hand::Both, b, Hand::Both);
+    let away = play.walk(b, given, &[vec3(1.8, 0.0, 1.0)]);
+    let down = play.put(b, away, Hand::Both, vec3(2.15, 0.6, 1.0));
+    let film = play.ready(down + 0.5);
+    let place = |t: f32| film.scene(t).world_position(id);
+    // It is between the hands, which are as far from each other as it is wide.
+    for (who, t) in [("A", has), ("B", away)] {
+        let [l, r] = ["leftHand", "rightHand"].map(|h| bone(&film, who, h, t, t + 0.02)[0]);
+        let wide = l.distance(r);
+        assert!((0.24..0.42).contains(&wide), "{who} at {t}: {wide}");
+        let middle = (l + r) * 0.5;
+        assert!(
+            middle.distance(place(t)) < 0.17,
+            "{who} has it at {}",
+            place(t)
+        );
+    }
+    assert!(place(away).x > 1.9, "{}", place(away));
+    assert!(
+        place(down).distance(vec3(2.15, 0.7, 1.0)) < 1e-3,
+        "{}",
+        place(down)
+    );
+    let mut last = place(0.0);
+    for i in 1..(down * 60.0) as usize {
+        let now = place(i as f32 / 60.0);
+        assert!(now.distance(last) < 0.05, "it jumps at {}", i as f32 / 60.0);
+        last = now;
+    }
+    assert!(
+        !kinds(&film)
+            .iter()
+            .any(|k| matches!(k, FlawKind::TooFar { .. })),
+        "{:?}",
+        kinds(&film)
+    );
+    // `take` from someone is the same as `give`.
+    let mut set = Scene::new();
+    let mesh = Node::mesh(
+        Geometry::cylinder(0.035, 0.035, 0.08, 24),
+        Material::default(),
+    );
+    let cup = set.add(mesh.at(-0.35, 1.0, 1.0));
+    let (mut play, a, b) = pair(set, 0.8);
+    let t = play.take(a, 0.0, Hand::Right, cup);
+    let t = play.take(b, t, Hand::Left, cup);
+    let film = play.ready(t + 0.5);
+    let hand = bone(&film, "B", "leftHand", t, t + 0.02)[0];
+    assert!(film.scene(t).world_position(cup).distance(hand) < 0.12);
+}
+
+#[test]
+fn people_hold_each_other() {
+    let hands = |film: &Film, a: &str, b: &str, t: f32| {
+        let [p, q] = [("A", a), ("B", b)].map(|(n, h)| bone(film, n, h, t, t + 0.02)[0]);
+        p.distance(q)
+    };
+    // Shaking hands
+    let (mut play, a, b) = pair(set().0, 2.4);
+    let end = play.shake_hands(a, b, 0.2);
+    let film = play.ready(end + 0.5);
+    let near = hands(&film, "rightHand", "rightHand", end - 1.2);
+    assert!((0.05..0.2).contains(&near), "{near}");
+    assert!(hands(&film, "rightHand", "rightHand", end) > 0.25);
+
+    // A hug: near, but not in each other, with the hands on the back of the other one
+    let (mut play, a, b) = pair(set().0, 2.4);
+    let end = play.hug(a, b, 0.2, 2.0);
+    let film = play.ready(end + 0.5);
+    let t = end - 2.4;
+    let chests = hands(&film, "chest", "chest", t);
+    assert!((0.13..0.4).contains(&chests), "{chests}");
+    for (who, other) in [("A", "B"), ("B", "A")] {
+        for hand in ["leftHand", "rightHand"] {
+            let own = bone(&film, who, "chest", t, t + 0.02)[0];
+            let chest = bone(&film, other, "chest", t, t + 0.02)[0];
+            let hand = bone(&film, who, hand, t, t + 0.02)[0];
+            let way = (chest - own).with_y(0.0).normalize();
+            let behind = (hand - chest).dot(way);
+            assert!(
+                (0.03..0.25).contains(&behind),
+                "{who} is {behind} behind {other}"
+            );
+        }
+    }
+    let found = kinds(&film);
+    let is_bad = |k: &&FlawKind| matches!(k, FlawKind::Together { .. } | FlawKind::Through { .. });
+    assert_eq!(found.iter().find(is_bad), None);
+
+    // Hand in hand
+    let mut play = Play::new(set().0);
+    let ahead = |x: f32| vec3(x, 0.0, 3.0);
+    let a = play.cast("A", person(false), vec3(-0.27, 0.0, -2.0), ahead(-0.27));
+    let b = play.cast("B", person(true), vec3(0.27, 0.0, -2.0), ahead(0.27));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let to = |x: f32| [vec3(x, 0.0, -1.2), vec3(x, 0.0, 1.5)];
+    let end = play.walk(a, 0.8, &to(-0.27));
+    play.walk(b, 0.8, &to(0.27));
+    play.hold_hands(a, b, 0.0, end);
+    let film = play.ready(end + 1.0);
+    for i in 7..(end * 10.0) as usize {
+        let far = hands(&film, "leftHand", "rightHand", i as f32 / 10.0);
+        assert!(far < 0.12, "{far} at {}", i as f32 / 10.0);
+    }
+}
+
+#[test]
+fn people_dance_on_the_beat() {
+    let (mut play, a, b) = pair(set().0, 2.4);
+    let end = play.dance(a, 0.0, 8.0, Dance::Groove, 120.0);
+    play.dance(b, 0.0, 8.0, Dance::Cheer, 120.0);
+    let film = play.ready(end + 0.5);
+    assert!((end - 8.0).abs() < 0.1, "{end}");
+    let head = bone(&film, "B", "head", 0.0, end);
+    let hand = bone(&film, "B", "leftHand", 0.0, end);
+    assert!(
+        hand.iter().zip(&head).any(|(h, p)| h.y > p.y),
+        "no arm goes up"
+    );
+    for name in ["A", "B"] {
+        // Low on the beat, and higher between
+        let hips = bone(&film, name, "hips", 0.0, end);
+        for beat in 4..12 {
+            let at = |beats: f32| hips[(beats * 30.0) as usize].y;
+            assert!(
+                at(beat as f32) < at(beat as f32 + 0.5) - 0.005,
+                "{name} {beat}"
+            );
+        }
+        for joint in ["hips", "leftHand", "rightFoot"] {
+            assert!(fastest(&film, name, joint) < 6.0, "{name} {joint}");
+        }
+    }
+
+    let (mut play, a, b) = pair(Scene::new(), 2.4);
+    let end = play.waltz(a, b, 0.2, 8.0, 90.0);
+    let film = play.ready(end + 0.5);
+    let mut turned = 0.0;
+    let mut last: Option<Vec3> = None;
+    for i in 0..60 {
+        let t = 3.5 + i as f32 * 0.1;
+        let at = |n: &str, j: &str| bone(&film, n, j, t, t + 0.02)[0];
+        let way = (at("B", "chest") - at("A", "chest")).with_y(0.0);
+        assert!(
+            (0.15..0.6).contains(&way.length()),
+            "{} at {t}",
+            way.length()
+        );
+        assert!(
+            at("A", "leftHand").distance(at("B", "rightHand")) < 0.2,
+            "at {t}"
+        );
+        if let Some(last) = last {
+            turned += last.angle_between(way);
+        }
+        last = Some(way);
+    }
+    assert!(turned > 2.5, "they turn by {turned} only");
+}
+
+#[test]
+fn dull_shots_are_said() {
+    let near = Camera::perspective(40.0)
+        .at(0.0, 1.2, 4.0)
+        .look_at(vec3(0.0, 1.0, 1.0));
+    let build = |cuts: &[(f32, Camera)], seconds: f32| {
+        let (mut play, a, _) = pair(set().0, 1.2);
+        play.say(a, 0.2, &Line::new("あ", &voice(5.0, &[(0.0, 4.9)]), 24_000));
+        for (t, camera) in cuts {
+            play.cut(*t, Shot::Fixed(*camera));
+        }
+        kinds(&play.ready(seconds))
+    };
+    let has = |found: &[FlawKind], is: fn(&FlawKind) -> bool| found.iter().any(is);
+    let long: fn(&FlawKind) -> bool = |k| matches!(k, FlawKind::Long { .. });
+    let jump: fn(&FlawKind) -> bool = |k| *k == FlawKind::Jump;
+    let small: fn(&FlawKind) -> bool = |k| matches!(k, FlawKind::Small { .. });
+    let good = build(&[(0.0, near)], 6.0);
+    assert!(
+        ![long, jump, small].iter().any(|k| has(&good, *k)),
+        "{good:?}"
+    );
+    assert!(has(&build(&[(0.0, near)], 14.0), long));
+    let moved = near.at(0.2, 1.25, 4.1);
+    assert!(has(&build(&[(0.0, near), (3.0, moved)], 6.0), jump));
+    let other = near.at(-1.5, 1.4, 2.6);
+    assert!(!has(&build(&[(0.0, near), (3.0, other)], 6.0), jump));
+    assert!(has(&build(&[(0.0, near.at(0.0, 1.2, 14.0))], 6.0), small));
+}
+
+#[test]
+fn pictures_without_light_are_said() {
+    let look = |light: Option<u32>| {
+        let mut set = set().0.background(Background::Color(Rgb::hex(0x000a_0a0a)));
+        if let Some(color) = light {
+            set = set.background(Background::Color(Rgb::hex(color)));
+        }
+        let mut play = Play::new(set);
+        play.cut(
+            0.0,
+            Shot::Fixed(Camera::perspective(40.0).at(0.0, 1.2, 6.0)),
+        );
+        let small = Renderer::new(64, 36)
+            .tone_mapping(ToneMapping::Linear)
+            .cpu();
+        let flaws = play.ready(1.0).review_pictures(&small);
+        flaws.first().map_or_else(String::new, ToString::to_string)
+    };
+    assert!(look(None).contains("too dark"), "{}", look(None));
+    assert!(look(Some(0x00ff_ffff)).contains("too bright"));
+    assert_eq!(look(Some(0x0088_aacc)), "");
+}
+
+/// A speech engine that knows one voice and answers so many questions.
+fn engine(questions: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let run = move || {
+        let mut asked = Vec::new();
+        for _ in 0..questions {
+            let mut stream = listener.accept().unwrap().0;
+            let mut bytes = Vec::new();
+            let mut part = [0; 4096];
+            let text = loop {
+                let n = stream.read(&mut part).unwrap();
+                bytes.extend_from_slice(&part[..n]);
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let long = text
+                    .split("Content-Length: ")
+                    .nth(1)
+                    .and_then(|t| t.lines().next()?.parse::<usize>().ok());
+                if let (Some((_, body)), Some(long)) = (text.split_once("\r\n\r\n"), long)
+                    && body.len() >= long
+                {
+                    break text;
+                }
+            };
+            let mora = |t: &str, v: &str, c: f32| json!({ "text": t, "vowel": v, "consonant_length": c, "vowel_length": 0.3 });
+            let body = if text.starts_with("GET /speakers ") {
+                json!([{ "name": "Mei", "styles": [{ "name": "calm", "id": 7 }, { "name": "glad", "id": 8 }] }]).to_string().into_bytes()
+            } else if text.starts_with("POST /audio_query?speaker=8&text=%E3%81%82%E3%81%BE ") {
+                json!({ "prePhonemeLength": 0.1, "speedScale": 1.0, "accent_phrases": [{ "moras": [mora("ア", "a", 0.0), mora("マ", "a", 0.1)], "pause_mora": null }] }).to_string().into_bytes()
+            } else if text.starts_with("POST /synthesis?speaker=8 ") {
+                assert!(text.contains("\"speedScale\":2.0"), "{text}");
+                wav(&voice(0.4, &[(0.05, 0.39)]))
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 422 Bad\r\n\r\nno such thing")
+                    .unwrap();
+                continue;
+            };
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            stream.write_all(&body).unwrap();
+            asked.push(text.lines().next().unwrap().to_owned());
+        }
+        asked
+    };
+    (address, std::thread::spawn(run))
+}
+
+/// A WAV file of 16 bits with 24000 samples a second.
+fn wav(samples: &[f32]) -> Vec<u8> {
+    let long = samples.len() as u32 * 2;
+    let mut all = b"RIFF".to_vec();
+    all.extend((long + 36).to_le_bytes());
+    all.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    all.extend(24_000u32.to_le_bytes());
+    all.extend(48_000u32.to_le_bytes());
+    all.extend(b"\x02\0\x10\0data");
+    all.extend(long.to_le_bytes());
+    all.extend(
+        samples
+            .iter()
+            .flat_map(|s| ((s * 32000.0) as i16).to_le_bytes()),
+    );
+    all
+}
+
+#[test]
+fn an_engine_speaks_and_its_voices_are_kept() {
+    let folder = std::env::temp_dir().join(format!("fframes-voices-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let (address, server) = engine(5);
+    let voices = Voices::new(&address, &folder);
+    let error = voices.find("Taro").unwrap_err();
+    assert!(error.to_string().contains("Mei/glad"), "{error}");
+    let glad = voices.find("Mei/glad").unwrap().speed(2.0);
+    let line = glad.say("あま").unwrap();
+    assert!((line.seconds() - 0.4).abs() < 0.02, "{}", line.seconds());
+    assert!(matches!(glad.say("い"), Err(VoiceError::Engine(t)) if t.contains("no such thing")));
+    assert_eq!(server.join().unwrap().len(), 4);
+    // The engine is off now. What was made is there, and other lines are not.
+    let glad = voices.find("Mei/glad").unwrap().speed(2.0);
+    assert_eq!(glad.say("あま").unwrap().seconds(), line.seconds());
+    assert!(matches!(glad.say("う"), Err(VoiceError::NoEngine(_))));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn knees_bend_for_what_lies_low() {
+    let mut set = set().0;
+    let mesh = Node::mesh(Geometry::cuboid(0.3, 0.2, 0.2), Material::default());
+    let id = set.add(mesh.at(2.0, 0.1, 1.4).named("box"));
+    let mut play = Play::new(set);
+    let a = play.cast("A", person(false), vec3(2.0, 0.0, 1.0), vec3(2.0, 0.0, 3.0));
+    let end = play.take(a.unwrap(), 0.2, Hand::Both, id);
+    let film = play.ready(end + 0.5);
+    let hips = bone(&film, "A", "hips", 0.0, end + 0.5);
+    let low = hips.iter().fold(9.0f32, |a, p| a.min(p.y));
+    assert!((0.25..0.75).contains(&low), "{low}");
+    assert!(hips.last().unwrap().y > 0.82);
+    assert!(fastest(&film, "A", "hips") < 2.2);
+    let found = kinds(&film);
+    assert!(
+        !found.iter().any(|k| matches!(k, FlawKind::TooFar { .. })),
+        "{found:?}"
+    );
 }

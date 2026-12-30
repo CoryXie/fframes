@@ -29,10 +29,20 @@ voices.
 | 8 ✓ | **Review.** One command reports on the whole film: faces that are hidden or out of the picture, things in each other, sound that is cut off, still frames | It finds planted mistakes, and a good film passes |
 | 9 ✓ | **Guide.** The skill leads from a story to a film, and another agent makes one with it alone | The film of that agent passes the review |
 
+## After that
+
+| | What | Done when |
+| --- | --- | --- |
+| 10 ✓ | **Ground.** Slopes, stairs and hills of the set | A foot for each tread, none in the ground, no jump of the body |
+| 11 ✓ | **Hands.** Thumbs, both hands, giving things, knees that bend | The thing is between the palms and never jumps |
+| 12 ✓ | **Together.** Hugs, handshakes, hand in hand, dances on the beat | Hands meet, bodies do not |
+| 13 ✓ | **Sharper review.** Hands in bodies, people in the air, cuts that jump, long shots, bad light | It finds planted mistakes |
+| 14 ✓ | **Voices.** An engine on the same computer speaks the lines | Made once, and the same each time |
+
 The test film is one scene in a tea room with two people, tea and a wave goodbye. It grows with each
 step.
 
 ## What comes from outside
 
-Voices, and characters and motions with their licenses. fframes reads sound files. It does not make
-speech.
+Characters and motions with their licenses, and a speech engine such as AivisSpeech or VOICEVOX, or sound
+files.

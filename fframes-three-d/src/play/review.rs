@@ -5,8 +5,9 @@ use std::fmt;
 use rayon::prelude::*;
 
 use super::actor::{Goal, World};
-use super::{Film, Role, Shot};
-use crate::{Finding, Vec3};
+use super::touch::{Part, parts};
+use super::{Film, Held, Role, Shot};
+use crate::{Finding, ModelInstance, NodeId, Renderer, Scene, Vec3};
 
 /// A mistake in a film, from [`Film::review`]. Print it: it says when, who, what, and the way out.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +32,10 @@ pub enum FlawKind {
     Together { a: String, b: String },
     /// A hand does not get to what it takes or puts down.
     TooFar { name: String, by: f32 },
+    /// A hand or a thing in a hand goes through a body and its clothes.
+    Through { name: String, what: String },
+    /// Someone stands in the air.
+    Floats { name: String, by: f32 },
     /// Someone sits down, waves or takes something, or a thing falls, where the camera does not look.
     Unseen { name: String, what: String },
     /// A line goes on after the end of the film.
@@ -39,6 +44,18 @@ pub enum FlawKind {
     AtOnce { a: String, b: String },
     /// A shot is too short to see what it shows.
     Short { shot: String },
+    /// The same picture for a very long time.
+    Long { shot: String },
+    /// A cut to almost the same picture, which looks like a mistake.
+    Jump,
+    /// The face of a speaker is very small for a long time.
+    Small { name: String },
+    /// Only backs are seen for a long time.
+    Away,
+    /// A picture is too dark, too bright or without contrast, from [`Film::review_pictures`].
+    Light { what: String },
+    /// A face has the color of what is behind it, from [`Film::review_pictures`].
+    Blends { name: String },
     /// A subtitle is there for a too short time.
     Fast { text: String },
     /// Nothing happens and nobody speaks.
@@ -79,6 +96,33 @@ impl fmt::Display for Flaw {
                 "a hand of {name} is {:.0} cm too far away. Go nearer first",
                 by * 100.0
             ),
+            FlawKind::Through { name, what } => write!(
+                f,
+                "{what} goes through the body of {name}. Give more room, or another place"
+            ),
+            FlawKind::Floats { name, by } => write!(
+                f,
+                "{name} stands {:.0} cm above the ground. Is there a hole or a step of more than 27 cm?",
+                by * 100.0
+            ),
+            FlawKind::Long { shot } => write!(
+                f,
+                "the shot {shot} is long. Cut to a face, a hand or a listener"
+            ),
+            FlawKind::Jump => write!(
+                f,
+                "this cut shows almost the same picture as before. Go much nearer or further, or to the other side"
+            ),
+            FlawKind::Small { name } => write!(
+                f,
+                "{name} speaks and is very small. Cut to Shot::Medium or Shot::Close"
+            ),
+            FlawKind::Away => write!(f, "only backs are seen. Take a shot from the front"),
+            FlawKind::Light { what } => write!(f, "the picture is {what}"),
+            FlawKind::Blends { name } => write!(
+                f,
+                "the face of {name} has the color of what is behind it. Change the light, the wall or the shot"
+            ),
             FlawKind::Unseen { name, what } => write!(
                 f,
                 "{name} {what} outside of the picture. Cut to a wider shot, if it matters"
@@ -115,8 +159,10 @@ impl Film {
     /// Goes through the whole film and says what is wrong: faces that are not in the picture or
     /// hidden, people in walls and in each other, hands that do not reach, lines that are cut off,
     /// shots and subtitles that are too short, moments in which nothing happens, and mistakes in the
-    /// set. It makes no pictures, so it takes seconds only. It does not see whether a hand goes through
-    /// a body, whether a shot is dull, or whether colors fit. Look at each shot and each move.
+    /// set. It finds hands and things that go through bodies, cuts that jump, and shots that are too
+    /// long or show only backs. It makes no pictures, so it takes seconds only. For light and colors
+    /// there is [`Film::review_pictures`]. Whether it is beautiful, nobody but you can say: look at
+    /// each shot and each move.
     ///
     /// ```rust,ignore
     /// for flaw in film.review() {
@@ -149,7 +195,16 @@ impl Film {
             }
         }
         // A face may leave the picture for a moment, and a step may touch.
-        flaws.retain(|f| f.end - f.start > 0.45);
+        flaws.retain(|f| {
+            let least = match f.kind {
+                FlawKind::Small { .. } => 3.0,
+                FlawKind::Away => 4.0,
+                FlawKind::Floats { .. } => 0.15,
+                _ => 0.45,
+            };
+            f.end - f.start > least
+        });
+        flaws.extend(self.cut_flaws());
         for flaw in &mut flaws {
             flaw.end = flaw.end.min(self.seconds);
         }
@@ -159,8 +214,7 @@ impl Film {
         flaws.extend(self.still_flaws());
         for (start, end, shot) in self.shots() {
             if end - start < 0.8 {
-                let shot = format!("{shot:?}");
-                let shot = shot.split(['(', ' ']).next().unwrap_or_default().to_owned();
+                let shot = shot_name(shot);
                 let kind = FlawKind::Short { shot };
                 flaws.push(Flaw { start, end, kind });
             }
@@ -187,11 +241,34 @@ impl Film {
             Shot::Medium(a) | Shot::Close(a) | Shot::Over(_, a) => vec![*a],
             Shot::Fixed(_) => speaker.into_iter().collect(),
         };
-        let crowds = [self.crowd(time)];
+        let (scene, places) = self.staged(time);
+        found.extend(self.through(&scene, &places, time));
+        let crowds = [Self::crowd_of(&scene, &places, time)];
         let things = super::shot::Things {
             walls,
             crowds: &crowds,
         };
+        // Whether anyone is seen from the front
+        let is_front = |role: &Role| {
+            let front = self.play.actors[role.0].way.middle(time).spot.front();
+            let way = camera.position - self.eyes_of(*role, time);
+            way.normalize_or(front).dot(front) > -0.35
+        };
+        if !about.is_empty() && !about.iter().any(is_front) {
+            found.push(FlawKind::Away);
+        }
+        if let Some(role) = speaker {
+            let (up, down) = self.play.actors[role.0].face();
+            let eyes = self.eyes_of(role, time);
+            let [top, chin] =
+                [up, -down].map(|y| camera.project(eyes + Vec3::Y * y, self.play.aspect, 1.0));
+            if let (Some(top), Some(chin)) = (top, chin)
+                && (top.y - chin.y).abs() < 0.045
+            {
+                let name = self.name(role);
+                found.push(FlawKind::Small { name });
+            }
+        }
         for role in about {
             let actor = &self.play.actors[role.0];
             let eyes = self.eyes_of(role, time);
@@ -234,9 +311,24 @@ impl Film {
                     });
                 }
             }
+            if actor.stands(time) {
+                let by = [0, 1]
+                    .map(|side| actor.way.floats(side, time).unwrap_or(0.0))
+                    .into_iter()
+                    .fold(0.0, f32::max);
+                if by > 0.06 {
+                    let name = actor.name.clone();
+                    let by = (by * 10.0).round() / 10.0;
+                    found.push(FlawKind::Floats { name, by });
+                }
+            }
             for (k, other) in self.play.actors.iter().enumerate().skip(i + 1) {
                 let theirs = self.eyes_of(Role(k), time);
                 let near = (eyes - theirs).with_y(0.0).length();
+                let touch = |t: &(f32, f32, Role)| t.2.0 == k && (t.0..t.1).contains(&time);
+                if actor.touches.iter().any(touch) {
+                    continue;
+                }
                 if near < 0.26 * f32::midpoint(actor.scale(), other.scale()) {
                     found.push(FlawKind::Together {
                         a: actor.name.clone(),
@@ -246,6 +338,179 @@ impl Film {
             }
         }
         found
+    }
+
+    /// Hands and things in hands that are inside of bodies.
+    fn through(&self, scene: &Scene, places: &[ModelInstance], time: f32) -> Vec<FlawKind> {
+        let mut found = Vec::new();
+        let actors = &self.play.actors;
+        let bodies: Vec<Body> = (actors.iter().zip(places))
+            .map(|(actor, at)| Body::new(&actor.model, scene, at))
+            .collect();
+        for (i, (actor, at)) in actors.iter().zip(places).enumerate() {
+            for side in 0..2 {
+                let hand = actor.hand_places(scene, at, side);
+                for (k, body) in bodies.iter().enumerate() {
+                    let deep = hand.iter().filter(|p| body.holds(**p)).count();
+                    if deep >= 2 {
+                        let what = if i == k {
+                            "the own hand".to_owned()
+                        } else {
+                            format!("a hand of {}", actor.name)
+                        };
+                        let name = actors[k].name.clone();
+                        found.push(FlawKind::Through { name, what });
+                    }
+                }
+            }
+        }
+        for prop in &self.play.props {
+            let i = prop.states.partition_point(|(t, _)| *t <= time).max(1) - 1;
+            if !matches!(prop.states[i].1, Held::By(..)) {
+                continue;
+            }
+            let corners = middle_places(scene, prop.node);
+            for (k, body) in bodies.iter().enumerate() {
+                if corners.iter().filter(|p| body.holds(**p)).count() >= 2 {
+                    found.push(FlawKind::Through {
+                        name: actors[k].name.clone(),
+                        what: self.play.set.title(prop.node),
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// Shots that are too long, and cuts to almost the same picture.
+    fn cut_flaws(&self) -> Vec<Flaw> {
+        let mut flaws = Vec::new();
+        for shot in &self.shots {
+            let (start, end) = (shot.start, shot.end);
+            if end - start > 12.0 {
+                let kind = FlawKind::Long {
+                    shot: shot_name(&shot.shot),
+                };
+                flaws.push(Flaw { start, end, kind });
+            }
+        }
+        for pair in self.shots.windows(2) {
+            let time = pair[1].start;
+            let [a, b] = [time - 0.02, time + 0.02].map(|t| self.camera_at(t));
+            // Where the same faces are in both pictures
+            let mut moved = 0.0f32;
+            let mut seen = 0;
+            for role in (0..self.play.actors.len()).map(Role) {
+                let eyes = self.eyes_of(role, time);
+                let down = Vec3::Y * 0.25 * self.play.actors[role.0].scale();
+                let place = |c: &crate::Camera| {
+                    let [p, q] = [eyes, eyes - down].map(|p| c.project(p, self.play.aspect, 1.0));
+                    let (p, q) = (p?.truncate(), q?.truncate());
+                    let is_in =
+                        (0.0..=self.play.aspect).contains(&p.x) && (0.0..=1.0).contains(&p.y);
+                    is_in.then_some((p, p.distance(q)))
+                };
+                match (place(&a), place(&b)) {
+                    (Some((p, s)), Some((q, r))) => {
+                        seen += 1;
+                        moved = moved.max(p.distance(q)).max((s / r).ln().abs() * 0.6);
+                    }
+                    (None, None) => {}
+                    _ => moved = 1.0,
+                }
+            }
+            let turn = a.forward().angle_between(b.forward());
+            if seen > 0 && moved < 0.12 && turn < 0.5 {
+                flaws.push(Flaw {
+                    start: time,
+                    end: time,
+                    kind: FlawKind::Jump,
+                });
+            }
+        }
+        flaws
+    }
+
+    /// Renders a small picture of each shot and of each speaker, and says when it is too dark, too
+    /// bright or without contrast, and when a face has the color of what is behind it. Give the
+    /// renderer of the film with a small size:
+    ///
+    /// ```rust,ignore
+    /// let small = Renderer::new(320, 180).tone_mapping(ToneMapping::Linear);
+    /// for flaw in film.review_pictures(&small) {
+    ///     println!("{flaw}");
+    /// }
+    /// ```
+    pub fn review_pictures(&self, renderer: &Renderer) -> Vec<Flaw> {
+        let mut flaws = Vec::new();
+        for shot in &self.shots {
+            let lines = self.play.lines.iter().map(|l| l.start + 0.5);
+            let mut times: Vec<f32> = lines
+                .filter(|t| (shot.start..shot.end).contains(t))
+                .collect();
+            times.push(f32::midpoint(shot.start, shot.end));
+            let mut kinds: Vec<FlawKind> = Vec::new();
+            for time in times {
+                let (scene, camera) = self.at(time);
+                let picture = renderer.render_pixels(&scene, &camera);
+                let (w, h) = (picture.width as usize, picture.height as usize);
+                let pixels: Vec<Vec3> = (picture.to_straight_rgba().as_chunks::<4>().0.iter())
+                    .map(|p| Vec3::new(p[0].into(), p[1].into(), p[2].into()) / 255.0)
+                    .collect();
+                kinds.extend(light(&pixels).map(|what| FlawKind::Light { what: what.into() }));
+                for role in (0..self.play.actors.len()).map(Role) {
+                    let eyes = self.eyes_of(role, time);
+                    let (up, down) = self.play.actors[role.0].face();
+                    let front = self.play.actors[role.0].way.middle(time).spot.front();
+                    if (camera.position - eyes).normalize_or(front).dot(front) < 0.2 {
+                        continue;
+                    }
+                    let place = |y: f32| camera.project(eyes + Vec3::Y * y, w as f32, h as f32);
+                    let (Some(top), Some(at), Some(chin)) = (place(up), place(-0.02), place(-down))
+                    else {
+                        continue;
+                    };
+                    let high = (chin.y - top.y).abs();
+                    let is_in = (0.0..w as f32).contains(&at.x) && (0.0..h as f32).contains(&at.y);
+                    if high < 16.0 || !is_in {
+                        continue;
+                    }
+                    // The face, and a ring around the whole head
+                    let mean = |near: f32, far: f32| {
+                        let middle = f32::midpoint(top.y, chin.y);
+                        let (mut sum, mut count) = (Vec3::ZERO, 0.0f32);
+                        for (i, p) in pixels.iter().enumerate() {
+                            let (x, y) = ((i % w) as f32 - at.x, (i / w) as f32);
+                            let face = near == 0.0;
+                            let y = y - if face { at.y } else { middle };
+                            let r = x.hypot(y) / high;
+                            if (near..far).contains(&r) && (face || y < 0.35 * high) {
+                                sum += *p;
+                                count += 1.0;
+                            }
+                        }
+                        sum / count.max(1.0)
+                    };
+                    // The hair separates a face from the wall, unless it has the same color too.
+                    let (face, hair, around) = (mean(0.0, 0.16), mean(0.38, 0.5), mean(0.75, 0.95));
+                    let is_same = |a: Vec3| (a - around).length() < 0.09;
+                    if is_same(face) && is_same(hair) {
+                        let name = self.name(role);
+                        kinds.push(FlawKind::Blends { name });
+                    }
+                }
+            }
+            for (i, kind) in kinds.iter().enumerate() {
+                if !kinds[..i].contains(kind) {
+                    flaws.push(Flaw {
+                        start: shot.start,
+                        end: shot.end,
+                        kind: kind.clone(),
+                    });
+                }
+            }
+        }
+        flaws
     }
 
     /// Whether a place is in the picture at a time.
@@ -289,7 +554,7 @@ impl Film {
                     let mut stage = crate::Scene::new();
                     let at = actor.model.add_to(&mut stage, None);
                     actor.pose(&mut stage, &at, time, Some(self));
-                    if !self.shows(time, actor.palm(&stage, &at, side)) {
+                    if !self.shows(time, actor.palm(&stage, &at, side, reach.grip)) {
                         add(reach.start, reach.end, &actor.name, what);
                     }
                 }
@@ -362,7 +627,7 @@ impl Film {
                     let mut stage = crate::Scene::new();
                     let at = actor.model.add_to(&mut stage, None);
                     actor.pose(&mut stage, &at, reach.end, Some(self));
-                    let by = actor.palm(&stage, &at, side).distance(place);
+                    let by = actor.palm(&stage, &at, side, reach.grip).distance(place);
                     if by > 0.03 {
                         flaws.push(Flaw {
                             start: reach.start,
@@ -404,5 +669,112 @@ impl Film {
             now = now.max(end);
         }
         flaws
+    }
+}
+
+fn shot_name(shot: &Shot) -> String {
+    let name = format!("{shot:?}");
+    let name = name.split(['(', ' ']).next();
+    name.unwrap_or_default().to_owned()
+}
+
+/// What is wrong with the light of a picture in display colors.
+fn light(pixels: &[Vec3]) -> Option<&'static str> {
+    let count = pixels.len().max(1) as f32;
+    let gray = |p: &Vec3| p.dot(Vec3::new(0.299, 0.587, 0.114));
+    let mean = pixels.iter().map(gray).sum::<f32>() / count;
+    let spread = (pixels.iter().map(|p| (gray(p) - mean).powi(2)).sum::<f32>() / count).sqrt();
+    let burnt = pixels.iter().filter(|p| p.min_element() > 0.985).count() as f32 / count;
+    if mean < 0.1 {
+        Some("too dark. Give more light")
+    } else if burnt > 0.4 {
+        Some("too bright: a large part is only white. Give less light")
+    } else if spread < 0.05 {
+        Some("without contrast. Add a light from the side, or darker things")
+    } else {
+        None
+    }
+}
+
+/// Some places in the inside of a thing, near its surface.
+fn middle_places(scene: &Scene, node: NodeId) -> Vec<Vec3> {
+    let worlds = scene.world_matrices();
+    let mut all = Vec::new();
+    for id in std::iter::once(node).chain(scene.descendants(node)) {
+        let Some(mesh) = scene[id].as_mesh() else {
+            continue;
+        };
+        let places = &mesh.geometry.positions;
+        let middle = mesh.geometry.bounds().center();
+        let step = (places.len() / 24).max(1);
+        let near = places.iter().step_by(step);
+        all.extend(near.map(|p| worlds[id.index()].transform_point3(middle.lerp(*p, 0.85))));
+    }
+    all
+}
+
+/// The trunk and the legs of someone with all clothes.
+struct Body {
+    low: Vec3,
+    high: Vec3,
+    triangles: Vec<[Vec3; 3]>,
+}
+
+impl Body {
+    fn new(model: &crate::Model, scene: &Scene, at: &ModelInstance) -> Self {
+        let mut triangles = Vec::new();
+        for (id, parts) in parts(model, scene, at) {
+            let Some(g) = scene.pose(id) else { continue };
+            for t in g.indices.as_chunks::<3>().0 {
+                if t.iter().all(|i| parts[*i as usize] == Part::Body) {
+                    triangles.push(t.map(|i| g.positions[i as usize]));
+                }
+            }
+        }
+        let all = || triangles.iter().flatten();
+        Self {
+            low: all().fold(Vec3::INFINITY, |a, p| a.min(*p)),
+            high: all().fold(Vec3::NEG_INFINITY, |a, p| a.max(*p)),
+            triangles,
+        }
+    }
+
+    /// Whether a place is inside, by how much of the view from it is covered (Jacobson et al. 2013).
+    /// Clothes have holes for arms and legs, so counting walls does not work.
+    fn holds(&self, p: Vec3) -> bool {
+        if p.cmplt(self.low).any() || p.cmpgt(self.high).any() {
+            return false;
+        }
+        let angle: f32 = (self.triangles.iter())
+            .map(|t| {
+                let [a, b, c] = t.map(|q| q - p);
+                let (x, y, z) = (a.length(), b.length(), c.length());
+                let under = x * y * z + a.dot(b) * z + b.dot(c) * x + c.dot(a) * y;
+                2.0 * a.dot(b.cross(c)).atan2(under)
+            })
+            .sum();
+        angle > 0.55 * 4.0 * std::f32::consts::PI
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Geometry;
+
+    #[test]
+    fn a_body_with_holes_has_an_inside() {
+        // A shirt: a tube that is open at both ends
+        let g = Geometry::cylinder(0.15, 0.15, 0.6, 24);
+        let is_side = |t: &&[u32; 3]| t.iter().any(|i| g.normals[*i as usize].y.abs() < 0.5);
+        let sides = g.indices.as_chunks::<3>().0.iter().filter(is_side);
+        let triangles: Vec<_> = sides.map(|t| t.map(|i| g.positions[i as usize])).collect();
+        let body = Body {
+            low: g.bounds().min,
+            high: g.bounds().max,
+            triangles,
+        };
+        assert!(body.holds(Vec3::ZERO) && body.holds(Vec3::new(0.13, 0.1, 0.0)));
+        assert!(!body.holds(Vec3::new(0.12, 0.0, 0.12)) && !body.holds(Vec3::new(0.3, 0.0, 0.0)));
     }
 }

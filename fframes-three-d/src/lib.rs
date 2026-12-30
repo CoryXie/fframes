@@ -150,9 +150,11 @@ pub use material::{
 };
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
 pub use play::{
-    CastError, Film, Flaw, FlawKind, Gesture, Hand, Line, Look, Place, Play, Role, Shot,
+    CastError, Dance, Film, Flaw, FlawKind, Gesture, Hand, Line, Look, Place, Play, Role, Shot,
     SoundError, Subtitle,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use play::{Voice, VoiceError, Voices};
 pub use render::{Bloom, LinearPixels, Pixels, Renderer, ToneMapping};
 pub use report::{Finding, Report};
 pub use scene::{

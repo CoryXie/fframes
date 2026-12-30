@@ -3,21 +3,30 @@
 
 mod actor;
 mod gait;
+mod ground;
 mod review;
 mod shot;
 mod talk;
+mod touch;
+#[cfg(not(target_arch = "wasm32"))]
+mod voice;
 
 use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 
 use crate::{Aabb, Body, Camera, Falling, Model, ModelInstance, Motion, NodeId, Scene, Swing};
-use actor::{Actor, Goal, Posture, Reach, World};
+use actor::{Actor, Goal, Grip, Posture, Reach, World};
 use gait::{Spot, ease, turned, yaw_of};
+use ground::Ground;
 pub use review::{Flaw, FlawKind};
 pub use shot::Shot;
 use talk::Said;
 pub use talk::{Line, SoundError, Subtitle};
+pub use touch::Dance;
+use touch::Torso;
+#[cfg(not(target_arch = "wasm32"))]
+pub use voice::{Voice, VoiceError, Voices};
 
 /// An actor of a [`Play`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,6 +37,8 @@ pub struct Role(pub(crate) usize);
 pub enum Hand {
     Left,
     Right,
+    /// For boxes, trays and bowls.
+    Both,
 }
 
 /// Where a hand holds a thing, see [`Play::bring`].
@@ -91,7 +102,7 @@ impl std::error::Error for CastError {}
 /// What becomes of a thing that actors take.
 #[derive(Debug, Clone, Copy)]
 enum Held {
-    By(Role, usize),
+    By(Role, Hand),
     /// Its middle is here, turned by this angle from the start.
     Lies(Vec3, f32),
 }
@@ -129,11 +140,12 @@ struct Prop {
 /// let (scene, camera) = film.at(frame.seconds());
 /// ```
 ///
-/// Actors are VRM characters. Places are in meters, on the ground where the feet are. Feet do not
-/// slide, and hands reach the things, as far as arms are long.
+/// Actors are VRM characters. Places are in meters, on the ground where the feet are. The ground can
+/// be a slope, a stair or a hill of the set: actors find its height themselves. Feet do not slide, and hands reach the things, as far as arms are long.
 #[derive(Debug, Clone)]
 pub struct Play {
     set: Scene,
+    ground: Arc<Ground>,
     actors: Vec<Actor>,
     props: Vec<Prop>,
     cuts: Vec<(f32, Shot)>,
@@ -149,6 +161,7 @@ impl Play {
     /// A play in a set, without actors. Name the nodes of things that actors take.
     pub fn new(set: Scene) -> Self {
         Self {
+            ground: Arc::new(Ground::new(&set)),
             set,
             actors: Vec::new(),
             props: Vec::new(),
@@ -192,7 +205,8 @@ impl Play {
             yaw: yaw_of(toward - at),
         };
         let seed = self.actors.len() as u32 + 1;
-        let actor = Actor::new(name, model, spot, seed).map_err(CastError::NoBone)?;
+        let actor =
+            Actor::new(name, model, spot, seed, self.ground.clone()).map_err(CastError::NoBone)?;
         self.actors.push(actor);
         Ok(Role(self.actors.len() - 1))
     }
@@ -224,7 +238,10 @@ impl Play {
 
     /// Goes to a chair and sits down. `seat` is the middle of its upper side.
     pub fn sit(&mut self, role: Role, time: f32, seat: Vec3, toward: Vec3) -> f32 {
-        let ground = self.actor(role).way.end().1.at.y;
+        let actor = self.actor(role);
+        let front = (toward - seat).with_y(0.0).normalize_or(Vec3::Z);
+        let before = actor.before_seat(Posture::Sit(0.4));
+        let ground = actor.way.ground_at(seat + front * before);
         let posture = Posture::Sit(seat.y - ground);
         self.settle(role, time, seat.with_y(ground), toward, posture, 1.2)
     }
@@ -232,7 +249,7 @@ impl Play {
     /// Goes to a cushion or a place on the ground and kneels down, as people sit in Japan. `place` is
     /// the middle of its upper side.
     pub fn kneel(&mut self, role: Role, time: f32, place: Vec3, toward: Vec3) -> f32 {
-        self.settle(role, time, place, toward, Posture::Kneel, 1.9)
+        self.settle(role, time, place, toward, Posture::Kneel(0.0), 1.9)
     }
 
     fn settle(
@@ -249,12 +266,19 @@ impl Play {
         let front = (toward - place).with_y(0.0).normalize_or(Vec3::Z);
         // The feet stand before a chair, and the toes on a cushion.
         let mark = place + front * actor.before_seat(posture);
-        let time = if actor.way.end().1.at.distance(mark) > 0.02 {
+        let far = (actor.way.end().1.at - mark).with_y(0.0).length();
+        let time = if far > 0.02 {
             actor.way.walk(time, &[mark], 1.0)
         } else {
             time
         };
         let time = actor.way.turn(time, yaw_of(front));
+        // How high the cushion is above the feet
+        let high = place.y - actor.way.end().1.at.y;
+        let posture = match posture {
+            Posture::Kneel(_) => Posture::Kneel(high),
+            other => other,
+        };
         actor.postures.push((time, time + long, posture));
         time + long
     }
@@ -267,7 +291,7 @@ impl Play {
         if actor.last_posture() == Posture::Stand {
             return time;
         }
-        let long = if actor.last_posture() == Posture::Kneel {
+        let long = if matches!(actor.last_posture(), Posture::Kneel(_)) {
             1.8
         } else {
             1.1
@@ -305,6 +329,7 @@ impl Play {
                     end,
                     goal,
                     holds: false,
+                    grip: Grip::default(),
                 });
             };
             add(time, time + 0.45, goal);
@@ -329,27 +354,6 @@ impl Play {
         let moods = &mut self.actor(role).moods;
         let i = moods.partition_point(|(t, _, _)| *t <= time);
         moods.insert(i, (time, mood.to_owned(), strength));
-    }
-
-    fn reach(
-        &mut self,
-        role: Role,
-        hand: usize,
-        time: f32,
-        long: f32,
-        goal: Goal,
-        holds: bool,
-    ) -> f32 {
-        let list = &mut self.actor(role).hands[hand];
-        let start = time.max(list.last().map_or(0.0, |r| r.end));
-        let end = start + long;
-        list.push(Reach {
-            start,
-            end,
-            goal,
-            holds,
-        });
-        end
     }
 
     fn prop(&mut self, node: NodeId) -> usize {
@@ -379,22 +383,31 @@ impl Play {
     }
 
     /// Takes a thing of the set into a hand and holds it before the chest. It has to be near enough:
-    /// an arm is about 60 cm long.
+    /// an arm is about 60 cm long. Take what is large or full with [`Hand::Both`]. When someone else has
+    /// it, that one gives it, see [`Play::give`].
     pub fn take(&mut self, role: Role, time: f32, hand: Hand, thing: NodeId) -> f32 {
-        let side = hand.side();
         let i = self.prop(thing);
-        let before = self.props[i].states.last().map_or(0.0, |s| s.0);
-        let place = self.props[i].middle(f32::INFINITY);
-        // Someone gives it: the hand comes to where it is then.
-        let place = place.unwrap_or(self.props[i].bounds.center());
-        let holds = self.reach(role, side, time.max(before), 0.7, Goal::At(place), true);
-        self.props[i].states.push((holds, Held::By(role, side)));
-        self.reach(role, side, holds + 0.1, 0.7, Goal::Own(Place::Chest), true)
+        let (before, state) = *self.props[i].states.last().expect("a thing is somewhere");
+        let place = match state {
+            Held::Lies(at, _) => at,
+            Held::By(owner, from) if owner != role => {
+                return self.give(owner, time, from, role, hand);
+            }
+            Held::By(..) => self.props[i].bounds.center(),
+        };
+        let time = time.max(before);
+        let grip = self.props[i].grip(self.actors[role.0].way.middle(time).spot, hand);
+        let holds = self.reach(role, hand, time, 0.7, Goal::At(place), grip);
+        self.props[i].states.push((holds, Held::By(role, hand)));
+        let own = Goal::Own(Place::Chest);
+        self.reach(role, hand, holds + 0.1, 0.7, own, grip)
     }
 
     /// Brings the thing in a hand somewhere else.
     pub fn bring(&mut self, role: Role, time: f32, hand: Hand, place: Place) -> f32 {
-        self.reach(role, hand.side(), time, 0.7, Goal::Own(place), true)
+        let last = self.actors[role.0].hands[hand.side()].last();
+        let grip = last.map_or_else(actor::Grip::default, |r| r.grip);
+        self.reach(role, hand, time, 0.7, Goal::Own(place), grip)
     }
 
     /// Drinks from the cup in a hand, and holds it before the chest again.
@@ -405,19 +418,27 @@ impl Play {
 
     /// Puts the thing in a hand down. `place` is where its lower side stands.
     pub fn put(&mut self, role: Role, time: f32, hand: Hand, place: Vec3) -> f32 {
-        let side = hand.side();
-        let holds = |p: &Prop| matches!(p.states.last(), Some((_, Held::By(r, s))) if (*r, *s) == (role, side));
+        let holds = |p: &Prop| matches!(p.states.last(), Some((_, Held::By(r, h))) if (*r, *h) == (role, hand));
         let Some(i) = self.props.iter().position(holds) else {
             return time;
         };
         let high = self.props[i].bounds.size().y * 0.5;
         let middle = place + Vec3::Y * high;
-        let down = self.reach(role, side, time, 0.8, Goal::At(middle), true);
+        let last = self.actors[role.0].hands[hand.side()].last();
+        let grip = last.map_or_else(actor::Grip::default, |r| r.grip);
+        let down = self.reach(role, hand, time, 0.8, Goal::At(middle), grip);
         let turn = self.actors[role.0].way.middle(down).spot.yaw;
         let since = self.props[i].states.last().map_or(down, |s| s.0);
         let turn = turned(self.actors[role.0].way.middle(since).spot.yaw, turn);
         self.props[i].states.push((down, Held::Lies(middle, turn)));
-        self.reach(role, side, down + 0.12, 0.7, Goal::Rest, false)
+        self.reach(
+            role,
+            hand,
+            down + 0.12,
+            0.7,
+            Goal::Rest,
+            actor::Grip::default(),
+        )
     }
 
     /// Lets a thing of the set fall, roll or fly, see [`Falling`]: `Body::new(ball).from(12.0)
@@ -440,12 +461,21 @@ impl Play {
 }
 
 impl Prop {
-    /// Where its middle is, unless someone holds it.
-    fn middle(&self, time: f32) -> Option<Vec3> {
-        let i = self.states.partition_point(|(t, _)| *t <= time);
-        match self.states[i.max(1) - 1].1 {
-            Held::Lies(at, _) => Some(at),
-            Held::By(..) => None,
+    /// How it is held by someone who looks along a spot.
+    fn grip(&self, spot: Spot, hand: Hand) -> Grip {
+        let half = self.bounds.size() * 0.5;
+        let along = |way: Vec3| half.x * way.x.abs() + half.z * way.z.abs();
+        let is_both = hand == Hand::Both;
+        // One hand goes around the thin side.
+        let wide = if is_both {
+            along(spot.turn() * Vec3::X)
+        } else {
+            half.x.min(half.z)
+        };
+        Grip {
+            wide: wide.max(0.004),
+            deep: along(spot.front()),
+            is_both,
         }
     }
 }
@@ -460,6 +490,8 @@ pub struct Film {
     seconds: f32,
     /// The eyes of each actor when it looks ahead
     eyes: Vec<Vec<Vec3>>,
+    /// The same for their breasts
+    torsos: Vec<Vec<Torso>>,
     shots: Vec<shot::Framed>,
     swings: Vec<Swing>,
     falling: Falling,
@@ -490,6 +522,24 @@ impl World for Film {
             .unwrap_or_else(|| self.play.set.world_position(node))
     }
 
+    fn back(&self, role: Role, x: f32, y: f32) -> f32 {
+        self.play.actors[role.0].back(x, y)
+    }
+
+    fn torso(&self, role: Role, time: f32) -> Torso {
+        let list = &self.torsos[role.0];
+        let at = (time * EYES).clamp(0.0, (list.len() - 1) as f32);
+        let (a, b) = (
+            list[at as usize],
+            list[(at as usize + 1).min(list.len() - 1)],
+        );
+        Torso {
+            at: a.at.lerp(b.at, at.fract()),
+            turn: a.turn.slerp(b.turn, at.fract()),
+            ..a
+        }
+    }
+
     fn camera(&self, time: f32) -> Vec3 {
         if self.shots.is_empty() {
             return self.play.front * 3.0 + Vec3::Y * 1.3;
@@ -507,22 +557,23 @@ impl Film {
             falling,
             seconds,
             eyes: Vec::new(),
+            torsos: Vec::new(),
             shots: Vec::new(),
             swings: Vec::new(),
         };
         let count = (seconds * EYES).ceil() as usize + 1;
-        film.eyes = (film.play.actors.iter())
+        (film.eyes, film.torsos) = (film.play.actors.iter())
             .map(|actor| {
                 let mut stage = Scene::new();
                 let at = actor.model.add_to(&mut stage, None);
                 (0..count)
                     .map(|i| {
                         actor.pose(&mut stage, &at, i as f32 / EYES, None);
-                        actor.eyes(&stage, &at)
+                        (actor.eyes(&stage, &at), actor.torso(&stage, &at))
                     })
-                    .collect()
+                    .unzip()
             })
-            .collect();
+            .unzip();
         film.shots = film.frame_all();
         film.swings = (film.play.actors.iter())
             .map(|actor| {
@@ -565,7 +616,19 @@ impl Film {
         let (since, state) = prop.states[i];
         let at = match state {
             Held::Lies(at, _) => at,
-            Held::By(role, side) => self.play.actors[role.0].palm(scene, &places[role.0], side),
+            Held::By(role, hand) => {
+                let actor = &self.play.actors[role.0];
+                let palms = hand.sides().map(|side| {
+                    let list = &actor.hands[side];
+                    // While it is given on, the hand has already let it go.
+                    let now = list[..list.partition_point(|r| r.start <= time)]
+                        .iter()
+                        .rev();
+                    let grip = now.clone().find(|r| r.holds).map(|r| r.grip);
+                    actor.palm(scene, &places[role.0], side, grip.unwrap_or_default())
+                });
+                palms.sum::<Vec3>() / hand.sides().count() as f32
+            }
         };
         let gap = prop.gaps.get(i).copied().unwrap_or(Vec3::ZERO);
         at + gap * (1.0 - ease((time - since) / 0.35))
@@ -645,7 +708,7 @@ impl Film {
                 let spot = |t: f32| actor.way.middle(t).spot;
                 yaw += turned(spot(since).yaw, spot(time).yaw);
                 // A cup at the mouth is tilted toward it.
-                let tilt = actor.drinks(side, time) * 0.8;
+                let tilt = actor.drinks(side.side(), time) * 0.8;
                 let across = spot(time).turn() * Vec3::NEG_X;
                 let tip = Quat::from_axis_angle(across, tilt) * Quat::from_rotation_y(yaw);
                 (place, tip)

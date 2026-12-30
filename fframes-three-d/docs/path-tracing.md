@@ -250,6 +250,26 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | `Geometry::subdivide` (Loop), `tessellate` and `displace` | Closed forms in `surface.rs`: the limit surface, volumes, heights and slopes, no holes | Done |
 | Smoke, clouds and fire: `Scene::smoke`, `Smoke::{new, with_heat, cloud, plume, fire}` | G1, `light_gets_through_as_beer_says`, `fire_shines_for_each_meter`, `a_white_cloud_vanishes_in_a_white_sky`, `smoke_throws_a_shadow_and_fire_lights_the_floor` | Done, see the scene smoke |
 
+### Shots from Blender
+
+`blender/export.py` writes a folder, and `BlenderShot` plays it. glTF has the models, the skeletons,
+the materials and what moves as a whole, also rigid bodies. Files of our own have what glTF cannot
+say: meshes that a simulation or a modifier bends, for each frame; grids of smoke; the matrices of
+copies; lamps in watts, also area lamps; the camera with shift and focus; the world as a panorama;
+and the numbers of the Principled BSDF that glTF has not. They read only the frame that is needed.
+
+| Shot | Mean of the picture | 95 % of the blocks |
+| --- | --- | --- |
+| `tests/reference/blender` (skeleton, shape keys, modifier, geometry nodes, collections, fire from a file, baked nodes), 2 frames | 0.7 % | 2.9 % |
+| cloth, liquid, smoke, rigid bodies, particles, text, glass, skin, velvet, world with nodes, 3 frames | 1.0 % | 4.1 % |
+
+The script bakes materials that are made of nodes into images, for each object on its own: color,
+light, gloss, metal, glass, opacity and bumps. Other inputs become the mean of their nodes. A scene
+with rust, bumps, glass bands and glowing coal is within 0.6 % in the mean.
+
+Left out, and printed by the script: shaders other than the Principled BSDF, nodes on liquids, hair, the spread of area lamps,
+looks and curves of the view, panorama cameras.
+
 Smoke is a grid of densities. Light goes as if each block of 8 x 8 x 8 cells were as thick as its
 thickest cell, and at each stop a dice tells whether something is there (delta tracking), so no
 step is too long and no detail gets lost. Shadow rays count the part that gets through at each stop

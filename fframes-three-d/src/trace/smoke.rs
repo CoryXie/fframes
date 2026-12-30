@@ -267,9 +267,10 @@ pub(crate) fn blackbody(kelvin: f32) -> Vec3 {
         let light = (560.0 / w).powi(5) / ((1.4388e7 / (w * kelvin)).min(80.0).exp() - 1.0);
         sum += thin_film::matching(w) * light;
     }
-    // Deep red is outside of what a screen shows.
-    let color = sum.max(Vec3::ZERO);
-    color / color.dot(vec3(0.2126, 0.7152, 0.0722)).max(1e-30)
+    // `matching` makes daylight white. A black body is seen with the plain colors of the screen.
+    let sum = sum / vec3(0.460_2, 0.487_2, 0.463_3);
+    // Deep red is outside of what a screen shows, so it has a little less than no blue.
+    sum / sum.dot(vec3(0.2126, 0.7152, 0.0722)).max(1e-30)
 }
 
 #[cfg(test)]
@@ -343,7 +344,13 @@ mod tests {
             candle.x > 2.0 * candle.y && candle.y > 3.0 * candle.z,
             "{candle}"
         );
-        assert!((sun - 1.0).abs().max_element() < 0.05, "{sun}");
+        assert!((sun - 1.0).abs().max_element() < 0.08, "{sun}");
+        // The table of Cycles at 2600 K.
+        let bulb = blackbody(2600.0);
+        assert!(
+            (bulb - vec3(1.999, 0.787, 0.165)).abs().max_element() < 0.03,
+            "{bulb}"
+        );
         assert!(blackbody(100.0).is_finite() && blackbody(800.0).x > 3.0);
     }
 }

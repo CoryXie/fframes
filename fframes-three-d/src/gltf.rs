@@ -1,11 +1,12 @@
 //! glTF 2.0 models, the format that three.js loads with `GLTFLoader`.
 //!
 //! The loader reads `.glb` files and `.gltf` files with embedded buffers. It reads meshes,
-//! PBR materials and textures, node hierarchies, skins, morph targets, animations and
-//! punctual lights.
+//! PBR materials and textures, node hierarchies, skins, morph targets, animations, cameras
+//! and punctual lights.
 //!
-//! Not supported: cameras, the texture coordinates of sets other than 0, sampler wrap modes
-//! (textures repeat), the rotation of `KHR_texture_transform`, and the textures for the colors of
+//! All textures of a material take the texture coordinates and the rotation of the first one.
+//!
+//! Not supported: sampler wrap modes (textures repeat), and the textures for the colors of
 //! the specular and the sheen extension, for the thickness of a volume and for the direction of
 //! brushed metal. Path tracing shows the materials of the extensions clearcoat, sheen,
 //! transmission, volume, specular, anisotropy, iridescence and dispersion. A `MASK` material blends instead of cutting at `alphaCutoff`.
@@ -23,8 +24,8 @@ use crate::geometry::{MorphTarget, SkinWeights};
 use crate::math::Aabb;
 use crate::scene::Skin;
 use crate::{
-    Geometry, Light, Material, MaterialValue, Node, NodeId, Rgb, Scene, Shading, Side, Texture,
-    TextureChannel, ValueMap,
+    Camera, Geometry, Light, Material, MaterialValue, Node, NodeId, Rgb, Scene, Shading, Side,
+    Texture, TextureChannel, ValueMap,
 };
 
 /// The reason why a model does not load.
@@ -83,6 +84,20 @@ impl From<image::ImageError> for ModelError {
 pub struct Model {
     pub scene: Scene,
     pub animations: Vec<AnimationClip>,
+    pub cameras: Vec<ModelCamera>,
+    /// The name of the material of each mesh node.
+    pub(crate) materials: HashMap<NodeId, String>,
+}
+
+/// A camera of a model. [`ModelInstance::camera`] puts it where its node is, so it moves with the
+/// animations of the model.
+#[derive(Debug, Clone)]
+pub struct ModelCamera {
+    pub name: String,
+    /// The node in the model. The camera looks along its -Z.
+    pub node: NodeId,
+    /// The lens: field of view or height, and the clip planes. The position has no meaning.
+    pub lens: Camera,
 }
 
 /// A model in a scene. Model node `NodeId(i)` is `NodeId(i + offset)` in the scene.
@@ -107,6 +122,27 @@ impl ModelInstance {
         (self.offset..self.offset + self.len)
             .map(NodeId)
             .find(|id| scene.get(*id).and_then(|n| n.name.as_deref()) == Some(name))
+    }
+
+    /// A camera of the model where it is in the scene now. Play the animation first.
+    ///
+    /// ```rust,ignore
+    /// let film = model.add_to(&mut scene, None);
+    /// film.play(&mut scene, &model.animations[0], time);
+    /// let camera = film.camera(&scene, &model.cameras[0]);
+    /// ```
+    pub fn camera(&self, scene: &Scene, camera: &ModelCamera) -> Camera {
+        let place = scene.world_matrix(self.node(camera.node));
+        let position = place.transform_point3(Vec3::ZERO);
+        let ahead = place
+            .transform_vector3(Vec3::NEG_Z)
+            .normalize_or(Vec3::NEG_Z);
+        Camera {
+            position,
+            target: position + ahead,
+            up: place.transform_vector3(Vec3::Y).normalize_or(Vec3::Y),
+            ..camera.lens
+        }
     }
 
     /// Plays `clip` at `time` seconds, looped.
@@ -175,11 +211,14 @@ impl Model {
         let mut loader = Loader {
             buffers: &buffers,
             images: &images,
+            turned: false,
             sources: gltf.textures().map(|t| t.source().index()).collect(),
             textures: HashMap::new(),
             scene: Scene::new(),
             node_ids: HashMap::new(),
             mesh_nodes: Vec::new(),
+            cameras: Vec::new(),
+            materials: HashMap::new(),
         };
         let roots: Vec<gltf::Node> =
             if let Some(scene) = gltf.default_scene().or_else(|| gltf.scenes().next()) {
@@ -202,6 +241,8 @@ impl Model {
         Ok(Model {
             scene: loader.scene,
             animations,
+            cameras: loader.cameras,
+            materials: loader.materials,
         })
     }
 
@@ -237,6 +278,8 @@ impl Model {
 struct Loader<'a, 'g> {
     buffers: &'a [Vec<u8>],
     images: &'a [Option<Arc<image::RgbaImage>>],
+    /// The texture coordinates of the material already have the place of its textures.
+    turned: bool,
     /// The image of each texture.
     sources: Vec<usize>,
     /// The textures by image index and color space (`true` for sRGB).
@@ -246,6 +289,8 @@ struct Loader<'a, 'g> {
     node_ids: HashMap<usize, NodeId>,
     /// The glTF nodes with meshes, for [`Loader::add_skins`].
     mesh_nodes: Vec<(NodeId, gltf::Node<'g>)>,
+    cameras: Vec<ModelCamera>,
+    materials: HashMap<NodeId, String>,
 }
 
 impl<'g> Loader<'_, 'g> {
@@ -259,7 +304,7 @@ impl<'g> Loader<'_, 'g> {
             return;
         }
         let (t, r, s) = gltf_node.transform().decomposed();
-        let meshes: Vec<Node> = gltf_node.mesh().map_or_else(Vec::new, |mesh| {
+        let meshes: Vec<(Node, String)> = gltf_node.mesh().map_or_else(Vec::new, |mesh| {
             // the node overrides the default weights of the mesh
             let weights = gltf_node.weights().or(mesh.weights()).unwrap_or_default();
             mesh.primitives()
@@ -269,13 +314,14 @@ impl<'g> Loader<'_, 'g> {
                     if let Some(mesh) = node.mesh_mut() {
                         mesh.morph_weights = weights.to_vec();
                     }
-                    node
+                    let material = primitive.material().name().unwrap_or_default();
+                    (node, material.to_owned())
                 })
                 .collect()
         });
-        let (base, meshes) = match <[Node; 1]>::try_from(meshes) {
-            Ok([mesh]) => (mesh, Vec::new()),
-            Err(meshes) => (Node::group(), meshes),
+        let (base, look, meshes) = match <[_; 1]>::try_from(meshes) {
+            Ok([(mesh, look)]) => (mesh, Some(look), Vec::new()),
+            Err(meshes) => (Node::group(), None, meshes),
         };
         let node = Node {
             name: gltf_node.name().map(Into::into),
@@ -286,12 +332,23 @@ impl<'g> Loader<'_, 'g> {
         };
         let id = self.scene.insert(parent, node);
         self.node_ids.insert(gltf_node.index(), id);
+        self.materials.extend(look.map(|look| (id, look)));
+        if let Some(camera) = gltf_node.camera() {
+            self.cameras.push(ModelCamera {
+                name: (gltf_node.name().or(camera.name()))
+                    .unwrap_or_default()
+                    .to_owned(),
+                node: id,
+                lens: lens(&camera),
+            });
+        }
 
         if let Some(light) = gltf_node.light() {
             self.scene.add_to(id, Node::light(convert_light(&light)));
         }
-        for mesh in meshes {
-            self.scene.add_to(id, mesh);
+        for (mesh, look) in meshes {
+            let id = self.scene.add_to(id, mesh);
+            self.materials.insert(id, look);
         }
         if gltf_node.mesh().is_some() {
             self.mesh_nodes.push((id, gltf_node.clone()));
@@ -388,13 +445,16 @@ impl<'g> Loader<'_, 'g> {
     /// A mesh node of a primitive. A primitive without normals is flat shaded, as the
     /// glTF specification asks.
     fn mesh_node(&mut self, primitive: &gltf::Primitive) -> Node {
-        let geometry = self.geometry(primitive);
-        let mut material = self.material(&primitive.material());
+        let source = primitive.material();
+        let place = Place::of(&source);
+        let geometry = self.geometry(primitive, &place);
+        self.turned = place.rotation != 0.0;
+        let mut material = self.material(&source);
         material.flat_shading |= primitive.get(&gltf::Semantic::Normals).is_none();
         Node::mesh(geometry, material)
     }
 
-    fn geometry(&self, primitive: &gltf::Primitive) -> Geometry {
+    fn geometry(&self, primitive: &gltf::Primitive, place: &Place) -> Geometry {
         let reader = primitive.reader(|b| self.buffers.get(b.index()).map(Vec::as_slice));
         let positions = vec3s(reader.read_positions());
         let indices: Vec<u32> = reader.read_indices().map_or_else(
@@ -403,8 +463,9 @@ impl<'g> Loader<'_, 'g> {
         );
         let normals = vec3s(reader.read_normals());
         let uvs: Vec<Vec2> = reader
-            .read_tex_coords(0)
-            .map_or_default(|uv| uv.into_f32().map(Vec2::from).collect());
+            .read_tex_coords(place.set)
+            .or_else(|| reader.read_tex_coords(0))
+            .map_or_default(|uv| uv.into_f32().map(|uv| place.apply(uv.into())).collect());
         let mut geometry = Geometry::new(positions, normals, uvs, indices);
         if let Some(colors) = reader.read_colors(0) {
             geometry.colors = colors.into_rgba_f32().map(Vec4::from).collect();
@@ -441,7 +502,7 @@ impl<'g> Loader<'_, 'g> {
     /// A texture with its place, from the information in a material.
     fn placed(&mut self, info: &gltf::texture::Info, srgb: bool) -> Option<Arc<Texture>> {
         let texture = self.texture(info.texture().source().index(), srgb)?;
-        let place = info.texture_transform();
+        let place = info.texture_transform().filter(|_| !self.turned);
         Some(place.map_or_else(
             || Arc::clone(&texture),
             |place| moved(&texture, place.scale(), place.offset()),
@@ -455,7 +516,8 @@ impl<'g> Loader<'_, 'g> {
         let texture = self.texture(*self.sources.get(index)?, false)?;
         let place = info
             .get("extensions")
-            .and_then(|e| e.get("KHR_texture_transform"));
+            .and_then(|e| e.get("KHR_texture_transform"))
+            .filter(|_| !self.turned);
         Some(place.map_or_else(
             || Arc::clone(&texture),
             |place| {
@@ -464,6 +526,17 @@ impl<'g> Loader<'_, 'g> {
                 moved(&texture, [u, v], [x, y])
             },
         ))
+    }
+
+    /// A linear texture with its place from the JSON of `KHR_texture_transform`.
+    fn plain(&mut self, image: usize, place: Option<&Value>) -> Option<Arc<Texture>> {
+        let texture = self.texture(image, false)?;
+        let Some(place) = place.filter(|_| !self.turned) else {
+            return Some(texture);
+        };
+        let [u, v, _] = numbers(place.get("scale"), 1.0);
+        let [x, y, _] = numbers(place.get("offset"), 0.0);
+        Some(moved(&texture, [u, v], [x, y]))
     }
 
     /// Adds what the material extensions say that the `gltf` crate does not know.
@@ -614,11 +687,14 @@ impl<'g> Loader<'_, 'g> {
             normal_scale: normal
                 .as_ref()
                 .map_or(1.0, gltf::material::NormalTexture::scale),
-            normal_map: normal
-                .and_then(|info| self.texture(info.texture().source().index(), false)),
-            ao_map: material
-                .occlusion_texture()
-                .and_then(|info| self.texture(info.texture().source().index(), false)),
+            normal_map: normal.and_then(|info| {
+                let place = info.extension_value("KHR_texture_transform");
+                self.plain(info.texture().source().index(), place)
+            }),
+            ao_map: material.occlusion_texture().and_then(|info| {
+                let place = info.extension_value("KHR_texture_transform");
+                self.plain(info.texture().source().index(), place)
+            }),
             specular: material.specular().map_or(1.0, |s| s.specular_factor()),
             transmission: material
                 .transmission()
@@ -640,6 +716,97 @@ impl<'g> Loader<'_, 'g> {
         };
         self.extend(material, &mut m);
         m
+    }
+}
+
+/// The texture coordinates of a material: their set and how `KHR_texture_transform` turns them.
+struct Place {
+    set: u32,
+    offset: Vec2,
+    rotation: f32,
+    scale: Vec2,
+}
+
+impl Place {
+    /// That of the first texture. A rotation goes into the coordinates of the mesh, because
+    /// textures only have a scale and an offset.
+    fn of(material: &gltf::Material) -> Self {
+        let pbr = material.pbr_metallic_roughness();
+        let first = (pbr.base_color_texture())
+            .or_else(|| pbr.metallic_roughness_texture())
+            .or_else(|| material.emissive_texture())
+            .or_else(|| material.transmission()?.transmission_texture())
+            .or_else(|| material.specular()?.specular_texture());
+        if let Some(info) = first {
+            let place = info.texture_transform();
+            return Self {
+                set: (place
+                    .as_ref()
+                    .and_then(gltf::texture::TextureTransform::tex_coord))
+                .unwrap_or(info.tex_coord()),
+                offset: place.as_ref().map_or(Vec2::ZERO, |p| p.offset().into()),
+                rotation: place
+                    .as_ref()
+                    .map_or(0.0, gltf::texture::TextureTransform::rotation),
+                scale: place.as_ref().map_or(Vec2::ONE, |p| p.scale().into()),
+            };
+        }
+        if let Some(normal) = material.normal_texture() {
+            let place = normal.extension_value("KHR_texture_transform");
+            return Self::read(normal.tex_coord(), place);
+        }
+        if let Some(shade) = material.occlusion_texture() {
+            let place = shade.extension_value("KHR_texture_transform");
+            return Self::read(shade.tex_coord(), place);
+        }
+        // The textures of the extensions that `Loader::extend` reads.
+        let all = material.extensions().into_iter().flat_map(|e| e.values());
+        let info = (all.filter_map(Value::as_object))
+            .flat_map(|e| e.values())
+            .find(|v| v.get("index").is_some());
+        let set = info.and_then(|v| v.get("texCoord")?.as_u64());
+        let place = info.and_then(|v| v.get("extensions")?.get("KHR_texture_transform"));
+        Self::read(set.unwrap_or(0) as u32, place)
+    }
+
+    /// From the JSON of `KHR_texture_transform`.
+    fn read(set: u32, place: Option<&Value>) -> Self {
+        let get = |name: &str| place.and_then(|p| p.get(name));
+        let pair = |name: &str, or: f32| {
+            let [x, y, _] = numbers(get(name), or);
+            Vec2::new(x, y)
+        };
+        Self {
+            set: get("texCoord")
+                .and_then(Value::as_u64)
+                .map_or(set, |s| s as u32),
+            offset: pair("offset", 0.0),
+            rotation: get("rotation")
+                .and_then(Value::as_f64)
+                .map_or(0.0, |r| r as f32),
+            scale: pair("scale", 1.0),
+        }
+    }
+
+    fn apply(&self, uv: Vec2) -> Vec2 {
+        if self.rotation == 0.0 {
+            return uv;
+        }
+        let (sin, cos) = self.rotation.sin_cos();
+        let uv = uv * self.scale;
+        // Counterclockwise in an image whose V goes down.
+        Vec2::new(cos * uv.x + sin * uv.y, cos * uv.y - sin * uv.x) + self.offset
+    }
+}
+
+fn lens(camera: &gltf::Camera) -> Camera {
+    match camera.projection() {
+        gltf::camera::Projection::Perspective(p) => {
+            Camera::perspective(p.yfov().to_degrees()).clip(p.znear(), p.zfar().unwrap_or(1e5))
+        }
+        gltf::camera::Projection::Orthographic(o) => {
+            Camera::orthographic(o.ymag() * 2.0).clip(o.znear(), o.zfar())
+        }
     }
 }
 

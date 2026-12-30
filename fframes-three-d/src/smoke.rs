@@ -25,7 +25,7 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
-    fn new(size: [usize; 3], cells: Vec<[f16; 2]>) -> Self {
+    pub fn new(size: [usize; 3], cells: Vec<[f16; 2]>) -> Self {
         let blocks = size.map(|n| n.div_ceil(BLOCK));
         let most = (0..blocks.iter().product::<usize>())
             .into_par_iter()

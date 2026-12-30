@@ -201,6 +201,40 @@ fn material_extensions_load() {
     );
 }
 
+#[test]
+fn cameras_move_with_their_nodes() {
+    let file = String::from_utf8(small_gltf()).unwrap();
+    let file = file
+        .replace(
+            r#"{ "name": "Single", "mesh": 0,"#,
+            r#"{ "name": "Single", "mesh": 0, "camera": 0, "rotation": [0, 0.70710678, 0, 0.70710678],"#,
+        )
+        .replace(
+            r#""materials": [{"#,
+            r#""cameras": [{ "type": "perspective", "perspective": { "yfov": 0.5, "znear": 0.1 } }],
+            "materials": [{"#,
+        );
+    let model = Model::from_gltf(file.as_bytes()).unwrap();
+    assert_eq!(model.cameras.len(), 1);
+    let mut scene = Scene::new();
+    let film = model.add_to(&mut scene, None);
+    let camera = film.camera(&scene, &model.cameras[0]);
+    assert!((camera.position - Vec3::Y).length() < 1e-6);
+    assert!(
+        (camera.forward() + Vec3::X).length() < 1e-5,
+        "{}",
+        camera.forward()
+    );
+    assert!((camera.fov - 0.5f32.to_degrees()).abs() < 1e-4 && camera.near == 0.1);
+    film.play(&mut scene, model.animation("Go").unwrap(), 0.5);
+    let camera = film.camera(&scene, &model.cameras[0]);
+    assert!(
+        (camera.position - Vec3::X).length() < 1e-6,
+        "{}",
+        camera.position
+    );
+}
+
 /// A broken file whose node is its own descendant loads without recursing forever.
 #[test]
 fn a_node_cycle_loads() {

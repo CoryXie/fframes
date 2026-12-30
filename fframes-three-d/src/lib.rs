@@ -96,6 +96,7 @@
 #![allow(clippy::needless_range_loop, clippy::items_after_statements)]
 
 mod animation;
+mod blender;
 mod camera;
 mod color;
 mod daylight;
@@ -118,6 +119,7 @@ mod trace;
 mod waves;
 
 pub use animation::{AnimationClip, Channel, Interpolation, Keyframes};
+pub use blender::{BlenderError, BlenderShot};
 pub use camera::{Camera, Focus};
 pub use color::Rgb;
 pub use daylight::Daylight;
@@ -125,7 +127,7 @@ pub use environment::{Environment, EnvironmentMap, SoftBox, Studio};
 pub use geometry::{
     Geometry, Glyph, GlyphShapes, MorphTarget, Shape, SkinWeights, StlError, TextError,
 };
-pub use gltf::{Model, ModelError, ModelInstance};
+pub use gltf::{Model, ModelCamera, ModelError, ModelInstance};
 pub use light::{DirectionalLight, Light, PointLight, Shadow, SpotLight};
 pub use material::{Blending, Material, MaterialValue, Shading, Side, TextureChannel, ValueMap};
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};

@@ -151,5 +151,5 @@ pub use strands::{Fur, Strand};
 pub use texture::Texture;
 pub use trace::PathTracing;
 pub use trace::film::TracedShot;
-pub use vrm::{Expression, Swing};
+pub use vrm::{Expression, Motion, Swing};
 pub use waves::Waves;

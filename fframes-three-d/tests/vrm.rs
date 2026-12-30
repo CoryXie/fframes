@@ -763,3 +763,153 @@ fn faces_of_other_models_express_too() {
     assert!(weight(&scene, &me, "jawOpen") > 0.0);
     assert!((weight(&scene, &me, "smile") - 0.3).abs() < 1e-6);
 }
+
+/// A `.vrma` file of 2 s. Its hips are 2 m high and its bones have other axes than those of the
+/// characters. It walks to its front and left, turns the spine, lifts the left arm to the front,
+/// smiles, and looks to the left and down.
+fn walk() -> Vec<u8> {
+    let turned = Quat::from_rotation_y(0.9) * Quat::from_rotation_x(0.4);
+    // The arm turns by this from its rest.
+    let arm = turned.inverse() * Quat::from_rotation_y(-PI / 2.0) * turned;
+    let gaze = Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.25);
+    let floats: Vec<f32> = [
+        &[0.0, 2.0][..],
+        &[0.0, 2.0, 0.0, 0.4, 2.0, 1.0],
+        &Quat::IDENTITY.to_array(),
+        &Quat::from_rotation_y(0.6).to_array(),
+        &turned.to_array(),
+        &(turned * arm).to_array(),
+        &[0.0, 0.0, 0.0, 3.0, 0.0, 0.0],
+        &Quat::IDENTITY.to_array(),
+        &gaze.to_array(),
+    ]
+    .concat();
+    let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let view = |from: usize, len: usize| json!({ "buffer": 0, "byteOffset": from * 4, "byteLength": len * 4 });
+    let values = |view: usize, kind: &str| json!({ "bufferView": view, "componentType": 5126, "count": 2, "type": kind });
+    let channel = |i: usize, node: usize, path: &str| json!({ "sampler": i, "target": { "node": node, "path": path } });
+    let node = |n: usize| json!({ "node": n });
+    let mut times = values(0, "SCALAR");
+    merge(&mut times, json!({ "min": [0], "max": [2] }));
+    json!({
+        "asset": { "version": "2.0" },
+        "extensions": { "VRMC_vrm_animation": {
+            "specVersion": "1.0",
+            "humanoid": { "humanBones": {
+                "hips": node(0), "spine": node(1), "head": node(2), "leftUpperArm": node(3),
+            } },
+            "expressions": { "preset": { "happy": node(4) } },
+            "lookAt": { "node": 5 },
+        } },
+        "buffers": [{ "byteLength": bytes.len(), "uri": uri("application/octet-stream", &bytes) }],
+        "bufferViews": [view(0, 2), view(2, 6), view(8, 8), view(16, 8), view(24, 6), view(30, 8)],
+        "accessors": [
+            times, values(1, "VEC3"), values(2, "VEC4"), values(3, "VEC4"), values(4, "VEC3"),
+            values(5, "VEC4"),
+        ],
+        "nodes": [
+            { "name": "a", "children": [1], "translation": [0, 2, 0] },
+            { "name": "b", "children": [2, 3], "translation": [0, 0.3, 0] },
+            { "name": "c", "translation": [0, 1, 0] },
+            { "name": "d", "translation": [0.5, 0.8, 0], "rotation": turned.to_array() },
+            { "name": "e" },
+            { "name": "f" },
+        ],
+        "animations": [{
+            "name": "Walk",
+            "channels": [
+                channel(0, 0, "translation"), channel(1, 1, "rotation"), channel(2, 3, "rotation"),
+                channel(3, 4, "translation"), channel(4, 5, "rotation"),
+            ],
+            "samplers": (1..6).map(|i| json!({ "input": 0, "output": i })).collect::<Vec<_>>(),
+        }],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn motions_fit_all_characters() {
+    let motion = Motion::from_vrma(&walk()).unwrap();
+    assert_eq!((motion.name.as_str(), motion.duration), ("Walk", 2.0));
+    for (model, side) in [
+        (character(false, &new(Value::Null), &skin()), 1.0f32),
+        (character(true, &old(Value::Null), &skin()), -1.0),
+    ] {
+        let flip = vec3(side, 1.0, side);
+        let posed = |time: f32, weight: f32| {
+            let mut scene = Scene::new();
+            let me = model.add_to(&mut scene, None);
+            // It is where the film puts it.
+            scene[me.root].position = vec3(5.0, 0.0, 0.0);
+            model.turn(&mut scene, &me, "rightUpperArm", Quat::from_rotation_z(1.0));
+            model.perform(&mut scene, &me, &motion, time, weight);
+            (scene, me)
+        };
+        let (scene, me) = posed(9.0, 1.0);
+        let world = |name| scene.world_matrix(model.bone(&me, name).unwrap());
+        // Its legs are half as long, and so are its steps.
+        let hips = world("hips").w_axis.truncate() - vec3(5.0, 0.0, 0.0);
+        assert!(near(hips * flip, vec3(0.2, 1.0, 0.5)), "{hips}");
+        // It has no spine, so the head and the arm turn with it.
+        let head = world("head").transform_vector3(model.front()) * flip;
+        assert!(near(head, vec3(0.6f32.sin(), 0.0, 0.6f32.cos())), "{head}");
+        let arm = world("leftUpperArm").transform_vector3(Vec3::X * side) * flip;
+        assert!(near(arm, Quat::from_rotation_y(0.6) * Vec3::Z), "{arm}");
+        // What the motion does not have stays.
+        let other = scene[model.bone(&me, "rightUpperArm").unwrap()].rotation;
+        assert!(other.angle_between(Quat::IDENTITY) > 0.99);
+        // Half of the time is half of the way, and so is half of the weight.
+        for (time, weight) in [(1.0, 1.0), (2.0, 0.5)] {
+            let (scene, me) = posed(time, weight);
+            let hips = scene.world_position(model.bone(&me, "hips").unwrap()).z * side;
+            assert!((hips - 0.25).abs() < 1e-4, "{hips}");
+        }
+        assert_eq!(
+            posed(2.0, 0.0).0[me.node(model.scene.find("Head").unwrap())].rotation,
+            Quat::IDENTITY
+        );
+    }
+}
+
+#[test]
+fn motions_move_the_face() {
+    let motion = Motion::from_vrma(&walk()).unwrap();
+    let reach = json!({ "inputMaxValue": 90, "outputScale": 90 });
+    let model = character(
+        false,
+        &new(json!({
+            "lookAt": { "type": "bone", "rangeMapHorizontalInner": reach,
+                "rangeMapHorizontalOuter": reach, "rangeMapVerticalDown": reach },
+            "expressions": { "preset": {
+                "happy": { "morphTargetBinds": [{ "node": 4, "index": 0, "weight": 1 }] },
+            } },
+        })),
+        &skin(),
+    );
+    let mut scene = Scene::new();
+    let me = model.add_to(&mut scene, None);
+    // Weights go up to 1, whatever the file says.
+    model.express(&mut scene, &me, &motion.face(2.0, 0.5));
+    assert!((weight(&scene, &me, "happy") - 0.5).abs() < 1e-6);
+    let eye = |scene: &Scene| {
+        let eye = scene.world_matrix(model.bone(&me, "leftEye").unwrap());
+        eye.transform_vector3(Vec3::Z)
+    };
+    let want = |part: f32| {
+        Quat::from_rotation_y(0.5 * part) * Quat::from_rotation_x(0.25 * part) * Vec3::Z
+    };
+    assert!(near(eye(&scene), want(0.5)));
+    model.express(&mut scene, &me, &motion.face(2.0, 1.0));
+    assert!(near(eye(&scene), want(1.0)));
+    // A target is more important.
+    let look = motion.face(2.0, 1.0).look_at(vec3(0.0, 1.56, 9.0));
+    model.express(&mut scene, &me, &look);
+    assert!(near(eye(&scene), Vec3::Z));
+}
+
+#[test]
+fn other_files_are_no_motions() {
+    let file = br#"{ "asset": { "version": "2.0" }, "nodes": [{ "name": "A" }] }"#;
+    assert!(matches!(Motion::from_vrma(file), Err(ModelError::NoMotion)));
+}

@@ -1,9 +1,10 @@
 //! What VRM characters (`VRoid` Studio and others) add to glTF, versions 0.x and 1.0: bones and
 //! expressions with common names, eyes that look at something, bones that follow others, hair that
-//! swings, and the light of drawings.
+//! swings, motions that fit all of them, and the light of drawings.
 
 mod constraints;
 mod face;
+mod motion;
 mod swing;
 mod toon;
 
@@ -16,6 +17,7 @@ use gltf::json::Value;
 use crate::{Model, ModelInstance, NodeId, Scene};
 pub(crate) use constraints::Constraint;
 pub use face::Expression;
+pub use motion::Motion;
 pub use swing::Swing;
 pub(crate) use toon::modernize;
 
@@ -30,6 +32,8 @@ pub(crate) struct Character {
     expressions: Vec<face::Look>,
     gaze: Option<face::Gaze>,
     joints: Vec<swing::Joint>,
+    /// What a `.vrma` file moves besides the bones.
+    script: Option<motion::Script>,
     about: Value,
     /// The world matrices of the nodes at rest.
     rest: Vec<Mat4>,
@@ -48,11 +52,12 @@ impl Character {
         let old = gltf.extension_value("VRM").filter(|_| new.is_none());
         let constraints = constraints::constraints(gltf, node_ids, scene);
         let springs = gltf.extension_value("VRMC_springBone");
-        if new.or(old).or(springs).is_none() && constraints.is_empty() {
+        let motion = gltf.extension_value("VRMC_vrm_animation");
+        if new.or(old).or(springs).or(motion).is_none() && constraints.is_empty() {
             return None;
         }
         let expressions = face::expressions(gltf, node_ids, materials, scene);
-        let bones = match (new, old) {
+        let bones = match (new.or(motion), old) {
             (Some(new), _) => (new.get("humanoid"))
                 .and_then(|h| h.get("humanBones")?.as_object())
                 .into_iter()
@@ -78,6 +83,7 @@ impl Character {
             expressions,
             gaze: face::Gaze::load(new, old),
             joints: swing::joints(gltf, node_ids, scene),
+            script: motion.map(|m| motion::Script::load(m, node_ids)),
             about: meta.cloned().unwrap_or(Value::Null),
             rest: scene.world_matrices(),
         })

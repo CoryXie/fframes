@@ -28,6 +28,8 @@ type Part = (usize, f32);
 pub struct Expression {
     weights: Vec<(String, f32)>,
     target: Option<Vec3>,
+    /// Where the eyes look without a target: degrees to the left of the character, and down.
+    pub(super) angles: Option<Vec2>,
 }
 
 impl Expression {
@@ -471,10 +473,12 @@ impl Model {
         }
         let left = left.map(|x| x.max(0.0));
 
-        if let (Some(target), Some(gaze)) = (look.target, &character.gaze)
-            && let Some(turn) = self.gaze(scene, instance, gaze, target)
+        if let Some(gaze) = &character.gaze
+            && let Some(turn) = (look.target)
+                .and_then(|target| self.gaze(scene, instance, gaze, target))
+                .or(look.angles)
         {
-            let (yaw, pitch) = turn;
+            let [yaw, pitch] = turn.to_array();
             if gaze.by_expression {
                 let sides = [
                     ("lookLeft", gaze.outer.of(yaw), yaw > 0.0),
@@ -561,7 +565,7 @@ impl Model {
         instance: &ModelInstance,
         gaze: &Gaze,
         target: Vec3,
-    ) -> Option<(f32, f32)> {
+    ) -> Option<Vec2> {
         let character = self.character.as_deref()?;
         let head = *character.bones.get("head")?;
         let world = scene.world_matrix(instance.node(head));
@@ -569,7 +573,7 @@ impl Model {
         let to = turned.inverse() * (target - world.transform_point3(gaze.offset));
         let yaw = to.x.atan2(to.z);
         let pitch = (-to.y).atan2(to.x.hypot(to.z));
-        Some((yaw.to_degrees(), pitch.to_degrees()))
+        Some(Vec2::new(yaw.to_degrees(), pitch.to_degrees()))
     }
 
     fn express_plainly(&self, scene: &mut Scene, instance: &ModelInstance, look: &Expression) {

@@ -41,6 +41,8 @@ pub enum ModelError {
     MissingFile(String),
     /// A texture image does not decode.
     Image(image::ImageError),
+    /// A `.vrma` file has no motion of a character.
+    NoMotion,
 }
 
 impl std::fmt::Display for ModelError {
@@ -50,6 +52,7 @@ impl std::fmt::Display for ModelError {
             ModelError::MissingFile(uri) => {
                 write!(f, "glTF refers to a file that was not provided: {uri}")
             }
+            ModelError::NoMotion => write!(f, "the file has no motion of a VRM character"),
             ModelError::Image(e) => write!(f, "cannot decode a glTF texture: {e}"),
         }
     }

@@ -104,12 +104,14 @@ mod color;
 mod daylight;
 mod environment;
 mod face;
+mod falling;
 mod geometry;
 mod gltf;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 mod gpu;
 mod groom;
 mod light;
+mod look;
 mod material;
 pub mod math;
 pub mod noise;
@@ -133,12 +135,14 @@ pub use color::Rgb;
 pub use daylight::Daylight;
 pub use environment::{Environment, EnvironmentMap, SoftBox, Studio};
 pub use face::{Eye, LipSync, Mouth, blink};
+pub use falling::{Body, Falling, Hit, Landing};
 pub use geometry::{
     Geometry, Glyph, GlyphShapes, MorphTarget, Shape, SkinWeights, StlError, TextError,
 };
 pub use gltf::{Model, ModelCamera, ModelError, ModelInstance};
 pub use groom::Groom;
 pub use light::{DirectionalLight, Light, PointLight, Shadow, SpotLight};
+pub use look::{Drawing, Pattern};
 pub use material::{
     Blending, Material, MaterialValue, Outline, Shading, Side, TextureChannel, Toon, ValueMap,
     Wrinkles,

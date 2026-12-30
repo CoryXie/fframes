@@ -781,6 +781,56 @@ impl Geometry {
         ))
     }
 
+    /// Text from top to bottom with columns from right to left, as on Japanese and Chinese signs,
+    /// scrolls and the backs of books. Each line of `text` is a column. The middle of the first one
+    /// is at X = 0, and its top at Y = 0. Long marks, brackets, commas and periods have their
+    /// vertical shapes. The other parameters are those of [`Geometry::text`].
+    pub fn text_vertical(
+        font: &[u8],
+        text: &str,
+        size: f32,
+        depth: f32,
+        bevel: f32,
+    ) -> Result<Self, TextError> {
+        let face = ttf_parser::Face::parse(font, 0).map_err(|_| TextError::InvalidFont)?;
+        let scale = size / f32::from(face.units_per_em());
+        let mut parts = Vec::new();
+        for (column, line) in text.lines().enumerate() {
+            for (row, ch) in line.chars().enumerate() {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                let plain = face.glyph_index(ch).ok_or(TextError::MissingGlyph(ch))?;
+                let turned = vertical_form(&face, plain);
+                let mut outline = OutlineCollector {
+                    scale,
+                    ..Default::default()
+                };
+                face.outline_glyph(turned.unwrap_or(plain), &mut outline);
+                outline.finish();
+                let shapes = shapes_from_contours(outline.contours);
+                let glyph = Self::merge(
+                    shapes
+                        .iter()
+                        .map(|s| Self::extrude_shape(s, depth, bevel, 2)),
+                );
+                // Each letter has a square. Its base line is 12 % above the lower side.
+                let width = f32::from(face.glyph_hor_advance(plain).unwrap_or(0)) * scale;
+                let glyph = glyph.translate(-0.5 * width, -0.38 * size, 0.0);
+                let glyph = match ch {
+                    _ if turned.is_some() => glyph,
+                    'ー' | '〜' | '～' | '…' | '—' | '―' | '（' | '）' | '「' | '」' | '『'
+                    | '』' | '(' | ')' | '【' | '】' => glyph.rotate_z(-FRAC_PI_2),
+                    '、' | '。' => glyph.translate(0.6 * size, 0.6 * size, 0.0),
+                    _ => glyph,
+                };
+                let (x, y) = (column as f32 * -1.5, -(row as f32 + 0.5));
+                parts.push(glyph.translate(x * size, y * size, 0.0));
+            }
+        }
+        Ok(Self::merge(parts))
+    }
+
     /// Each letter of `text` as a separate extruded geometry, with its position in the line.
     /// The parameters are the same as for [`Geometry::text`].
     pub fn text_glyphs(
@@ -1318,6 +1368,39 @@ fn split_sharp_profile(points: &[Vec2], max_angle: f32) -> Vec<(Vec2, Vec2)> {
 pub struct Shape {
     pub outer: Vec<Vec2>,
     pub holes: Vec<Vec<Vec2>>,
+}
+
+/// The glyph for text from top to bottom, if the font has another one.
+fn vertical_form(
+    face: &ttf_parser::Face<'_>,
+    glyph: ttf_parser::GlyphId,
+) -> Option<ttf_parser::GlyphId> {
+    use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable};
+    let table = face.tables().gsub?;
+    let features = (table.features.into_iter())
+        .filter(|f| [&b"vert"[..], b"vrt2"].contains(&&f.tag.to_bytes()[..]));
+    for lookup in features.flat_map(|f| f.lookup_indices.into_iter()) {
+        for part in table
+            .lookups
+            .get(lookup)?
+            .subtables
+            .into_iter::<SubstitutionSubtable<'_>>()
+        {
+            let SubstitutionSubtable::Single(single) = part else {
+                continue;
+            };
+            let Some(index) = single.coverage().get(glyph) else {
+                continue;
+            };
+            return match single {
+                SingleSubstitution::Format1 { delta, .. } => {
+                    Some(ttf_parser::GlyphId(glyph.0.wrapping_add_signed(delta)))
+                }
+                SingleSubstitution::Format2 { substitutes, .. } => substitutes.get(index),
+            };
+        }
+    }
+    None
 }
 
 /// The outlines of one letter from [`Geometry::text_shapes`].

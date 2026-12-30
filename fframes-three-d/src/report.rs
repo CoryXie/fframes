@@ -327,7 +327,7 @@ impl Scene {
     }
 
     /// The name of a node, or that of the group that it is in.
-    fn title(&self, id: NodeId) -> String {
+    pub(crate) fn title(&self, id: NodeId) -> String {
         let up = std::iter::successors(Some(id), |id| self[*id].parent());
         let name = (up.into_iter()).find_map(|id| self[id].name.as_deref().map(str::to_owned));
         name.unwrap_or_else(|| format!("mesh {}", id.index()))

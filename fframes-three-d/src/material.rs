@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use glam::{Vec2, Vec3};
 
-use crate::{Rgb, Texture};
+use crate::{Pattern, Rgb, Texture};
 
 /// The side of a triangle that the renderer draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -199,6 +199,8 @@ pub struct Material {
     pub hair: bool,
     /// Light on it as in a drawing, see [`Toon`]. Default `None`.
     pub toon: Option<Toon>,
+    /// What it is made of, see [`Material::pattern`]. Default `None`.
+    pub pattern: Option<Pattern>,
     /// Blended surfaces with a higher number are drawn later, whatever their distance is. Path
     /// tracing does not need it. Default 0.
     pub order: i32,
@@ -278,6 +280,7 @@ impl Default for Material {
             dispersion: 0.0,
             hair: false,
             toon: None,
+            pattern: None,
             order: 0,
             reflection: 0.0,
             env_intensity: 1.0,

@@ -215,8 +215,9 @@ impl Node {
 
     /// A mesh that casts and receives shadows, three.js `Mesh`.
     pub fn mesh(geometry: impl Into<Arc<Geometry>>, material: Material) -> Self {
+        let (geometry, material) = crate::look::painted(geometry.into(), material);
         Self::new(Object::Mesh(Mesh {
-            geometry: geometry.into(),
+            geometry,
             material,
             cast_shadow: true,
             receive_shadow: true,

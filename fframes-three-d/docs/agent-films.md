@@ -22,8 +22,8 @@ voices.
 | 1 ✓ | **Solids.** Join, cut and overlap closed shapes. Each surface keeps its material | Volumes are exact, and all materials survive |
 | 2 ✓ | **Checks.** What is open, loose, floating or almost touches, as text | It finds the mistakes that are planted in a set |
 | 3 ✓ | **Shapes.** Round edges, chamfers, hollow bodies, borders | Sizes are exact, and the results are closed |
-| 4 | **Falling.** Things fall, hit, stack and roll | Energy, rest and repeatability |
-| 5 | **Looks.** A set turns into a drawing in one call. Wood, stone and cloth by name. Japanese text on signs and books | The four renderers agree |
+| 4 ✓ | **Falling.** Things fall, hit, stack and roll | Energy, rest and repeatability |
+| 5 ✓ | **Looks.** A set turns into a drawing in one call. Wood, stone and cloth by name. Japanese text on signs and books | The four renderers agree |
 | 6 | **Staging.** Actors walk to marks, turn to each other, sit, hold things. Shots by their names: wide, two people, close | No foot slides, no face is cut off |
 | 7 | **Talking.** Lines with their sound become mouths, looks, nods, pauses, cuts and subtitles | Mouths are within a frame of the sound |
 | 8 | **Review.** One command reports on the whole film: faces that are hidden or out of the picture, things in each other, sound that is cut off, still frames | It finds planted mistakes, and a good film passes |

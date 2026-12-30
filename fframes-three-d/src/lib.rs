@@ -119,6 +119,7 @@ mod strands;
 mod surface;
 mod texture;
 mod trace;
+mod vrm;
 mod waves;
 
 pub use animation::{AnimationClip, Channel, Interpolation, Keyframes};

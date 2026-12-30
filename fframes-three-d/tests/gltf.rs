@@ -248,3 +248,136 @@ fn a_node_cycle_loads() {
         model.add_to(&mut scene, None);
     }
 }
+
+/// The small file with a head of two shapes, their names in `extras` of the primitives as `UniVRM`
+/// writes them, and `extension` at the top.
+fn small_vrm(extension: &str) -> Model {
+    let text = String::from_utf8(small_gltf()).unwrap();
+    let target = r#""targets": [{ "POSITION": 1 }]"#;
+    let two = r#""targets": [{ "POSITION": 1 }, { "POSITION": 0 }],
+        "extras": { "targetNames": ["Face.Fcl_MTH_A", "Face.Fcl_EYE_Close"] }"#;
+    let text = text
+        .replace(target, two)
+        .replace(
+            r#""extras": { "targetNames": ["jawOpen"] }"#,
+            r#""name": "Head""#,
+        )
+        .replacen('{', &format!("{{ {extension}"), 1);
+    Model::from_gltf(text.as_bytes()).unwrap()
+}
+
+#[test]
+fn shape_names_of_primitives_and_with_the_name_of_their_mesh_are_found() {
+    let mut scene = small_vrm("").scene;
+    let head = scene.find("Double").unwrap();
+    assert!(scene.set_shape(head, "Fcl_EYE_Close", 0.4));
+    assert!(!scene.set_shape(head, "EYE_Close", 0.4));
+    let mouth = Mouth {
+        open: 0.5,
+        a: 1.0,
+        ..Mouth::default()
+    };
+    assert!(mouth.apply(&mut scene, head));
+    for &child in scene[head].children() {
+        assert_eq!(scene[child].as_mesh().unwrap().morph_weights, [0.5, 0.4]);
+    }
+}
+
+#[test]
+fn vrm_expressions_become_shapes() {
+    let new = r#""extensions": { "VRMC_vrm": { "expressions": {
+        "preset": {
+            "aa": { "morphTargetBinds": [{ "node": 2, "index": 0, "weight": 1 }] },
+            "happy": { "morphTargetBinds": [
+                { "node": 2, "index": 0, "weight": 0.5 }, { "node": 2, "index": 1, "weight": 0.25 },
+                { "node": 2, "index": 9, "weight": 1 }, { "node": 77, "index": 0, "weight": 1 }
+            ] },
+            "lookUp": {}
+        },
+        "custom": { "wink": { "morphTargetBinds": [{ "node": 2, "index": 1, "weight": 1 }] } }
+    } } },"#;
+    // the older version counts meshes instead of nodes, and in percent
+    let old = r#""extensions": { "VRM": { "blendShapeMaster": { "blendShapeGroups": [
+        { "name": "A", "presetName": "a", "binds": [{ "mesh": 1, "index": 0, "weight": 100 }] },
+        { "name": "Joy", "presetName": "joy", "binds": [
+            { "mesh": 1, "index": 0, "weight": 50 }, { "mesh": 1, "index": 1, "weight": 25 }
+        ] },
+        { "name": "Wink", "presetName": "unknown", "binds": [{ "mesh": 1, "index": 1, "weight": 100 }] },
+        { "name": "LookUp", "presetName": "lookup", "binds": [] }
+    ] } } },"#;
+    for extension in [new, old] {
+        let mut scene = small_vrm(extension).scene;
+        let head = scene.find("Double").unwrap();
+        for name in ["aa", "happy", "wink"] {
+            assert!(scene.set_shape(head, name, 1.0), "{name}");
+        }
+        assert!(!scene.set_shape(head, "lookUp", 1.0));
+        for &child in scene[head].children() {
+            let shapes = &scene[child].as_mesh().unwrap().geometry.morph_targets;
+            assert_eq!(shapes.len(), 5);
+            let happy = shapes.iter().find(|s| s.name.as_deref() == Some("happy"));
+            let happy = &happy.unwrap().positions;
+            for (k, p) in happy.iter().enumerate() {
+                let want = shapes[0].positions[k] * 0.5 + shapes[1].positions[k] * 0.25;
+                assert!((*p - want).length() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn bones_of_vrm_follow_others() {
+    let follow = |name: &str, rest: &str, constraint: &str| {
+        format!(
+            r#"{{ "name": "{name}", {rest} "extensions": {{ "VRMC_node_constraint": {{
+                "specVersion": "1.0", "constraint": {{ {constraint} }} }} }} }}"#
+        )
+    };
+    // The sleeve aims at the elbow, and `Late` comes before the bone that it follows.
+    let nodes = [
+        r#"{ "name": "Arm", "children": [1], "translation": [0, 1, 0] }"#.to_owned(),
+        r#"{ "name": "Elbow", "translation": [2, 0, 0] }"#.to_owned(),
+        follow("Late", "", r#""rotation": { "source": 3 }"#),
+        follow(
+            "Twist",
+            "",
+            r#""roll": { "source": 0, "rollAxis": "X", "weight": 0.5 }"#,
+        ),
+        follow(
+            "Sleeve",
+            r#""translation": [0, 1, 0],"#,
+            r#""aim": { "source": 1, "aimAxis": "PositiveX" }"#,
+        ),
+        follow("Lost", "", r#""rotation": { "source": 99 }"#),
+    ];
+    let file = format!(
+        r#"{{ "asset": {{ "version": "2.0" }}, "nodes": [{}] }}"#,
+        nodes.join(",")
+    );
+    let model = Model::from_gltf(file.as_bytes()).unwrap();
+    let mut scene = Scene::new();
+    scene.add(Node::group());
+    let me = model.add_to(&mut scene, None);
+    let find = |scene: &Scene, name: &str| me.find(scene, name).unwrap();
+    let near = |a: Quat, b: Quat| a.dot(b).abs() > 1.0 - 1e-6;
+
+    model.follow(&mut scene, &me);
+    for name in ["Late", "Twist", "Sleeve"] {
+        assert!(
+            near(scene[find(&scene, name)].rotation, Quat::IDENTITY),
+            "{name}"
+        );
+    }
+
+    let arm = find(&scene, "Arm");
+    scene[arm].rotation = Quat::from_rotation_z(-1.2) * Quat::from_rotation_x(0.8);
+    // Twice is the same as once.
+    for _ in 0..2 {
+        model.follow(&mut scene, &me);
+        let turned = |name| scene[find(&scene, name)].rotation;
+        assert!(near(turned("Sleeve"), Quat::from_rotation_z(-1.2)));
+        assert!(near(turned("Twist"), Quat::from_rotation_x(0.4)));
+        assert!(near(turned("Late"), turned("Twist")));
+        assert!(near(turned("Lost"), Quat::IDENTITY));
+    }
+}

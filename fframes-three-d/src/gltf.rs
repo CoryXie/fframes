@@ -87,6 +87,8 @@ pub struct Model {
     pub cameras: Vec<ModelCamera>,
     /// The name of the material of each mesh node.
     pub(crate) materials: HashMap<NodeId, String>,
+    /// The bones that follow others, for [`Model::follow`].
+    pub(crate) constraints: Vec<crate::vrm::Constraint>,
 }
 
 /// A camera of a model. [`ModelInstance::camera`] puts it where its node is, so it moves with the
@@ -158,7 +160,8 @@ impl ModelInstance {
 
 impl Model {
     /// Loads a `.glb` file, or a `.gltf` file with its buffers and images embedded as data
-    /// URIs.
+    /// URIs. The expressions of a `.vrm` character become shapes with the names of VRM 1.0 for
+    /// [`Scene::set_shape`], such as `aa`, `blink` and `happy`. Characters of VRM 0.x look to -Z.
     pub fn from_gltf(bytes: &[u8]) -> Result<Self, ModelError> {
         Self::from_gltf_with(bytes, |_| None)
     }
@@ -237,8 +240,11 @@ impl Model {
             loader.add_node(&root, None);
         }
         loader.add_skins();
+        crate::vrm::add_expressions(&gltf, &loader.node_ids, &mut loader.scene);
         let animations = gltf.animations().map(|a| loader.animation(&a)).collect();
+        let constraints = crate::vrm::constraints(&gltf, &loader.node_ids, &loader.scene);
         Ok(Model {
+            constraints,
             scene: loader.scene,
             animations,
             cameras: loader.cameras,
@@ -254,6 +260,7 @@ impl Model {
             animations,
             cameras: Vec::new(),
             materials: HashMap::new(),
+            constraints: Vec::new(),
         }
     }
 
@@ -841,16 +848,21 @@ fn numbers(list: Option<&Value>, or: f32) -> [f32; 3] {
     })
 }
 
-/// The names of the morph targets, which exporters write into the extras of a mesh.
+/// The names of the morph targets, which exporters write into the extras of a mesh or, as
+/// `UniVRM`, of its primitives.
 fn shape_names(mesh: &gltf::Mesh) -> Vec<String> {
-    let extras = mesh.extras().as_ref();
-    let extras = extras.and_then(|e| gltf::json::deserialize::from_str::<Value>(e.get()).ok());
-    let names = extras
-        .as_ref()
-        .and_then(|e| e.get("targetNames")?.as_array());
-    (names.into_iter().flatten())
-        .map(|n| n.as_str().unwrap_or_default().to_owned())
-        .collect()
+    let names = |extras: &gltf::json::Extras| -> Option<Vec<String>> {
+        let extras: Value = gltf::json::deserialize::from_str(extras.as_ref()?.get()).ok()?;
+        let names = extras.get("targetNames")?.as_array()?.iter();
+        Some(
+            names
+                .map(|n| n.as_str().unwrap_or_default().to_owned())
+                .collect(),
+        )
+    };
+    names(mesh.extras())
+        .or_else(|| mesh.primitives().find_map(|p| names(p.extras())))
+        .unwrap_or_default()
 }
 
 /// Reads a glTF vector attribute. A missing attribute gives no values.

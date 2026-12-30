@@ -258,6 +258,7 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | `Material::face`, `noise::pores`, `Material::wrinkles` that a shape makes deep | `wrinkles_come_with_their_shape` |
 | `Eye` with a cornea | By eye |
 | `LipSync` from a recording (linear prediction, the size of the throat is estimated) or from timed sounds, `Mouth::apply`, `blink` | `vowels_are_heard_for_all_voices` with artificial voices. Of three voices of macOS, the Japanese one gets 5 of 5 vowels right, the American one 4 and the British one 3 |
+| Characters of VRM 0.x and 1.0: expressions as shapes with the names of 1.0, `Model::follow` for `VRMC_node_constraint`. Not `VRMC_springBone` and the toon shader | `vrm_expressions_become_shapes`, `bones_of_vrm_follow_others`, `shape_names_of_primitives_and_with_the_name_of_their_mesh_are_found`; by eye with the sample of pixiv |
 | `Scene::reach`, `Scene::look_at`, `Feet` | `a_leg_reaches_its_target_and_keeps_its_foot_straight`, `feet_that_stand_do_not_slide` |
 
 ### Shots from Blender

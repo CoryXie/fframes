@@ -157,7 +157,8 @@ impl Scene {
     }
 
     /// Sets the weight of a shape by its name on the mesh `node` and on the meshes right below it.
-    /// Capital letters do not matter. Returns whether there is such a shape.
+    /// Capital letters do not matter, nor does the name of a mesh in front, as in `Face.blink`.
+    /// Returns whether there is such a shape.
     pub fn set_shape(&mut self, node: NodeId, name: &str, weight: f32) -> bool {
         let Some(found) = self.get(node) else {
             return false;
@@ -170,10 +171,13 @@ impl Scene {
                 continue;
             };
             let same = |n: &str| n.eq_ignore_ascii_case(name);
+            let last = |n: &str| n.rsplit_once('.').is_some_and(|(_, n)| same(n));
             let targets = &mesh.geometry.morph_targets;
-            let index = targets
-                .iter()
-                .position(|t| t.name.as_deref().is_some_and(same));
+            let find = |is: &dyn Fn(&str) -> bool| {
+                let mut targets = targets.iter();
+                targets.position(|t| t.name.as_deref().is_some_and(is))
+            };
+            let index = find(&same).or_else(|| find(&last));
             if let Some(index) = index {
                 let count = targets.len();
                 mesh.morph_weights

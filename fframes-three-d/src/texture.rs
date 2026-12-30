@@ -133,6 +133,7 @@ impl std::fmt::Debug for Texture {
             .field("width", &self.width)
             .field("height", &self.height)
             .field("srgb", &self.srgb)
+            .field("levels", &Arc::as_ptr(&self.levels))
             // `cpu_levels` reads a GPU texture back, so only show the levels that exist
             .field("cpu_levels", &self.levels.cpu.get().map(Vec::len))
             .finish_non_exhaustive()

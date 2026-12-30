@@ -86,6 +86,7 @@
 //! | `UnrealBloomPass`, `ACESFilmicToneMapping` | [`Bloom`], [`ToneMapping`] |
 //! | `Points` | [`Node::particles`] |
 //! | `InstancedMesh`, `instanceColor` | [`Node::instanced`] with [`Instances`] |
+//! | `Brush` and `Evaluator` of `three-bvh-csg` | [`Solid`]: `a + b`, `a - b`, `a & b` |
 
 // Colors are hex numbers as in three.js: `0xff8800`.
 #![allow(clippy::unreadable_literal)]
@@ -113,8 +114,10 @@ mod material;
 pub mod math;
 pub mod noise;
 mod render;
+mod report;
 mod scene;
 mod smoke;
+mod solid;
 mod strands;
 mod surface;
 mod texture;
@@ -142,11 +145,13 @@ pub use material::{
 };
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
 pub use render::{Bloom, LinearPixels, Pixels, Renderer, ToneMapping};
+pub use report::{Finding, Report};
 pub use scene::{
     Air, Background, Fog, Instances, Mesh, Node, NodeId, Object, Particle, Particles, Reflector,
     Scene, Skin,
 };
 pub use smoke::Smoke;
+pub use solid::{Solid, SolidError};
 pub use strands::{Fur, Strand};
 pub use texture::Texture;
 pub use trace::PathTracing;

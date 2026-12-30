@@ -928,10 +928,72 @@ impl Geometry {
         b.build()
     }
 
+    /// A border around a shape, with corners cut like those of a picture frame: frames, skirting
+    /// boards, rims of trays. `around` has the points of the shape in the XY plane. `profile` is what
+    /// a saw shows: X goes away from the shape, and Y goes to +Z. Turn it with
+    /// [`Geometry::rotate_x`] by -90 degrees for a floor. For the walls of a room, X is negative.
+    pub fn border(profile: &[Vec2], around: &[Vec2]) -> Self {
+        if profile.len() < 3 || around.len() < 3 {
+            return Geometry::default();
+        }
+        let left = |points: &[Vec2]| {
+            let mut points = points.to_vec();
+            if signed_area(&points) < 0.0 {
+                points.reverse();
+            }
+            points
+        };
+        let (profile, around) = (left(profile), left(around));
+        let length = |c: &[Vec2]| closed_edges(c).map(|(p, q)| p.distance(q)).sum::<f32>();
+        let (wide, long) = (length(&profile).max(1e-6), length(&around).max(1e-6));
+        let n = around.len();
+        let out = |i: usize| {
+            -(around[(i + 1) % n] - around[i % n])
+                .perp()
+                .normalize_or_zero()
+        };
+        let corner = |i: usize, p: Vec2| {
+            let (before, after) = (out(i + n - 1), out(i));
+            let miter = (before + after).normalize_or(after);
+            let away = miter * (p.x / miter.dot(after).max(0.1));
+            (around[i % n] + away).extend(p.y)
+        };
+        let mut b = Builder::default();
+        let mut u = 0.0;
+        for i in 0..n {
+            let u1 = u + around[i].distance(around[(i + 1) % n]) / long;
+            let mut v = 0.0;
+            for (p, q) in closed_edges(&profile) {
+                let v1 = v + p.distance(q) / wide;
+                let side = -(q - p).perp().normalize_or_zero();
+                let normal = (out(i) * side.x).extend(side.y);
+                let first = b.positions.len() as u32;
+                for (at, p, uv) in [
+                    (i, p, (u, v)),
+                    (i + 1, p, (u1, v)),
+                    (i + 1, q, (u1, v1)),
+                    (i, q, (u, v1)),
+                ] {
+                    b.vertex(corner(at, p), normal, Vec2::from(uv));
+                }
+                b.quad(first, first + 1, first + 2, first + 3);
+                v = v1;
+            }
+            u = u1;
+        }
+        b.build()
+    }
+
     /// A round tube with `radius` along `path`, like three.js `TubeGeometry`. Use it for
     /// cables and hoses. The tube goes straight from point to point, so give enough points
     /// for a smooth curve. A path with less than two points gives an empty geometry.
     pub fn tube(path: &[Vec3], radius: f32, radial_segments: u32) -> Self {
+        Self::tube_tapered(path, |_| radius, radial_segments)
+    }
+
+    /// A [`Geometry::tube`] whose radius changes along the path: a spout, a branch, a table leg.
+    /// `radius` gets the part of the points that are behind, `0..1`.
+    pub fn tube_tapered(path: &[Vec3], radius: impl Fn(f32) -> f32, radial_segments: u32) -> Self {
         let rs = radial_segments.max(3);
         if path.len() < 2 {
             return Geometry::default();
@@ -956,13 +1018,12 @@ impl Geometry {
                 }
             }
             let binormal = tangents[i].cross(normal);
+            let along = i as f32 / (path.len() - 1) as f32;
+            let radius = radius(along);
             for j in 0..=rs {
                 let a = j as f32 / rs as f32 * TAU;
                 let n = (normal * a.cos() + binormal * a.sin()).normalize();
-                let uv = Vec2::new(
-                    i as f32 / (path.len() - 1) as f32,
-                    1.0 - j as f32 / rs as f32,
-                );
+                let uv = Vec2::new(along, 1.0 - j as f32 / rs as f32);
                 b.vertex(*p + n * radius, n, uv);
             }
         }

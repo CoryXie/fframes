@@ -1,0 +1,38 @@
+# Films by agents, with fframes alone
+
+The goal: an agent gets a story and makes a film of it with fframes, from the set to the finished
+file. It sees its own mistakes and corrects them. A person decides about the story, the look and the
+voices.
+
+## Rules
+
+- One program. Libraries are fine when their license allows it. Their notices are in
+  `THIRD_PARTY.md`.
+- Each step begins with tests that state what is true: a volume, a distance, a time. Pictures are
+  compared between all four renderers, and looked at.
+- What an agent needs to know comes as text, in one line for each thing, with the place and the
+  way out. A picture is for taste, and text is for mistakes.
+- The same input gives the same film, on each computer.
+- A step is done when its tests pass, the skill explains it, and the test film uses it.
+
+## Steps
+
+| | What | Done when |
+| --- | --- | --- |
+| 1 ✓ | **Solids.** Join, cut and overlap closed shapes. Each surface keeps its material | Volumes are exact, and all materials survive |
+| 2 ✓ | **Checks.** What is open, loose, floating or almost touches, as text | It finds the mistakes that are planted in a set |
+| 3 ✓ | **Shapes.** Round edges, chamfers, hollow bodies, borders | Sizes are exact, and the results are closed |
+| 4 | **Falling.** Things fall, hit, stack and roll | Energy, rest and repeatability |
+| 5 | **Looks.** A set turns into a drawing in one call. Wood, stone and cloth by name. Japanese text on signs and books | The four renderers agree |
+| 6 | **Staging.** Actors walk to marks, turn to each other, sit, hold things. Shots by their names: wide, two people, close | No foot slides, no face is cut off |
+| 7 | **Talking.** Lines with their sound become mouths, looks, nods, pauses, cuts and subtitles | Mouths are within a frame of the sound |
+| 8 | **Review.** One command reports on the whole film: faces that are hidden or out of the picture, things in each other, sound that is cut off, still frames | It finds planted mistakes, and a good film passes |
+| 9 | **Guide.** The skill leads from a story to a film, and another agent makes one with it alone | The film of that agent passes the review |
+
+The test film is one scene in a tea room with two people, tea and a wave goodbye. It grows with each
+step.
+
+## What comes from outside
+
+Voices, and characters and motions with their licenses. fframes reads sound files. It does not make
+speech.

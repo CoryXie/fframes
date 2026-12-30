@@ -11,7 +11,7 @@ use crate::Geometry;
 /// Finds the vertices at the same place, which may differ in their normals or texture
 /// coordinates. The seam of a ball has a rounding error, so near is the same. Returns the number of
 /// a place for each vertex, and how many places there are.
-fn places(positions: &[Vec3]) -> (Vec<u32>, usize) {
+pub(crate) fn places(positions: &[Vec3]) -> (Vec<u32>, usize) {
     let (low, high) = (positions.iter()).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(a, b), p| {
         (a.min(*p), b.max(*p))
     });
@@ -239,6 +239,67 @@ impl Skin {
 const MOST: usize = 20_000_000;
 
 impl Geometry {
+    /// Closes the openings of the mesh with flat lids: the ends of a [`Geometry::tube`] or of a
+    /// [`Geometry::cylinder_open`], and small holes. An opening has to be round or a simple shape
+    /// without notches. A [`Solid`](crate::Solid) needs a closed mesh.
+    pub fn capped(mut self) -> Self {
+        let (place_of, _) = places(&self.positions);
+        // The edges without a triangle on the other side, against their direction
+        let mut open: HashMap<Edge, u32> = HashMap::new();
+        for t in self.indices.as_chunks::<3>().0 {
+            let v = t.map(|i| place_of[i as usize]);
+            if v[0] == v[1] || v[1] == v[2] || v[2] == v[0] {
+                continue;
+            }
+            for k in 0..3 {
+                let (a, b) = (v[k], v[NEXT[k]]);
+                if open.remove(&(a, b)).is_none() {
+                    open.insert((b, a), t[NEXT[k]]);
+                }
+            }
+        }
+        let mut next: HashMap<u32, (u32, u32)> =
+            (open.iter()).map(|((a, b), i)| (*a, (*b, *i))).collect();
+        let mut starts: Vec<u32> = next.keys().copied().collect();
+        starts.sort_unstable();
+        for start in starts {
+            let mut lid = Vec::new();
+            let mut at = start;
+            while let Some((to, vertex)) = next.remove(&at) {
+                lid.push(self.positions[vertex as usize]);
+                at = to;
+            }
+            if at != start || lid.len() < 3 {
+                continue;
+            }
+            let middle = lid.iter().sum::<Vec3>() / lid.len() as f32;
+            let around = |i: usize| (lid[i] - middle, lid[(i + 1) % lid.len()] - middle);
+            let double: Vec3 = (0..lid.len())
+                .map(|i| {
+                    let (a, b) = around(i);
+                    a.cross(b)
+                })
+                .sum();
+            let normal = double.normalize_or(Vec3::Y);
+            let first = self.positions.len() as u32;
+            let count = lid.len() as u32;
+            for p in lid.into_iter().chain([middle]) {
+                self.positions.push(p);
+                self.normals.push(normal);
+                if !self.uvs.is_empty() {
+                    self.uvs.push(Vec2::ZERO);
+                }
+                if !self.colors.is_empty() {
+                    self.colors.push(Vec4::ONE);
+                }
+            }
+            let sides = (0..count).flat_map(|i| [i, (i + 1) % count, count]);
+            self.indices.extend(sides.map(|i| first + i));
+        }
+        (self.skin, self.morph_targets) = (None, Vec::new());
+        self
+    }
+
     /// Gives vertices at the same place the same normal, so that a faceted model looks round. The
     /// shape, the skeleton and the morph targets stay as they are, unlike with
     /// [`Geometry::smooth`]. Turn [`Material::flat_shading`](crate::Material::flat_shading) off too:

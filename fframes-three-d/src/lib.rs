@@ -107,9 +107,11 @@ mod gpu;
 mod light;
 mod material;
 pub mod math;
+pub mod noise;
 mod render;
 mod scene;
 mod strands;
+mod surface;
 mod texture;
 mod trace;
 mod waves;
@@ -124,7 +126,7 @@ pub use geometry::{
 };
 pub use gltf::{Model, ModelError, ModelInstance};
 pub use light::{DirectionalLight, Light, PointLight, Shadow, SpotLight};
-pub use material::{Blending, Material, Shading, Side};
+pub use material::{Blending, Material, MaterialValue, Shading, Side, TextureChannel, ValueMap};
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
 pub use render::{Bloom, LinearPixels, Pixels, Renderer, ToneMapping};
 pub use scene::{

@@ -5,9 +5,10 @@
 //! punctual lights.
 //!
 //! Not supported: cameras, the texture coordinates of sets other than 0, sampler wrap modes
-//! (textures repeat), `KHR_texture_transform`, the textures of the transmission, volume and
-//! specular extensions, and the other material extensions. A
-//! `MASK` material blends instead of cutting at `alphaCutoff`.
+//! (textures repeat), the rotation of `KHR_texture_transform`, and the textures for the colors of
+//! the specular and the sheen extension, for the thickness of a volume and for the direction of
+//! brushed metal. Path tracing shows the materials of the extensions clearcoat, sheen,
+//! transmission, volume, specular, anisotropy, iridescence and dispersion. A `MASK` material blends instead of cutting at `alphaCutoff`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,12 +16,16 @@ use std::sync::Arc;
 use base64::Engine;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use gltf::animation::util::ReadOutputs;
+use gltf::json::Value;
 
 use crate::animation::{AnimationClip, Channel, Interpolation, Keyframes};
 use crate::geometry::{MorphTarget, SkinWeights};
 use crate::math::Aabb;
 use crate::scene::Skin;
-use crate::{Geometry, Light, Material, Node, NodeId, Rgb, Scene, Shading, Side, Texture};
+use crate::{
+    Geometry, Light, Material, MaterialValue, Node, NodeId, Rgb, Scene, Shading, Side, Texture,
+    TextureChannel, ValueMap,
+};
 
 /// The reason why a model does not load.
 #[derive(Debug)]
@@ -170,6 +175,7 @@ impl Model {
         let mut loader = Loader {
             buffers: &buffers,
             images: &images,
+            sources: gltf.textures().map(|t| t.source().index()).collect(),
             textures: HashMap::new(),
             scene: Scene::new(),
             node_ids: HashMap::new(),
@@ -231,6 +237,8 @@ impl Model {
 struct Loader<'a, 'g> {
     buffers: &'a [Vec<u8>],
     images: &'a [Option<Arc<image::RgbaImage>>],
+    /// The image of each texture.
+    sources: Vec<usize>,
     /// The textures by image index and color space (`true` for sRGB).
     textures: HashMap<(usize, bool), Arc<Texture>>,
     scene: Scene,
@@ -430,9 +438,123 @@ impl<'g> Loader<'_, 'g> {
         geometry
     }
 
+    /// A texture with its place, from the information in a material.
+    fn placed(&mut self, info: &gltf::texture::Info, srgb: bool) -> Option<Arc<Texture>> {
+        let texture = self.texture(info.texture().source().index(), srgb)?;
+        let place = info.texture_transform();
+        Some(place.map_or_else(
+            || Arc::clone(&texture),
+            |place| moved(&texture, place.scale(), place.offset()),
+        ))
+    }
+
+    /// The texture of a material extension that the `gltf` crate does not know.
+    fn extra(&mut self, info: Option<&Value>) -> Option<Arc<Texture>> {
+        let info = info?;
+        let index = info.get("index")?.as_u64()? as usize;
+        let texture = self.texture(*self.sources.get(index)?, false)?;
+        let place = info
+            .get("extensions")
+            .and_then(|e| e.get("KHR_texture_transform"));
+        Some(place.map_or_else(
+            || Arc::clone(&texture),
+            |place| {
+                let [u, v, _] = numbers(place.get("scale"), 1.0);
+                let [x, y, _] = numbers(place.get("offset"), 0.0);
+                moved(&texture, [u, v], [x, y])
+            },
+        ))
+    }
+
+    /// Adds what the material extensions say that the `gltf` crate does not know.
+    fn extend(&mut self, material: &gltf::Material, m: &mut Material) {
+        use MaterialValue as Of;
+        use TextureChannel::{Alpha, Blue, Green, Red};
+
+        let mut maps = Vec::new();
+        let mut add = |loader: &mut Self, value, channel, info: Option<&Value>, low: f32| {
+            if let Some(texture) = loader.extra(info) {
+                maps.push(ValueMap {
+                    value,
+                    texture,
+                    channel,
+                    low,
+                });
+            }
+        };
+        let number = |e: &Value, name: &str, or: f32| {
+            e.get(name).and_then(Value::as_f64).map_or(or, |v| v as f32)
+        };
+        if let Some(e) = material.extension_value("KHR_materials_clearcoat") {
+            m.clearcoat = number(e, "clearcoatFactor", 0.0);
+            m.clearcoat_roughness = number(e, "clearcoatRoughnessFactor", 0.0);
+            add(self, Of::Clearcoat, Red, e.get("clearcoatTexture"), 0.0);
+            let rough = e.get("clearcoatRoughnessTexture");
+            add(self, Of::ClearcoatRoughness, Green, rough, 0.0);
+        }
+        if let Some(e) = material.extension_value("KHR_materials_sheen") {
+            let color = Vec3::from(numbers(e.get("sheenColorFactor"), 0.0));
+            // The brightest channel is the amount.
+            m.sheen = color.max_element();
+            m.sheen_color = Rgb(color / m.sheen.max(1e-6));
+            m.sheen_roughness = number(e, "sheenRoughnessFactor", 0.0);
+            let rough = e.get("sheenRoughnessTexture");
+            add(self, Of::SheenRoughness, Alpha, rough, 0.0);
+        }
+        if let Some(e) = material.extension_value("KHR_materials_anisotropy") {
+            m.anisotropy = number(e, "anisotropyStrength", 0.0);
+            // V goes down in glTF, so counterclockwise is clockwise here.
+            m.anisotropy_rotation = -number(e, "anisotropyRotation", 0.0);
+            add(self, Of::Anisotropy, Blue, e.get("anisotropyTexture"), 0.0);
+        }
+        if let Some(e) = material.extension_value("KHR_materials_iridescence")
+            && number(e, "iridescenceFactor", 0.0) > 0.0
+        {
+            let (low, high) = (
+                number(e, "iridescenceThicknessMinimum", 100.0),
+                number(e, "iridescenceThicknessMaximum", 400.0),
+            );
+            m.film_thickness = high;
+            m.film_ior = number(e, "iridescenceIor", 1.3);
+            let thickness = e.get("iridescenceThicknessTexture");
+            add(
+                self,
+                Of::FilmThickness,
+                Green,
+                thickness,
+                low / high.max(1e-6),
+            );
+        }
+        if let Some(e) = material.extension_value("KHR_materials_dispersion") {
+            m.dispersion = number(e, "dispersion", 0.0);
+        }
+        if let Some(info) = material
+            .transmission()
+            .and_then(|t| t.transmission_texture())
+            && let Some(texture) = self.placed(&info, false)
+        {
+            maps.push(ValueMap {
+                value: Of::Transmission,
+                texture,
+                channel: Red,
+                low: 0.0,
+            });
+        }
+        if let Some(info) = material.specular().and_then(|s| s.specular_texture())
+            && let Some(texture) = self.placed(&info, false)
+        {
+            maps.push(ValueMap {
+                value: Of::Specular,
+                texture,
+                channel: Alpha,
+                low: 0.0,
+            });
+        }
+        m.value_maps = maps;
+    }
+
     /// The texture of a glTF image in a color space. Each pair decodes once.
-    fn texture(&mut self, texture: &gltf::Texture, srgb: bool) -> Option<Arc<Texture>> {
-        let index = texture.source().index();
+    fn texture(&mut self, index: usize, srgb: bool) -> Option<Arc<Texture>> {
         if let Some(texture) = self.textures.get(&(index, srgb)) {
             return Some(Arc::clone(texture));
         }
@@ -455,7 +577,7 @@ impl<'g> Loader<'_, 'g> {
         let [er, eg, eb] = material.emissive_factor();
         let alpha_mode = material.alpha_mode();
         let normal = material.normal_texture();
-        Material {
+        let mut m = Material {
             shading: if material.unlit() {
                 Shading::Unlit
             } else {
@@ -482,20 +604,21 @@ impl<'g> Loader<'_, 'g> {
             depth_write: alpha_mode == AlphaMode::Mask,
             map: pbr
                 .base_color_texture()
-                .and_then(|info| self.texture(&info.texture(), true)),
+                .and_then(|info| self.placed(&info, true)),
             metal_rough_map: pbr
                 .metallic_roughness_texture()
-                .and_then(|info| self.texture(&info.texture(), false)),
+                .and_then(|info| self.placed(&info, false)),
             emissive_map: material
                 .emissive_texture()
-                .and_then(|info| self.texture(&info.texture(), true)),
+                .and_then(|info| self.placed(&info, true)),
             normal_scale: normal
                 .as_ref()
                 .map_or(1.0, gltf::material::NormalTexture::scale),
-            normal_map: normal.and_then(|info| self.texture(&info.texture(), false)),
+            normal_map: normal
+                .and_then(|info| self.texture(info.texture().source().index(), false)),
             ao_map: material
                 .occlusion_texture()
-                .and_then(|info| self.texture(&info.texture(), false)),
+                .and_then(|info| self.texture(info.texture().source().index(), false)),
             specular: material.specular().map_or(1.0, |s| s.specular_factor()),
             transmission: material
                 .transmission()
@@ -514,8 +637,25 @@ impl<'g> Loader<'_, 'g> {
                     .volume()
                     .is_none_or(|v| v.thickness_factor() <= 0.0),
             ..Default::default()
-        }
+        };
+        self.extend(material, &mut m);
+        m
     }
+}
+
+/// The same image with another scale and place.
+fn moved(texture: &Arc<Texture>, scale: [f32; 2], offset: [f32; 2]) -> Arc<Texture> {
+    let mut texture = Texture::clone(texture);
+    (texture.repeat, texture.offset) = (Vec2::from(scale), Vec2::from(offset));
+    Arc::new(texture)
+}
+
+/// Up to three numbers of a list, `or` for missing ones.
+fn numbers(list: Option<&Value>, or: f32) -> [f32; 3] {
+    std::array::from_fn(|i| {
+        let number = list.and_then(|l| l.get(i)).and_then(Value::as_f64);
+        number.map_or(or, |v| v as f32)
+    })
 }
 
 /// Reads a glTF vector attribute. A missing attribute gives no values.

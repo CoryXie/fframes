@@ -58,11 +58,15 @@ struct Material {
     sheen: vec3f, sheen_roughness: f32,
     // The marks of a brush and their direction, the thickness and the refractive index of a film.
     marks: vec4f,
+    // The first map of a number and how many there are, and the map of heights.
+    first_map: u32, map_count: u32, bump: u32, bump_height: f32,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
 const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u; const HAIR = 1024u;
 
-struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f };
+struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f,
+    // The number of a material that the texture changes, and how.
+    value: u32, channel: u32, low: f32, pad: u32 };
 struct Emitter { triangle: u32, area: f32, probability: f32, cumulative: f32 };
 struct Photon {
     position: vec3f, next: u32,
@@ -106,8 +110,8 @@ struct Light {
 @group(0) @binding(16) var<storage, read_write> photons: array<Photon>;
 @group(0) @binding(17) var<storage, read_write> photon_lists: array<atomic<u32>>;
 
-// Fog, air, particles, shadow catchers, hair, brushed metal, films and rainbows. Without them
-// the shader is faster.
+// Fog, air, particles, shadow catchers, hair, brushed metal, films, rainbows and maps of
+// numbers. Without them the shader is faster.
 override EFFECTS: bool = true;
 
 const PI = 3.14159265358979;
@@ -598,6 +602,12 @@ fn sample_map(index: u32, at: vec2f) -> vec4f {
         mix(texel(map, x0, y1), texel(map, x1, y1), f.x), f.y);
 }
 
+/// The height at a place. Green has the low byte.
+fn height_at(index: u32, at: vec2f) -> f32 {
+    let t = sample_map(index, at);
+    return (t.x * 256.0 + t.y) / 257.0;
+}
+
 // ---- the scene
 
 struct Point {
@@ -637,6 +647,20 @@ fn point_at(index: u32, w1: f32, w2: f32) -> Point {
         let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
         p.along = ((b.position - a.position) * d2.y - (c.position - a.position) * d1.y) * sign(d1.x * d2.y - d1.y * d2.x);
     }
+    if EFFECTS && m.bump != NONE {
+        let e1 = b.position - a.position; let e2 = c.position - a.position;
+        let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
+        let step = 0.5 / abs(maps[m.bump].repeat * vec2f(f32(maps[m.bump].width), f32(maps[m.bump].height)));
+        let slope = vec2f(
+            height_at(m.bump, p.uv + vec2f(step.x, 0.0)) - height_at(m.bump, p.uv - vec2f(step.x, 0.0)),
+            height_at(m.bump, p.uv + vec2f(0.0, step.y)) - height_at(m.bump, p.uv - vec2f(0.0, step.y)))
+            * m.bump_height / (2.0 * step);
+        let det = d1.x * d2.y - d1.y * d2.x;
+        let along_u = (e1 * d2.y - e2 * d1.y) / det; let along_v = (e2 * d1.x - e1 * d2.x) / det;
+        let up = (cross(along_v, n) * slope.x + cross(n, along_u) * slope.y) / dot(cross(along_u, along_v), n);
+        let bent = n - up;
+        if is_finite(vec4f(bent, 0.0)) && dot(bent, bent) > 1e-12 { n = normalize(bent); }
+    }
     if m.maps.w != NONE && (m.bits & HAS_UV) != 0u {
         let e1 = b.position - a.position; let e2 = c.position - a.position;
         let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
@@ -655,6 +679,29 @@ fn safe_normal(v: vec3f) -> vec3f {
     let l = length(v);
     if l > 1e-20 { return v / l; }
     return vec3f(0.0);
+}
+/// The material at a point, with the maps of its numbers.
+fn material_at(p: Point) -> Material {
+    var m = materials[p.material];
+    if !EFFECTS { return m; }
+    for (var i = m.first_map; i < m.first_map + m.map_count; i++) {
+        let low = maps[i].low;
+        let x = low + (1.0 - low) * sample_map(i, p.uv)[maps[i].channel];
+        switch maps[i].value {
+            case 0u: { m.roughness *= x; }
+            case 1u: { m.metalness *= x; }
+            case 2u: { m.specular *= x; }
+            case 3u: { m.transmission *= x; }
+            case 4u: { m.subsurface *= x; }
+            case 5u: { m.sheen *= x; }
+            case 6u: { m.sheen_roughness *= x; }
+            case 7u: { m.coat *= x; }
+            case 8u: { m.coat_roughness *= x; }
+            case 9u: { m.marks.x *= x; }
+            default: { m.marks.z *= x; }
+        }
+    }
+    return m;
 }
 /// The base color and the opacity.
 fn base_color(p: Point) -> vec4f {
@@ -675,8 +722,7 @@ fn emitted(p: Point, base: vec3f, direction: vec3f) -> vec3f {
     if m.side == 2u || front == (m.side == 0u) { return light; }
     return vec3f(0.0);
 }
-fn surface(p: Point, base: vec3f, entering: bool) -> Bsdf {
-    let m = materials[p.material];
+fn surface(m: Material, p: Point, base: vec3f, entering: bool) -> Bsdf {
     var metalness = m.metalness; var roughness = m.roughness;
     if (m.bits & HAS_UV) != 0u && m.maps.z != NONE {
         let t = sample_map(m.maps.z, p.uv);
@@ -784,7 +830,7 @@ fn through_surfaces(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
         if (bits & CASTS) != 0u && (bits & ADDITIVE) == 0u {
             let base = base_color(p);
             if (bits & BLENDED) != 0u { light *= 1.0 - base.w; }
-            if (bits & THIN) != 0u { light *= base.xyz * pane(m, dot(p.face, direction)); }
+            if (bits & THIN) != 0u { light *= base.xyz * pane(material_at(p), dot(p.face, direction)); }
             if (bits & (BLENDED | THIN)) == 0u || max(light.x, max(light.y, light.z)) <= 1e-3 {
                 return vec3f(0.0);
             }
@@ -1353,7 +1399,7 @@ fn photon(index: u32) {
     wave = 0.0;
     for (var step = 0u; step <= u.run.w; step++) {
         rng_dimension = (step + 1u) << 16u;
-        let m = materials[p.material];
+        let m = material_at(p);
         let entering = dot(p.face, direction) < 0.0;
         let face = select(-p.face, p.face, entering);
         var n = select(p.normal, -p.normal, dot(p.normal, face) < 0.0);
@@ -1362,7 +1408,7 @@ fn photon(index: u32) {
         let wo = -vec3f(dot(direction, axes.t), dot(direction, axes.b), dot(direction, n));
         if wo.z <= 0.0 { return; }
         flux *= split(m);
-        let b = surface(p, base_color(p).xyz, entering);
+        let b = surface(m, p, base_color(p).xyz, entering);
         let wi = choose(b, wo);
         let s = scatter(b, wo, wi);
         direction = axes.t * wi.x + axes.b * wi.y + n * wi.z;
@@ -1381,7 +1427,7 @@ fn photon(index: u32) {
             if hit.triangle == NONE { return; }
             p = point_at(hit.triangle, hit.w1, hit.w2);
             flux *= exp(-inside * hit.t) * air_clearness(origin, direction, hit.t);
-            let next = materials[p.material];
+            let next = material_at(p);
             let base = base_color(p);
             var passes = (next.bits & ADDITIVE) != 0u;
             if !passes && (next.bits & BLENDED) != 0u { passes = random() >= base.w; }
@@ -1543,7 +1589,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             break;
         }
         var p = point_at(hit.triangle, hit.w1, hit.w2);
-        let m = materials[p.material];
+        let m = material_at(p);
         let base = base_color(p);
         let entering = dot(p.face, direction) < 0.0;
         let is_pane = (m.bits & THIN) != 0u;
@@ -1595,7 +1641,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         f.n = select(p.normal, -p.normal, dot(p.normal, f.face) < 0.0);
         if dot(f.n, view) <= 1e-3 { f.n = f.face; }
         throughput *= split(m);
-        f.bsdf = surface(p, base.xyz, entering);
+        f.bsdf = surface(m, p, base.xyz, entering);
         if !guided {
             mirrors *= unit((f.bsdf.base + glow) * (1.0 - fog) + mist);
             guide_albedo = mirrors; guide_normal = f.n;

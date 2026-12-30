@@ -202,6 +202,7 @@ fn shiny() -> (Scene, Camera) {
     let (mut scene, camera) = everything();
     let sun = Light::sun(Rgb::WHITE, 2.0, vec3(0.4, 1.0, 0.2)).softness(0.02);
     scene.add(Node::light(sun));
+    let shades = checks(false, |x, y| [30 * x as u8, 30 * y as u8, 200, 255]);
     let materials = [
         Material::brushed(0xd0c0b0, 0.4),
         Material::metal(0x808080, 0.2).film(300.0, 2.0),
@@ -209,10 +210,16 @@ fn shiny() -> (Scene, Camera) {
         Material::glass(0.05).film(400.0, 1.33),
         Material::glass(0.0).ior(1.7).dispersion(1.5),
         Material::bubble(450.0),
+        Material::standard(0xc0a080)
+            .bump(Texture::from_values(16, 16, |u, v| u * v), 0.02)
+            .value_map(MaterialValue::Roughness, shades.clone())
+            .value_map(MaterialValue::Clearcoat, shades.clone())
+            .clearcoat(1.0),
+        Material::glass(0.1).value_map(MaterialValue::Transmission, shades),
     ];
     for (i, material) in materials.into_iter().enumerate() {
         let ball = Geometry::sphere(0.25, 24, 12);
-        let at = vec3(i as f32 * 0.6 - 1.5, 0.3, 1.9);
+        let at = vec3(i as f32 * 0.55 - 1.9, 0.3, 1.9);
         scene.add(Node::mesh(ball, material).with_position(at));
     }
     (scene, camera)

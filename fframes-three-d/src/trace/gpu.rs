@@ -105,6 +105,11 @@ struct Material {
     sheen: [f32; 4],
     /// The marks of a brush and their direction, the thickness and the refractive index of a film.
     marks: [f32; 4],
+    /// The first map of a number and how many there are, and the map of heights.
+    first_map: u32,
+    map_count: u32,
+    bump: u32,
+    bump_height: f32,
 }
 
 #[repr(C)]
@@ -116,6 +121,11 @@ struct Map {
     srgb: u32,
     repeat: [f32; 2],
     shift: [f32; 2],
+    /// The number of a material that the texture changes, and how.
+    value: u32,
+    channel: u32,
+    low: f32,
+    pad: u32,
 }
 
 #[repr(C)]
@@ -289,6 +299,16 @@ impl SceneData {
                     index(&m.metal_rough_map),
                     index(&m.normal_map),
                 ];
+                let bump = index(&m.bump_map);
+                let first_map = images.maps.len() as u32;
+                for map in m.value_maps.iter().filter(|_| draw.has_uv) {
+                    let at = images.add(&map.texture) as usize;
+                    let entry = &mut images.maps[at];
+                    entry.value = map.value as u32;
+                    entry.channel = map.channel as u32;
+                    entry.low = map.low;
+                }
+                let map_count = images.maps.len() as u32 - first_map;
                 culls |= m.side != Side::Double;
                 let pane = m.thin && m.transmission > 0.0;
                 blends |= m.is_blended() || !draw.cast_shadow || pane;
@@ -340,6 +360,10 @@ impl SceneData {
                         m.film_thickness.max(0.0),
                         m.film_ior,
                     ],
+                    first_map,
+                    map_count,
+                    bump,
+                    bump_height: m.bump_height,
                 }
             })
             .collect();
@@ -511,6 +535,10 @@ impl Images {
             srgb: u32::from(texture.srgb),
             repeat: texture.repeat.to_array(),
             shift: texture.offset.to_array(),
+            value: 0,
+            channel: 0,
+            low: 0.0,
+            pad: 0,
         });
         self.maps.len() as u32 - 1
     }
@@ -810,7 +838,12 @@ impl Device {
             })
             .collect();
         let special = |m: &crate::Material| {
-            m.hair || m.anisotropy > 0.0 || m.film_thickness > 0.0 || m.dispersion > 0.0
+            m.hair
+                || m.anisotropy > 0.0
+                || m.film_thickness > 0.0
+                || m.dispersion > 0.0
+                || m.bump_map.is_some()
+                || !m.value_maps.is_empty()
         };
         let effects = (tracer.world.draws.iter()).any(|d| special(d.material))
             || !data.casters.is_empty()

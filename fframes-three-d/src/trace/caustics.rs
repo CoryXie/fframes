@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use super::sampler::{Distribution, Rng, basis, hash};
 use super::{Lens, Point, Tracer, View, offset, pane};
 use crate::render::prepare::World;
-use crate::{Blending, Material, Shading};
+use crate::{Blending, Material, MaterialValue, Shading};
 
 /// The number of photons in the air at a time. A power of two spreads them evenly.
 pub(crate) const PHOTONS: u32 = 1 << 18;
@@ -27,6 +27,7 @@ const LONGEST: u32 = 4096;
 pub(crate) fn casts(m: &Material) -> bool {
     m.shading == Shading::Standard
         && m.transmission >= 1.0
+        && !(m.value_maps.iter()).any(|map| map.value == MaterialValue::Transmission)
         && m.roughness <= 0.2
         && !m.thin
         && !m.is_blended()
@@ -228,7 +229,7 @@ impl Tracer<'_> {
         for step in 0..=self.settings.bounces {
             // Through the glass.
             rng.bounce(step);
-            let material = self.world.draws[point.draw].material;
+            let material = &*self.material(&point);
             let (base, _) = self.base(&point);
             let entering = point.face.dot(direction) < 0.0;
             let face = if entering { point.face } else { -point.face };
@@ -243,7 +244,7 @@ impl Tracer<'_> {
             let (t, b) = basis(normal);
             let wo = Vec3::new(-direction.dot(t), -direction.dot(b), -direction.dot(normal));
             let sample = self
-                .bsdf(&point, base, entering, wave)
+                .bsdf(&point, material, base, entering, wave)
                 .sample(wo, &mut rng)?;
             direction = t * sample.wi.x + b * sample.wi.y + normal * sample.wi.z;
             if direction.dot(face) * sample.wi.z <= 0.0 {
@@ -276,7 +277,7 @@ impl Tracer<'_> {
                 hit = self.bvh.intersect(&ray, |_| true)?;
                 point = self.point_at(&hit);
                 flux *= (-inside * hit.t).exp() * self.clearness(origin, direction, hit.t);
-                let material = self.world.draws[point.draw].material;
+                let material = &*self.material(&point);
                 let (base, alpha) = self.base(&point);
                 let mut passes = material.blending == Blending::Additive
                     || (material.is_blended() && rng.next() >= alpha);

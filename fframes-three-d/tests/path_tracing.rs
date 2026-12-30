@@ -193,6 +193,98 @@ fn nothing_is_transparent_and_the_default_renderer_is_unchanged() {
     assert!(empty.rgba.iter().all(|&v| v == 0));
 }
 
+type Change = fn(&mut Material) -> &mut f32;
+
+/// A map of one number is the same as another number.
+#[test]
+fn maps_multiply_the_numbers_of_a_material() {
+    let gray = |x: u8| Texture::from_rgba8(1, 1, &[9, 9, x, 255], false);
+    let base = Material::standard(Rgb::linear(0.7, 0.4, 0.2))
+        .roughness(0.8)
+        .metalness(0.8)
+        .clearcoat(0.8)
+        .sheen(0.8, 0xffffff, 0.8)
+        .film(500.0, 1.5)
+        .anisotropy(0.8, 0.0)
+        .subsurface(0.8, Vec3::splat(0.05));
+    let base = Material {
+        clearcoat_roughness: 0.8,
+        ..base
+    };
+    let show = |material: Material| {
+        let mut scene = Scene::new().environment(Environment::studio());
+        scene.add(Node::mesh(Geometry::sphere(1.0, 24, 12), material));
+        let camera = Camera::perspective(30.0)
+            .at(1.0, 1.0, 4.0)
+            .look_at(Vec3::ZERO);
+        let renderer = Renderer::new(24, 24).path_traced(exact(8));
+        renderer.render_linear(&scene, &camera).rgba
+    };
+    let half = 0.25 + 0.75 * 102.0 / 255.0;
+    let values: [(MaterialValue, Change); 11] = [
+        (MaterialValue::Roughness, |m| &mut m.roughness),
+        (MaterialValue::Metalness, |m| &mut m.metalness),
+        (MaterialValue::Specular, |m| &mut m.specular),
+        (MaterialValue::Transmission, |m| &mut m.transmission),
+        (MaterialValue::Subsurface, |m| &mut m.subsurface),
+        (MaterialValue::Sheen, |m| &mut m.sheen),
+        (MaterialValue::SheenRoughness, |m| &mut m.sheen_roughness),
+        (MaterialValue::Clearcoat, |m| &mut m.clearcoat),
+        (MaterialValue::ClearcoatRoughness, |m| {
+            &mut m.clearcoat_roughness
+        }),
+        (MaterialValue::Anisotropy, |m| &mut m.anisotropy),
+        (MaterialValue::FilmThickness, |m| &mut m.film_thickness),
+    ];
+    for (value, number) in values {
+        let mut base = base.clone();
+        if value == MaterialValue::Transmission {
+            base = Material::glass(0.2);
+        } else if value == MaterialValue::Specular {
+            base = Material::standard(0x204060).roughness(0.2);
+        }
+        let mut expected = base.clone();
+        *number(&mut expected) *= half;
+        let mut mapped = base.clone().value_map(value, gray(102));
+        mapped.value_maps[0].channel = TextureChannel::Blue;
+        mapped.value_maps[0].low = 0.25;
+        let (found, expected, plain) = (show(mapped), show(expected), show(base));
+        let away = |a: &[[f32; 4]], b: &[[f32; 4]]| -> f32 {
+            let part = |(a, b): (&[f32; 4], &[f32; 4])| (a[0] - b[0]).abs() + (a[2] - b[2]).abs();
+            a.iter().zip(b).map(part).sum::<f32>() / a.len() as f32
+        };
+        assert!(
+            away(&found, &expected) < 2e-3,
+            "{value:?}: {}",
+            away(&found, &expected)
+        );
+        assert!(away(&found, &plain) > 2e-3, "{value:?} changes nothing");
+    }
+}
+
+/// A floor with waves in its height map has the normals of the waves.
+#[test]
+fn bumps_bend_the_normals() {
+    let wave = |u: f32| 0.5 + 0.5 * (u * 8.0 * PI).sin();
+    let heights = Texture::from_values(512, 8, |u, _| wave(u));
+    let mut scene = Scene::new();
+    // The texture is 1 m wide, and the waves are 3 cm high.
+    let floor = Material::normals().bump(heights, 0.03);
+    scene.add(Node::mesh(Geometry::floor(2.0, 2.0), floor));
+    let camera = Camera::orthographic(0.01)
+        .at(0.0, 1.0, 0.0)
+        .look_at(Vec3::ZERO);
+    for x in [0.0, 0.03, 0.07, 0.125, 0.2] {
+        let mut scene = scene.clone();
+        let floor = scene.nodes().next().unwrap().0;
+        scene[floor].position.x = -x;
+        let color = middle(&scene, &camera, exact(64));
+        let slope = 0.03 * 0.5 * 8.0 * PI * (x * 8.0 * PI).cos();
+        let normal = vec3(-slope, 1.0, 0.0).normalize();
+        assert_close(color, normal * 0.5 + 0.5, 0.005);
+    }
+}
+
 #[test]
 fn the_same_settings_give_the_same_pixels() {
     let mut scene = Scene::new().environment(Environment::studio());

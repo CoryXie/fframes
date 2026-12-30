@@ -243,7 +243,7 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | AgX colors, `ToneMapping::AgX` | `agx_is_that_of_blender`: 0.0023 mean difference in sRGB values, 0.08 at most | Done |
 | Sky and sun, `Daylight` | `the_sky_is_that_of_blender`, multiple scattering of Blender 5.3: 15 %, 10 % and 7 % of the light is at another place or of another color with the sun 3, 20 and 60 degrees high | Done |
 | Brushed metal (`anisotropy`), thin films (`film`, `Material::bubble`), rainbows (`dispersion`) | G1, and `thin_film.rs` against the sum of all waves | Done, see the scenes brushed, films and rainbow |
-| More maps, procedural textures | G1 | Open |
+| Maps for eleven numbers of a material (`value_map`), bumps, patterns (`noise`, `Texture::bake`, `Geometry::unwrapped`), the glTF extensions with their textures | `maps_multiply_the_numbers_of_a_material`, `bumps_bend_the_normals`, `baked_patterns_are_at_their_places` | Done |
 | Adaptive sampling | The same error in less time | Open |
 | Instances without copies | The same picture with less memory | Open |
 | Subdivision and displacement | Closed forms | Open |

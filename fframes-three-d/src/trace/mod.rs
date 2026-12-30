@@ -21,6 +21,7 @@ mod sky;
 mod thin_film;
 mod turns;
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -829,7 +830,7 @@ impl<'s> Tracer<'s> {
             };
 
             let point = self.point_at(&hit);
-            let material = self.world.draws[point.draw].material;
+            let material = &*self.material(&point);
             let (base, alpha) = self.base(&point);
             let entering = point.face.dot(ray.direction) < 0.0;
             if !entering && material.transmission > 0.0 && !material.thin {
@@ -906,7 +907,7 @@ impl<'s> Tracer<'s> {
             }
             let mut face = face;
             self.split(material, &mut wave, &mut throughput, rng);
-            let mut bsdf = self.bsdf(&point, base, entering, wave);
+            let mut bsdf = self.bsdf(&point, material, base, entering, wave);
             if let Some(color) = mirrors {
                 let color = color * behind(bsdf.base + emitted);
                 (guide.albedo, guide.normal) = (color, normal);
@@ -1230,7 +1231,7 @@ impl<'s> Tracer<'s> {
             if material.thin && material.transmission > 0.0 {
                 let point = self.point_at(&hit);
                 let (base, _) = self.base(&point);
-                light *= base * pane(material, point.face.dot(ray.direction));
+                light *= base * pane(&self.material(&point), point.face.dot(ray.direction));
                 if light.max_element() > 1e-3 {
                     return None;
                 }
@@ -1292,6 +1293,16 @@ impl<'s> Tracer<'s> {
         }
     }
 
+    /// The material at a point, with the maps of its numbers.
+    fn material(&self, point: &Point) -> Cow<'s, Material> {
+        let draw = &self.world.draws[point.draw];
+        if draw.has_uv && !draw.material.value_maps.is_empty() {
+            Cow::Owned(draw.material.at(point.uv))
+        } else {
+            Cow::Borrowed(draw.material)
+        }
+    }
+
     /// The base color and the opacity.
     fn base(&self, point: &Point) -> (Vec3, f32) {
         let draw = &self.world.draws[point.draw];
@@ -1349,12 +1360,27 @@ impl<'s> Tracer<'s> {
         let material = draw.material;
         let [a, b, c] = self.world.tris[hit.triangle as usize].v.map(|i| i as usize);
         let s = &self.world.streams;
-        let normal = if material.flat_shading {
+        let mut normal = if material.flat_shading {
             point.face
         } else {
             let w = Vec3::new(1.0 - hit.uv.x - hit.uv.y, hit.uv.x, hit.uv.y);
             (s.nrm[a] * w.x + s.nrm[b] * w.y + s.nrm[c] * w.z).normalize_or(point.face)
         };
+        if draw.has_uv
+            && let Some(map) = &material.bump_map
+        {
+            let edges = (s.pos[b] - s.pos[a], s.pos[c] - s.pos[a]);
+            let sides = (s.uv[b] - s.uv[a], s.uv[c] - s.uv[a]);
+            // Half a texel to each side.
+            let step = 0.5 / (map.repeat * Vec2::new(map.width as f32, map.height as f32)).abs();
+            let height = |d: Vec2| map.height(point.uv + d) * material.bump_height;
+            let (u, v) = (Vec2::new(step.x, 0.0), Vec2::new(0.0, step.y));
+            let slope = Vec2::new(
+                (height(u) - height(-u)) / (2.0 * step.x),
+                (height(v) - height(-v)) / (2.0 * step.y),
+            );
+            normal = bump(normal, edges, sides, slope);
+        }
         if draw.has_uv
             && let Some(map) = &material.normal_map
         {
@@ -1400,9 +1426,15 @@ impl<'s> Tracer<'s> {
     }
 
     /// `wave` is the wavelength of the light in nanometers, 0 for all of them.
-    fn bsdf(&self, point: &Point, base: Vec3, entering: bool, wave: f32) -> Bsdf {
+    fn bsdf(
+        &self,
+        point: &Point,
+        material: &Material,
+        base: Vec3,
+        entering: bool,
+        wave: f32,
+    ) -> Bsdf {
         let draw = &self.world.draws[point.draw];
-        let material = draw.material;
         let (mut metalness, mut roughness) = (material.metalness, material.roughness);
         if draw.has_uv
             && let Some(map) = &material.metal_rough_map
@@ -1495,6 +1527,18 @@ fn pane(material: &Material, cos: f32) -> Vec3 {
     let once = fresnel(cos.abs(), material.ior.clamp(1.01, 3.0));
     let reflected = 2.0 * once / (1.0 + once);
     Vec3::splat((1.0 - reflected) * amount)
+}
+
+/// Bends a normal by the slope of a height along U and V. `edges` are those of the triangle, and
+/// `sides` the same in texture coordinates.
+fn bump(normal: Vec3, edges: (Vec3, Vec3), sides: (Vec2, Vec2), slope: Vec2) -> Vec3 {
+    let det = sides.0.perp_dot(sides.1);
+    let along_u = (edges.0 * sides.1.y - edges.1 * sides.0.y) / det;
+    let along_v = (edges.1 * sides.0.x - edges.0 * sides.1.x) / det;
+    let area = along_u.cross(along_v).dot(normal);
+    let up = (along_v.cross(normal) * slope.x + normal.cross(along_u) * slope.y) / area;
+    let bent = (normal - up).normalize_or(normal);
+    if bent.is_finite() { bent } else { normal }
 }
 
 /// Moves a point off its surface to the side that `direction` goes, by more than the error of

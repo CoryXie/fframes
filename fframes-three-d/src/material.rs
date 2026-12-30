@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use crate::{Rgb, Texture};
 
@@ -41,6 +41,55 @@ pub enum Shading {
     ShadowCatcher,
     /// World space normals as colors, for debugging.
     Normals,
+}
+
+/// A number of a [`Material`] that a [`ValueMap`] changes from place to place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterialValue {
+    /// [`Material::roughness`]
+    Roughness,
+    /// [`Material::metalness`]
+    Metalness,
+    /// [`Material::specular`]
+    Specular,
+    /// [`Material::transmission`]
+    Transmission,
+    /// [`Material::subsurface`]
+    Subsurface,
+    /// [`Material::sheen`]
+    Sheen,
+    /// [`Material::sheen_roughness`]
+    SheenRoughness,
+    /// [`Material::clearcoat`]
+    Clearcoat,
+    /// [`Material::clearcoat_roughness`]
+    ClearcoatRoughness,
+    /// [`Material::anisotropy`]
+    Anisotropy,
+    /// [`Material::film_thickness`]
+    FilmThickness,
+}
+
+/// One of the four numbers of a texel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureChannel {
+    /// The first one, the right one for gray images. The default.
+    #[default]
+    Red,
+    Green,
+    Blue,
+    Alpha,
+}
+
+/// A texture that multiplies a number of a [`Material`]. Only path tracing reads it.
+#[derive(Debug, Clone)]
+pub struct ValueMap {
+    pub value: MaterialValue,
+    /// Load it with [`Texture::decode_linear`].
+    pub texture: Arc<Texture>,
+    pub channel: TextureChannel,
+    /// What a black texel multiplies with. White ones leave the number as it is. Default 0.
+    pub low: f32,
 }
 
 /// The look of a surface, after three.js `MeshStandardMaterial`.
@@ -163,6 +212,15 @@ pub struct Material {
     pub normal_map: Option<Arc<Texture>>,
     /// How much the normal map bends the normals, three.js `normalScale`. Default 1.
     pub normal_scale: f32,
+    /// A height map, three.js `bumpMap`: scratches, pores and embossed letters. It only bends the
+    /// light. [`Geometry::displace`](crate::Geometry::displace) changes the shape. Its red channel
+    /// is the height. Load it with [`Texture::decode_heights`] or make it with
+    /// [`Texture::from_values`]. Only path tracing reads it.
+    pub bump_map: Option<Arc<Texture>>,
+    /// How much higher white is than black in the bump map, in meters. Default 0.01.
+    pub bump_height: f32,
+    /// Textures for single numbers of the material. Only path tracing reads them.
+    pub value_maps: Vec<ValueMap>,
     /// The ambient occlusion map, three.js `aoMap`. Its red channel darkens the light from
     /// the environment and the ambient lights. Load it with [`Texture::decode_linear`].
     pub ao_map: Option<Arc<Texture>>,
@@ -211,6 +269,9 @@ impl Default for Material {
             metal_rough_map: None,
             normal_map: None,
             normal_scale: 1.0,
+            bump_map: None,
+            bump_height: 0.01,
+            value_maps: Vec::new(),
             ao_map: None,
             fog: true,
         }
@@ -484,6 +545,62 @@ impl Material {
     pub fn normal_scale(mut self, scale: f32) -> Self {
         self.normal_scale = scale;
         self
+    }
+
+    /// Bends the light by the heights in a texture. `height` is that of white over black in
+    /// meters, see [`Material::bump_map`].
+    pub fn bump(mut self, texture: impl Into<Arc<Texture>>, height: f32) -> Self {
+        self.bump_map = Some(texture.into());
+        self.bump_height = height;
+        self
+    }
+
+    /// Lets the red channel of a texture multiply a number of the material: where glass is
+    /// frosted, where paint is worn off, how thick an oil film is.
+    ///
+    /// ```rust
+    /// use fframes::three_d::*;
+    ///
+    /// let ball = Geometry::sphere(1.0, 64, 32);
+    /// let smears = Texture::bake_values(&ball, 1024, |p, _| 0.5 + 0.5 * noise::fbm(p * 6.0, 5));
+    /// let floor = Material::standard(0x223344)
+    ///     .roughness(0.7)
+    ///     .value_map(MaterialValue::Roughness, smears);
+    /// ```
+    pub fn value_map(mut self, value: MaterialValue, texture: impl Into<Arc<Texture>>) -> Self {
+        self.value_maps.push(ValueMap {
+            value,
+            texture: texture.into(),
+            channel: TextureChannel::Red,
+            low: 0.0,
+        });
+        self
+    }
+
+    /// The material at a place of its texture, with the [`Material::value_maps`] applied.
+    pub(crate) fn at(&self, uv: Vec2) -> Self {
+        let mut m = self.clone();
+        for map in &self.value_maps {
+            let texel = map.texture.sample(uv)[map.channel as usize];
+            *m.number(map.value) *= map.low + (1.0 - map.low) * texel;
+        }
+        m
+    }
+
+    fn number(&mut self, value: MaterialValue) -> &mut f32 {
+        match value {
+            MaterialValue::Roughness => &mut self.roughness,
+            MaterialValue::Metalness => &mut self.metalness,
+            MaterialValue::Specular => &mut self.specular,
+            MaterialValue::Transmission => &mut self.transmission,
+            MaterialValue::Subsurface => &mut self.subsurface,
+            MaterialValue::Sheen => &mut self.sheen,
+            MaterialValue::SheenRoughness => &mut self.sheen_roughness,
+            MaterialValue::Clearcoat => &mut self.clearcoat,
+            MaterialValue::ClearcoatRoughness => &mut self.clearcoat_roughness,
+            MaterialValue::Anisotropy => &mut self.anisotropy,
+            MaterialValue::FilmThickness => &mut self.film_thickness,
+        }
     }
 
     /// Sets the ambient occlusion map.

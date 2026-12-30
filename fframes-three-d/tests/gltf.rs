@@ -148,6 +148,59 @@ fn renders_skinned_gltf() {
     }
 }
 
+#[test]
+fn material_extensions_load() {
+    let mut png = Vec::new();
+    let texel = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 51, 102, 153]));
+    let format = image::ImageFormat::Png;
+    (texel.write_to(&mut std::io::Cursor::new(&mut png), format)).unwrap();
+    let image = base64::engine::general_purpose::STANDARD.encode(png);
+    let file = String::from_utf8(small_gltf()).unwrap().replace(
+        r#""materials": [{"#,
+        &format!(
+            r#""images": [{{ "uri": "data:image/png;base64,{image}" }}],
+            "textures": [{{ "source": 0 }}],
+            "materials": [{{
+            "extensions": {{
+                "KHR_materials_clearcoat": {{ "clearcoatFactor": 0.8, "clearcoatRoughnessFactor": 0.2,
+                    "clearcoatRoughnessTexture": {{ "index": 0, "extensions": {{
+                        "KHR_texture_transform": {{ "scale": [3, 2], "offset": [0.5, 0] }} }} }} }},
+                "KHR_materials_sheen": {{ "sheenColorFactor": [0.5, 0.25, 0], "sheenRoughnessFactor": 0.3 }},
+                "KHR_materials_anisotropy": {{ "anisotropyStrength": 0.6, "anisotropyRotation": 0.7 }},
+                "KHR_materials_iridescence": {{ "iridescenceFactor": 1, "iridescenceIor": 1.8,
+                    "iridescenceThicknessMinimum": 200, "iridescenceThicknessMaximum": 500,
+                    "iridescenceThicknessTexture": {{ "index": 0 }} }},
+                "KHR_materials_transmission": {{ "transmissionFactor": 0.9,
+                    "transmissionTexture": {{ "index": 0 }} }},
+                "KHR_materials_dispersion": {{ "dispersion": 0.4 }}
+            }},"#
+        ),
+    );
+    let model = Model::from_gltf(file.as_bytes()).unwrap();
+    let mesh = |(_, node)| Node::as_mesh(node);
+    let m = &model.scene.nodes().find_map(mesh).unwrap().material;
+    assert_eq!((m.clearcoat, m.clearcoat_roughness), (0.8, 0.2));
+    assert_eq!((m.sheen, m.sheen_color.0), (0.5, vec3(1.0, 0.5, 0.0)));
+    assert_eq!((m.anisotropy, m.anisotropy_rotation), (0.6, -0.7));
+    assert_eq!(
+        (m.film_thickness, m.film_ior, m.dispersion),
+        (500.0, 1.8, 0.4)
+    );
+    let map = |value| m.value_maps.iter().find(|map| map.value == value).unwrap();
+    let rough = map(MaterialValue::ClearcoatRoughness);
+    assert_eq!(rough.channel, TextureChannel::Green);
+    assert_eq!(
+        (rough.texture.repeat, rough.texture.offset),
+        (vec2(3.0, 2.0), vec2(0.5, 0.0))
+    );
+    let film = map(MaterialValue::FilmThickness);
+    assert_eq!((film.channel, film.low), (TextureChannel::Green, 0.4));
+    assert_eq!(
+        map(MaterialValue::Transmission).channel,
+        TextureChannel::Red
+    );
+}
+
 /// A broken file whose node is its own descendant loads without recursing forever.
 #[test]
 fn a_node_cycle_loads() {

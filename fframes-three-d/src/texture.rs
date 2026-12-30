@@ -1,9 +1,10 @@
 use std::sync::{Arc, OnceLock};
 
-use glam::{Vec2, Vec4};
+use glam::{Vec2, Vec3, Vec4};
+use rayon::prelude::*;
 
-use crate::Rgb;
 use crate::color::{linear_to_srgb, srgb_to_linear};
+use crate::{Geometry, Rgb};
 
 /// An RGBA8 image that materials sample. The image repeats outside `0..1`. Sampling is
 /// trilinear between mipmap levels that match the pixel footprint, so fine detail (floor
@@ -54,6 +55,68 @@ impl Levels {
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     pub(crate) fn layer(&self) -> Option<Arc<fframes_media::wgpu_layer::WgpuLayer>> {
         self.layer.as_ref()?.upgrade()
+    }
+}
+
+/// A number from 0 to 1 as a gray texel whose green has the low byte.
+fn fine(value: f32) -> [u8; 4] {
+    let [high, low] = ((value.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
+    [high, low, high, 255]
+}
+
+/// The place on the mesh and its normal for each texel, `None` where there is no mesh.
+fn places(geometry: &Geometry, size: u32) -> Vec<Option<(Vec3, Vec3)>> {
+    let size = size as i32;
+    let mut places = vec![None; (size * size) as usize];
+    let g = geometry;
+    if g.uvs.len() < g.positions.len() {
+        return places;
+    }
+    for triangle in g.indices.as_chunks::<3>().0 {
+        let v = triangle.map(|i| i as usize);
+        // In texels, with the middle of a texel at a whole number.
+        let [a, b, c] = v.map(|i| g.uvs[i] * size as f32 - 0.5);
+        let area = (b - a).perp_dot(c - a);
+        if area.abs() < 1e-9 || !area.is_finite() {
+            continue;
+        }
+        let low = a.min(b).min(c).ceil().as_ivec2();
+        let high = a.max(b).max(c).floor().as_ivec2();
+        for y in low.y..=high.y.min(low.y.saturating_add(4 * size)) {
+            for x in low.x..=high.x.min(low.x.saturating_add(4 * size)) {
+                let p = Vec2::new(x as f32, y as f32);
+                let w1 = (p - a).perp_dot(c - a) / area;
+                let w2 = (b - a).perp_dot(p - a) / area;
+                let w0 = 1.0 - w1 - w2;
+                if w0.min(w1).min(w2) < -1e-4 {
+                    continue;
+                }
+                let mean = |of: &[Vec3]| of[v[0]] * w0 + of[v[1]] * w1 + of[v[2]] * w2;
+                let normal = if g.normals.len() == g.positions.len() {
+                    mean(&g.normals).normalize_or(Vec3::Y)
+                } else {
+                    Vec3::Y
+                };
+                let at = y.rem_euclid(size) * size + x.rem_euclid(size);
+                places[at as usize] = Some((mean(&g.positions), normal));
+            }
+        }
+    }
+    places
+}
+
+/// Gives the texels beside the mesh the color of their neighbors, because sampling at an edge
+/// looks at them too.
+fn fill_gaps(data: &mut [Option<[u8; 4]>], size: usize) {
+    for _ in 0..8 {
+        let before = data.to_vec();
+        for (i, texel) in data.iter_mut().enumerate().filter(|(_, t)| t.is_none()) {
+            let (x, y) = (i % size + size, i / size + size);
+            let near = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+            *texel = near
+                .iter()
+                .find_map(|(x, y)| before[y % size * size + x % size]);
+        }
     }
 }
 
@@ -181,6 +244,90 @@ impl Texture {
                 width,
                 height,
                 data,
+            },
+            srgb,
+        )
+    }
+
+    /// Paints a color texture for the surface of `geometry`. `f(position, normal)` gives the color
+    /// at each place of the mesh, so a pattern in space such as those of [`noise`](crate::noise)
+    /// fits without seams and without stretching. The texture has `size` x `size` texels.
+    ///
+    /// The mesh needs texture coordinates that no two places share. On the six sides of a
+    /// [`Geometry::cuboid`] and on a [`Geometry::floor`], whose texture repeats after a meter, they
+    /// do: use [`Geometry::unwrapped`] there.
+    pub fn bake(geometry: &Geometry, size: u32, f: impl Fn(Vec3, Vec3) -> Rgb + Sync) -> Self {
+        Self::bake_data(geometry, size, true, |p, n| {
+            let [r, g, b] = f(p, n).to_srgb8();
+            [r, g, b, 255]
+        })
+    }
+
+    /// As [`Self::bake`] for numbers from 0 to 1, for [`Material::value_map`] and
+    /// [`Material::bump`].
+    ///
+    /// [`Material::value_map`]: crate::Material::value_map
+    /// [`Material::bump`]: crate::Material::bump
+    pub fn bake_values(
+        geometry: &Geometry,
+        size: u32,
+        f: impl Fn(Vec3, Vec3) -> f32 + Sync,
+    ) -> Self {
+        Self::bake_data(geometry, size, false, |p, n| fine(f(p, n)))
+    }
+
+    /// Makes a texture of numbers from 0 to 1 from `f(u, v)`, for [`Material::bump`] and
+    /// [`Material::value_map`]. Heights keep 16 bits, so that shallow bumps have no steps.
+    ///
+    /// [`Material::value_map`]: crate::Material::value_map
+    /// [`Material::bump`]: crate::Material::bump
+    pub fn from_values(width: u32, height: u32, f: impl Fn(f32, f32) -> f32) -> Self {
+        Self::from_fn_data(width, height, false, |u, v| fine(f(u, v)))
+    }
+
+    /// Decodes a gray image of heights with all the 16 bits that a PNG can have, for
+    /// [`Material::bump`](crate::Material::bump).
+    pub fn decode_heights(bytes: &[u8]) -> Result<Self, image::ImageError> {
+        let image = image::load_from_memory(bytes)?.into_luma16();
+        let texels: Vec<u8> = (image.pixels())
+            .flat_map(|p| fine(f32::from(p.0[0]) / 65535.0))
+            .collect();
+        Ok(Self::from_rgba8(
+            image.width(),
+            image.height(),
+            &texels,
+            false,
+        ))
+    }
+
+    /// The height at a place. Green has the low byte, see [`fine`]. In a gray image it is the
+    /// same as red, and the height is that of red.
+    pub(crate) fn height(&self, uv: Vec2) -> f32 {
+        let texel = self.sample(uv);
+        (texel.x * 256.0 + texel.y) / 257.0
+    }
+
+    fn bake_data(
+        geometry: &Geometry,
+        size: u32,
+        srgb: bool,
+        f: impl Fn(Vec3, Vec3) -> [u8; 4] + Sync,
+    ) -> Self {
+        let size = size.max(1);
+        let places = places(geometry, size);
+        let mut data: Vec<Option<[u8; 4]>> = places
+            .par_iter()
+            .map(|place| place.map(|(p, n)| f(p, n)))
+            .collect();
+        fill_gaps(&mut data, size as usize);
+        Self::from_level(
+            Level {
+                width: size,
+                height: size,
+                data: data
+                    .into_iter()
+                    .map(|c| c.unwrap_or([0, 0, 0, 255]))
+                    .collect(),
             },
             srgb,
         )
@@ -451,4 +598,35 @@ fn downsample(level: &Level, srgb: bool) -> Level {
 fn srgb_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baked_patterns_are_at_their_places() {
+        let ball = Geometry::sphere(1.0, 48, 24);
+        let look = |p: Vec3| Rgb(p * 0.4 + 0.5);
+        let value = |p: Vec3, n: Vec3| p.x * 0.3 + 0.5 + n.y * 0.2;
+        let cube = Geometry::cuboid(1.0, 1.0, 1.0).unwrapped();
+        for mesh in [ball.clone(), ball.unwrapped(), cube] {
+            let texture = Texture::bake(&mesh, 256, |p, _| look(p));
+            let values = Texture::bake_values(&mesh, 256, value);
+            for t in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = t.map(|i| i as usize);
+                let mean = |v: &[Vec3]| (v[a] + v[b] + v[c]) / 3.0;
+                let uv = (mesh.uvs[a] + mesh.uvs[b] + mesh.uvs[c]) / 3.0;
+                let p = mean(&mesh.positions);
+                let found = texture.sample(uv).truncate();
+                assert!(
+                    (found - look(p).0).abs().max_element() < 0.02,
+                    "{p}: {found}"
+                );
+                let expected = value(p, mean(&mesh.normals).normalize());
+                let found = values.sample(uv).x;
+                assert!((found - expected).abs() < 0.02, "{p}: {found} {expected}");
+            }
+        }
+    }
 }

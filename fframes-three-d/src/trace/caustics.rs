@@ -148,7 +148,8 @@ impl Casters {
             return None;
         }
         // Twenty photons over the whole picture where the light is as before the glass. More
-        // samples make it sharper, down to about two pixels.
+        // samples make it sharper, down to about two pixels. Where pixels are large, twice that
+        // radius is enough: more photons would only take time.
         let all = samples.div_ceil(REFRESH).max(1) as f32 * PHOTONS as f32;
         let enough = (20.0 * area / (PI * all)).sqrt();
         let pixel = 2.0 * lens.up.length() / lens.size.y;
@@ -161,7 +162,7 @@ impl Casters {
         Some(Self {
             triangles,
             choice: Distribution::new(areas),
-            radius: enough.max(sharp).max(1e-5),
+            radius: enough.max(sharp.min(enough * 2.0)).max(1e-5),
         })
     }
 }

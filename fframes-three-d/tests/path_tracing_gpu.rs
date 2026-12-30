@@ -479,3 +479,29 @@ fn a_shot_blurs_motion() {
     eprintln!("motion: {blurred:.5}, without blur {sharp:.5}");
     assert!(blurred < sharp * 0.4, "{blurred} {sharp}");
 }
+
+#[test]
+fn many_frames_at_the_same_time_come_to_an_end() {
+    // As an export does it. A lock that a thread waits for while it holds it would stop this.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let settings = PathTracing::samples(2);
+        let renderer = Renderer::new(640, 360).path_traced(settings);
+        let shot = TracedShot::new(renderer, 0..120);
+        std::thread::scope(|scope| {
+            for first in 0..12 {
+                let shot = &shot;
+                scope.spawn(move || {
+                    for index in (first..120).step_by(12) {
+                        shot.render_motion_blur_linear(index, 2, |index, offset| {
+                            ball_on_paper((index as f32 + offset) * 0.01 - 1.0)
+                        });
+                    }
+                });
+            }
+        });
+        let _ = sender.send(());
+    });
+    let ended = receiver.recv_timeout(std::time::Duration::from_secs(120));
+    assert!(ended.is_ok(), "the frames wait for each other");
+}

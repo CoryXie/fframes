@@ -2,6 +2,7 @@
 //! (the CPU backend, the Skia backend, the wasm editor) and gives the same pixels on all
 //! of them.
 
+pub(crate) mod plan;
 mod post;
 pub(crate) mod prepare;
 mod raster;
@@ -17,6 +18,7 @@ use rayon::prelude::*;
 pub use post::{Bloom, ToneMapping};
 
 use crate::{Camera, PathTracing, Scene};
+use plan::Plan;
 use prepare::{Viewport, World};
 use raster::Blended;
 use reflection::ReflectionMap;
@@ -245,8 +247,11 @@ impl Renderer {
     /// with its `wgpu` feature), the image is a texture on that GPU. The backend draws it
     /// there, so the frame does not go back to the CPU. In all other cases the image holds
     /// pixels.
+    ///
+    /// Path tracing follows [`fframes_media::quality`]: a player and `strip` get a quick picture,
+    /// which can be smaller. Draw the image at a fixed size in the SVG.
     pub fn render(&self, scene: &Scene, camera: &Camera) -> fframes_media::ImageData<'static> {
-        self.image(&[(scene, camera)])
+        Plan::new(self).renderer.image(&[(scene, camera)])
     }
 
     /// Renders a frame into pixels.
@@ -286,9 +291,11 @@ impl Renderer {
         samples: usize,
         moment: impl FnMut(f32) -> (Scene, Camera),
     ) -> fframes_media::ImageData<'static> {
+        let plan = Plan::new(self);
+        let samples = samples.min(plan.moments);
         let moments: Vec<(Scene, Camera)> = shutter_offsets(samples).map(moment).collect();
         let moments: Vec<(&Scene, &Camera)> = moments.iter().map(|(s, c)| (s, c)).collect();
-        self.image(&moments)
+        plan.renderer.image(&moments)
     }
 
     /// [`Renderer::render_motion_blur`] into pixels.
@@ -324,7 +331,7 @@ impl Renderer {
 
     /// The average of the moments as an image. It stays on the GPU when the backend shares
     /// its GPU.
-    fn image(&self, moments: &[(&Scene, &Camera)]) -> fframes_media::ImageData<'static> {
+    pub(crate) fn image(&self, moments: &[(&Scene, &Camera)]) -> fframes_media::ImageData<'static> {
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if self.gpu
             && self.path_tracing.is_none()

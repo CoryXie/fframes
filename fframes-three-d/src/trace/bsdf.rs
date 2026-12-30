@@ -495,7 +495,12 @@ const GLASS_RANGE: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub(crate) fn glass_albedos() -> &'static [f32] {
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
     const SAMPLES: usize = 32;
-    TABLE.get_or_init(|| {
+    // The table is made without holding it. While a thread waits for a part of it, rayon can
+    // give it other work that needs the table.
+    if let Some(table) = TABLE.get() {
+        return table;
+    }
+    let table = {
         (0..2 * GLASS.pow(3))
             .into_par_iter()
             .map(|i| {
@@ -527,11 +532,11 @@ pub(crate) fn glass_albedos() -> &'static [f32] {
                 sum / (SAMPLES * SAMPLES) as f32
             })
             .collect()
-    })
+    };
+    TABLE.get_or_init(|| table)
 }
 
 /// Makes the tables that all surfaces need.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prepare_tables() {
     albedos();
     glass_albedos();

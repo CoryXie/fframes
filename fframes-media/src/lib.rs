@@ -4,6 +4,7 @@ mod error;
 mod font;
 mod images;
 pub mod log;
+pub mod quality;
 mod raw_file;
 pub mod subtitles;
 mod subtitles_data;

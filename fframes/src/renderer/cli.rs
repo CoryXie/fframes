@@ -23,6 +23,7 @@ use super::{
     sheet,
 };
 use crate::diagnostics::Severity;
+use crate::media::quality::Quality;
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -65,6 +66,11 @@ pub struct Cli<A: Args = NoArgs> {
     /// Output resolution factor, e.g. 0.5 for half resolution.
     #[arg(long, global = true)]
     pub scale: Option<f64>,
+
+    /// The number of light paths for each pixel of path traced 3D, instead of the video's own.
+    /// Four times as many take four times as long and leave half of the grain.
+    #[arg(long, global = true)]
+    pub samples: Option<u32>,
 
     /// More log on stderr: `-v` the debug log of fframes (encoder options, fallbacks),
     /// `-vv` also the info log of libav, `-vvv` traces. Warnings and errors are always
@@ -165,7 +171,8 @@ pub struct RenderArgs {
     /// Output file, `out.mp4` unless the video sets another default.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
-    /// Fast low quality preview: half resolution (unless --scale) and fastest encoder preset.
+    /// Fast low quality preview: half resolution (unless --scale), fastest encoder preset, and
+    /// few samples for path traced 3D.
     #[arg(long)]
     pub draft: bool,
 }
@@ -573,6 +580,14 @@ impl<'r, 'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend, A: Arg
             .command
             .clone()
             .unwrap_or(Command::Render(RenderArgs::default()));
+        // Path traced 3D takes seconds, which only the final pictures are worth.
+        crate::media::quality::set(match &command {
+            Command::Render(args) if args.draft => Quality::Draft,
+            Command::Render(_) | Command::Frame(_) => Quality::Full,
+            Command::Inspect(_) => Quality::Nothing,
+            _ => Quality::Glance,
+        });
+        crate::media::quality::set_samples(cli.samples);
         let result = match command {
             Command::Render(mut args) => {
                 args.output = args.output.or(Some(default_output));

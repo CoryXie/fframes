@@ -35,11 +35,28 @@ pub(crate) fn prepared(moments: &[(&Scene, &Camera)]) -> usize {
     if is_large(moments) { 1 } else { 4 }
 }
 
-/// Runs `work` with threads of its own. A thread of the common pool that waits for a part of its
-/// work takes other work meanwhile. That can be another frame, which then waits for a lock that
-/// the thread itself holds.
+// Frames hold locks: that of the GPU, that of the denoiser, and their place in a shot. A thread of
+// a pool that waits for a part of its work takes other work meanwhile. If that is another frame,
+// it waits for a lock that the thread itself holds, forever. So there is one rule here: what takes
+// locks runs on a thread outside of all pools, see `apart`, and only parts that take none run on
+// many threads, see `on_all`.
+
+/// Runs `work`, which may take locks, outside of all thread pools.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn apart<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+    if rayon::current_thread_index().is_none() {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        let work = scope.spawn(work).join();
+        work.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// Runs `part` with a pool of its own, so that it goes on also when all threads of the common pool
+/// wait for frames. It must not take a lock that is held while other parts run.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn on_all<R: Send>(part: impl FnOnce() -> R + Send) -> R {
     use std::sync::OnceLock;
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
@@ -48,23 +65,19 @@ pub(crate) fn apart<R: Send>(work: impl FnOnce() -> R + Send) -> R {
             .build()
             .ok()
     });
-    let Some(pool) = pool else {
-        return work();
-    };
-    // `install` from a thread of another pool would let that thread take other work too.
-    std::thread::scope(|scope| {
-        let run = || {
-            // The tables use all threads too, so they come before anything that needs them.
-            static TABLES: std::sync::Once = std::sync::Once::new();
-            TABLES.call_once(|| pool.install(super::bsdf::prepare_tables));
-            pool.install(work)
-        };
-        let work = scope.spawn(run).join();
-        work.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+    match pool {
+        // A thread of another pool would take other work while it waits here.
+        Some(pool) if pool.current_thread_index().is_none() => apart(|| pool.install(part)),
+        _ => part(),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn apart<R>(work: impl FnOnce() -> R) -> R {
     work()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn on_all<R>(part: impl FnOnce() -> R) -> R {
+    part()
 }

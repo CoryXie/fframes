@@ -39,6 +39,7 @@
 //!   frame, limited to the scene. Click a card or timeline marker to read the full
 //!   comment and seek to its frame. Space resumes playback from a sent comment.
 //! - scroll the audio lanes to browse overlapping clips
+//! - path traced 3D plays as a rough picture. Pause, and the frame gets sharper step by step
 //! - `r`: toggle looping, `f`: full screen, `q`/`Esc`: quit
 //!
 //! [`play`] must be called from the main thread and only once per process (a winit
@@ -218,6 +219,7 @@ fn play_with_output<'a, 'media: 'a, TVideo: Video + Sync>(
             scope.spawn(|| run_worker(WorkerKind::Playback));
         }
         scope.spawn(|| run_worker(WorkerKind::Thumbnails));
+        scope.spawn(|| run_worker(WorkerKind::Refine));
 
         #[cfg(feature = "audio")]
         if let (Some(audio), Some(audio_map)) = (audio.as_ref(), timeline.audio_map.as_ref()) {

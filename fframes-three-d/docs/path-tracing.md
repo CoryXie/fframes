@@ -113,7 +113,25 @@ Each one ends with its tests green and a picture to look at.
 | M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | Done, see below. Left out: anisotropy, and `KHR_materials_sheen` in glTF files (set `sheen` in code) |
 | M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | Done, see below. Fog is that of the rasterizer, without beams of light, which are part of M6 |
 | M6 | Volumes, water with waves, clear caustics, hair and feathers | G1 on a fog, a water and a hair scene | Volumes (`Air`, scene `beams`: an even density in a box), water and caustics (scene `water`) are done, and hair (scene `fur`; feathers are made of strands) |
-| M7 | Command line and preview (progressive), Skia layer without read back, documentation, example film | An example film renders with one command | |
+| M7 | Command line and preview (progressive), documentation, example film | An example film renders with one command | Done: `just render path-tracing`. Left out: a Skia layer without read back. It would save a few of the milliseconds of a frame that takes seconds |
+
+### Quick pictures
+
+A path traced frame takes seconds, so the pictures follow `fframes_media::quality`. The command line
+and the player set it, and `src/render/plan.rs` makes something of it.
+
+| Who asks | Size | Samples | Neighbors of a shot |
+| --- | --- | --- | --- |
+| `render`, `frame` | full | those of the video, or `--samples` | yes |
+| `render --draft` | half of the draft | 16 | yes |
+| `strip`, `onion`, `svg` | half | 16 | no |
+| `inspect` | a twentieth | 1 | no |
+| player, while it plays | a quarter | 4 | no |
+| player, paused | half, then full | 8, 16, 64, ... up to those of the video | no |
+
+Each step of the player starts from nothing and takes four times as long as the one before, so all
+of them together take a third longer than the last one alone. When the player moves on, the step
+ends after the samples that the GPU works on, about 60 ms.
 
 ### Results of G1
 
@@ -133,12 +151,12 @@ Each one ends with its tests green and a picture to look at.
 | sparks (particles that light a floor) | 0.19 % | 1.1 % |
 | catcher (shadows on paper) | 0.01 % | 0.2 % |
 | beams (dusty air, a sun through a hole, a lamp) | 1.03 % | 3.0 % |
-| water (a pool with waves, light patterns, a glass ball) | 0.17 % | 2.9 % |
+| water (a pool with waves, light patterns, a glass ball) | 0.14 % | 1.9 % |
 | fur (9000 long hairs in the sun) | 0.05 % | 2.4 % |
 
 With `--features gpu` the same scenes run on the GPU, in the order of the table: 0.15 %, 0.20 %,
-0.05 %, 0.59 %, 0.21 %, 0.18 %, 0.23 %, 0.04 %, 0.20 %, 0.01 %, 1.03 %, 0.17 % and 0.06 % for the mean, and 1.0 %, 2.0 %,
-0.4 %, 1.1 %, 1.5 %, 3.0 %, 1.2 %, 0.3 %, 0.6 %, 0.1 %, 1.7 %, 3.0 % and 2.0 % for the blocks. The CPU and the GPU take the same random
+0.05 %, 0.59 %, 0.21 %, 0.18 %, 0.23 %, 0.04 %, 0.20 %, 0.01 %, 1.03 %, 0.15 % and 0.06 % for the mean, and 1.0 %, 2.0 %,
+0.4 %, 1.1 %, 1.5 %, 3.0 %, 1.2 %, 0.3 %, 0.6 %, 0.1 %, 1.7 %, 1.7 % and 2.0 % for the blocks. The CPU and the GPU take the same random
 numbers, and `tests/path_tracing_gpu.rs` finds a difference of 0.001 % between them.
 
 Skin follows `RANDOM_WALK` of Cycles: light bends on its way in, wanders under the surface and

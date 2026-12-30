@@ -199,6 +199,14 @@ In this 37-second GPU-rendered 3D short, a robot spells fframes, drops a letter 
   <img alt="Watch arm" src="examples/_previews/arm.jpg" width="640" />
 </a>
 
+#### [path-tracing](examples/path-tracing)
+
+Three photorealistic shots with path traced light: a dusty room in the evening sun, a pool and a chick with 120,000 hairs.
+
+<a href="examples/path-tracing">
+  <img alt="A chick looks at a feather" src="examples/path-tracing/preview.jpg" width="640" />
+</a>
+
 #### [svg-in-3d](examples/svg-in-3d)
 
 A rotating 3D monitor displays an SVG interface with a 3D cube and an SVG logo. All four layers stay on the GPU.

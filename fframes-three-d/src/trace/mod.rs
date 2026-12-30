@@ -22,6 +22,7 @@ mod turns;
 
 use std::f32::consts::PI;
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 
 use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
@@ -182,8 +183,15 @@ fn trace(
     settings: &PathTracing,
     gpu: bool,
 ) -> Traced {
-    let _turn = turns::take(moments);
-    turns::apart(|| trace_now(moments, size, settings, gpu))
+    // Of this thread, to look at from the others.
+    let stop = fframes_media::quality::stop_signal();
+    let stopped = || stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed));
+    turns::apart(|| {
+        let _turn = turns::take(moments);
+        // The GPU needs them while it is locked.
+        turns::on_all(bsdf::prepare_tables);
+        trace_now(moments, size, settings, gpu, &stopped)
+    })
 }
 
 fn trace_now(
@@ -191,10 +199,14 @@ fn trace_now(
     (width, height): (usize, usize),
     settings: &PathTracing,
     gpu: bool,
+    stopped: &(dyn Fn() -> bool + Sync),
 ) -> Traced {
     let cpu = || {
         let mut sum = Traced::default();
         for (i, (scene, camera)) in moments.iter().enumerate() {
+            if stopped() && i > 0 {
+                break;
+            }
             let range = share(settings, moments.len(), i);
             let weight = range.len() as f32 / sample_count(settings, moments.len()) as f32;
             let traced = on_cpu(scene, camera, width, height, settings, range);
@@ -204,16 +216,16 @@ fn trace_now(
     };
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     let mut traced = gpu
-        .then(|| gpu::render(moments, (width, height), settings))
+        .then(|| gpu::render(moments, (width, height), settings, stopped))
         .flatten()
-        .unwrap_or_else(cpu);
+        .unwrap_or_else(|| turns::on_all(cpu));
     #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
     let mut traced = {
         let _ = gpu;
-        cpu()
+        turns::on_all(cpu)
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if settings.denoise && !traced.light.is_empty() {
+    if settings.denoise && !traced.light.is_empty() && !stopped() {
         denoise::denoise(&mut traced, width, height);
     }
     traced.add_shadows();

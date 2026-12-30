@@ -257,6 +257,7 @@ impl<'s> App<'s> {
 
     fn set_playback(&mut self, position: u64, playing: bool) {
         self.clock.set(position, playing);
+        self.scheduler.set_paused(!playing);
         #[cfg(feature = "audio")]
         if let Some(audio) = self.audio {
             audio.reset(position, self.config.fps, playing, self.looping);
@@ -297,6 +298,7 @@ impl<'s> App<'s> {
             position = self.last_frame() as u64;
             if self.clock.is_playing() {
                 self.clock.set(position, false);
+                self.scheduler.set_paused(true);
             }
         }
 

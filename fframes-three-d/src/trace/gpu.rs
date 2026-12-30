@@ -171,6 +171,7 @@ pub(crate) fn render(
     moments: &[(&Scene, &Camera)],
     (width, height): (usize, usize),
     settings: &PathTracing,
+    stopped: &(dyn Fn() -> bool + Sync),
 ) -> Option<Traced> {
     let device = device()?;
     let size = (width as u32, height as u32);
@@ -188,7 +189,7 @@ pub(crate) fn render(
                 let data = SceneData::new(&tracer);
                 (tracer, data, lens)
             };
-            let ready: Vec<_> = group.par_iter().map(prepare).collect();
+            let ready: Vec<_> = super::turns::on_all(|| group.par_iter().map(prepare).collect());
             let device = lock();
             let picture = picture.get_or_insert_with(|| {
                 let catches = |scene: &&Scene| {
@@ -206,7 +207,10 @@ pub(crate) fn render(
                 let i = first * prepared + i;
                 let range = super::share(settings, moments.len(), i);
                 let middle = i == moments.len() / 2;
-                device.trace(&tracer, &data, &lens, picture, range, middle)?;
+                // The middle one is needed also for a picture that nobody will see.
+                if middle || !stopped() {
+                    device.trace(&tracer, &data, &lens, picture, range, middle, stopped)?;
+                }
                 if middle {
                     surfaces = tracer.into_triangles();
                 }
@@ -716,6 +720,7 @@ impl Device {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     /// Adds the samples `range` of a moment to `picture`. The surfaces in it are those of the
     /// `middle` moment.
     fn trace(
@@ -726,6 +731,7 @@ impl Device {
         picture: &Picture,
         range: Range<u32>,
         middle: bool,
+        stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), String> {
         use wgpu::BufferUsages as Usage;
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -810,7 +816,7 @@ impl Device {
         });
 
         let (mut done, mut batch) = (range.start, 1);
-        while done < range.end {
+        while done < range.end && !(done > range.start && stopped()) {
             let mut count = batch.min(range.end - done);
             // New photons come after a fixed number of samples, so that every computer makes the
             // same picture.
@@ -892,36 +898,39 @@ impl Device {
             .get_mapped_range()
             .map_err(|e| e.to_string())?;
         let values: &[[f32; 4]] = bytemuck::cast_slice(&view);
-        let pixels = values.par_chunks_exact(stride);
-        let plane = |k: usize| -> Vec<Vec4> {
-            (pixels.clone())
-                .map(|p| Vec4::from_array(p[k]) / samples as f32)
-                .collect()
+        let decode = || {
+            let pixels = values.par_chunks_exact(stride);
+            let plane = |k: usize| -> Vec<Vec4> {
+                (pixels.clone())
+                    .map(|p| Vec4::from_array(p[k]) / samples as f32)
+                    .collect()
+            };
+            let shadow = |k: usize| if stride > 4 { plane(k) } else { Vec::new() };
+            let hits = (pixels.clone())
+                .map(|p| {
+                    let [triangle, x, y, distance] = p[3];
+                    if distance < 0.0 {
+                        return film::Hit::NONE;
+                    }
+                    film::Hit {
+                        triangle: triangle.to_bits(),
+                        weights: Vec2::new(x, y),
+                        distance,
+                    }
+                })
+                .collect();
+            Traced {
+                light: plane(0),
+                shade: shadow(4),
+                caught: shadow(5),
+                albedo: plane(1),
+                normal: plane(2),
+                hits,
+                positions: Vec::new(),
+                triangles: Vec::new(),
+            }
         };
-        let shadow = |k: usize| if stride > 4 { plane(k) } else { Vec::new() };
-        let hits = (pixels.clone())
-            .map(|p| {
-                let [triangle, x, y, distance] = p[3];
-                if distance < 0.0 {
-                    return film::Hit::NONE;
-                }
-                film::Hit {
-                    triangle: triangle.to_bits(),
-                    weights: Vec2::new(x, y),
-                    distance,
-                }
-            })
-            .collect();
-        Ok(Traced {
-            light: plane(0),
-            shade: shadow(4),
-            caught: shadow(5),
-            albedo: plane(1),
-            normal: plane(2),
-            hits,
-            positions: Vec::new(),
-            triangles: Vec::new(),
-        })
+        Ok(super::turns::on_all(decode))
     }
 }
 

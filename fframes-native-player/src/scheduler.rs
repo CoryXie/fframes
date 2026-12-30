@@ -5,9 +5,11 @@
 //! `position % duration`, so frames prefetched across the loop boundary stay ordered.
 
 use std::collections::BTreeMap;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::{app::FrameReady, studio::thumbnail};
+use fframes::media::quality;
 use fframes::{FFramesContext, TextCache, Video, VideoDecodersWorker, usvgr};
 
 pub(crate) const MAX_STAGED_TREES: usize = 4;
@@ -34,10 +36,25 @@ struct State {
     looping: bool,
     /// A timeline drag is in progress: prepare only the frame under the pointer.
     scrubbing: bool,
-    ready: BTreeMap<u64, usvgr::Tree>,
+    ready: BTreeMap<u64, Made>,
+    /// The frame on the screen can get better. This is the next step for it.
+    better: Option<u32>,
+    /// A better picture of the frame at this position.
+    refined: Option<(u64, Made)>,
+    refining: bool,
+    /// Nothing moves, so there is time for better pictures.
+    paused: bool,
+    /// Ends the work on a picture that is not needed any more.
+    stop: Arc<AtomicBool>,
     in_flight: usize,
     shutdown: bool,
     next_thumbnail: usize,
+}
+
+/// A frame, and whether it can get better, see `fframes::media::quality`.
+struct Made {
+    tree: usvgr::Tree,
+    unfinished: bool,
 }
 
 struct Job {
@@ -46,14 +63,25 @@ struct Job {
 }
 
 enum JobKind {
-    Playback { position: u64, epoch: u64 },
+    Playback {
+        position: u64,
+        epoch: u64,
+    },
     Thumbnail(usize),
+    Refine {
+        position: u64,
+        epoch: u64,
+        step: u32,
+        stop: Arc<AtomicBool>,
+    },
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkerKind {
     Playback,
     Thumbnails,
+    /// Makes the frame on the screen better while nothing moves.
+    Refine,
 }
 
 impl Scheduler {
@@ -73,6 +101,11 @@ impl Scheduler {
                 looping,
                 scrubbing: false,
                 ready: BTreeMap::new(),
+                better: None,
+                refined: None,
+                refining: false,
+                paused: true,
+                stop: Arc::default(),
                 in_flight: 0,
                 shutdown: false,
                 next_thumbnail: 0,
@@ -110,7 +143,8 @@ impl Scheduler {
         state.displayed = None;
         state.looping = looping;
         // Trees hold video frames. Free them after the workers can continue.
-        let stale = std::mem::take(&mut state.ready);
+        let stale = (std::mem::take(&mut state.ready), state.refined.take());
+        state.stop_refining();
         drop(state);
         self.workers_wakeup.notify_all();
         drop(stale);
@@ -126,12 +160,27 @@ impl Scheduler {
             return false;
         }
         state.playhead = position;
+        state.stop_refining();
         let kept = state.ready.split_off(&position);
         let stale = std::mem::replace(&mut state.ready, kept);
         drop(state);
         self.workers_wakeup.notify_all();
         drop(stale);
         true
+    }
+
+    /// While nothing moves, the frame on the screen gets better.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        let mut state = self.lock();
+        if state.paused == paused {
+            return;
+        }
+        state.paused = paused;
+        if !paused {
+            state.stop_refining();
+        }
+        drop(state);
+        self.workers_wakeup.notify_all();
     }
 
     /// While a drag is in progress only the frame under the pointer is prepared, so a
@@ -154,9 +203,18 @@ impl Scheduler {
         let advanced = state.playhead != playhead;
         state.playhead = playhead;
 
-        let (taken, skipped) = take_due(&mut state.ready, playhead);
-        if let Some((position, _)) = &taken {
+        let (mut taken, skipped) = take_due(&mut state.ready, playhead);
+        if let Some((position, made)) = &taken {
             state.displayed = Some(*position);
+            state.better = made.unfinished.then_some(1);
+        } else if let Some((position, made)) = state.refined.take()
+            && state.displayed == Some(position)
+        {
+            state.better = state
+                .better
+                .filter(|_| made.unfinished)
+                .map(|step| step + 1);
+            taken = Some((position, made));
         }
         drop(state);
 
@@ -164,11 +222,14 @@ impl Scheduler {
             self.workers_wakeup.notify_all();
         }
         drop(skipped);
-        taken
+        taken.map(|(position, made)| (position, made.tree))
     }
 
     pub(crate) fn shutdown(&self) {
-        self.lock().shutdown = true;
+        let mut state = self.lock();
+        state.shutdown = true;
+        state.stop_refining();
+        drop(state);
         self.workers_wakeup.notify_all();
     }
 
@@ -220,13 +281,14 @@ impl Scheduler {
     }
 
     // The filmstrip seeks across the video with its own decoder. It waits until the
-    // first frame is shown, no drag is in progress and the playback workers have nothing
-    // left to prepare, so thumbnails never compete with playback or a scrub.
+    // first frame is shown, no drag is in progress, a paused frame is as good as it gets and
+    // the playback workers have nothing left to prepare, so thumbnails never compete with them.
     fn next_thumbnail_job(&self) -> Option<Job> {
         let mut state = self.lock();
         while !state.shutdown
             && (state.displayed.is_none()
                 || state.scrubbing
+                || (state.paused && state.better.is_some())
                 || self.claimable_position(&state).is_some())
         {
             state = self
@@ -247,6 +309,66 @@ impl Scheduler {
         })
     }
 
+    /// The next step for the frame on the screen, once nothing moves and it can get better.
+    fn next_refine_job(&self) -> Option<Job> {
+        let mut state = self.lock();
+        loop {
+            if state.shutdown {
+                return None;
+            }
+            if let Some(job) = self.claim_refine(&mut state) {
+                return Some(job);
+            }
+            state = self
+                .workers_wakeup
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn claim_refine(&self, state: &mut State) -> Option<Job> {
+        let position = state.playhead;
+        let step = state.better?;
+        let waits = !state.paused
+            || state.scrubbing
+            || state.refining
+            || state.refined.is_some()
+            || state.displayed != Some(position);
+        if waits {
+            return None;
+        }
+        state.refining = true;
+        state.stop = Arc::default();
+        Some(Job {
+            frame: self.frame_of(position, state.looping),
+            kind: JobKind::Refine {
+                position,
+                epoch: state.epoch,
+                step,
+                stop: state.stop.clone(),
+            },
+        })
+    }
+
+    /// Takes the better picture, unless the player has moved on.
+    fn complete_refine(&self, position: u64, epoch: u64, made: Option<Made>) -> bool {
+        let mut state = self.lock();
+        state.refining = false;
+        let is_current = state.epoch == epoch
+            && state.displayed == Some(position)
+            && !state.stop.load(Ordering::Relaxed);
+        let inserted = is_current && made.is_some();
+        if inserted {
+            state.refined = made.map(|made| (position, made));
+        } else if is_current {
+            // It failed. The picture stays as it is.
+            state.better = None;
+        }
+        drop(state);
+        self.workers_wakeup.notify_all();
+        inserted
+    }
+
     #[cfg(test)]
     pub(crate) fn is_scrubbing(&self) -> bool {
         self.lock().scrubbing
@@ -257,7 +379,7 @@ impl Scheduler {
         state.playhead == position && state.epoch == epoch
     }
 
-    fn complete(&self, position: u64, epoch: u64, tree: Option<usvgr::Tree>) -> bool {
+    fn complete(&self, position: u64, epoch: u64, tree: Option<Made>) -> bool {
         let mut state = self.lock();
         state.in_flight -= 1;
         let is_stale = state.epoch != epoch
@@ -292,13 +414,14 @@ impl Scheduler {
         let text_cache = TextCache::new(TEXT_CACHE_ENTRIES);
         let mut converter_cache = usvgr::Cache::new_with_text_cache(TEXT_CACHE_ENTRIES);
         let video_decoders = match kind {
-            WorkerKind::Playback => self.playback_decoders.clone(),
+            WorkerKind::Playback | WorkerKind::Refine => self.playback_decoders.clone(),
             WorkerKind::Thumbnails => VideoDecodersWorker::for_preview(self.software_decode),
         };
 
         while let Some(job) = match kind {
             WorkerKind::Playback => self.next_job(),
             WorkerKind::Thumbnails => self.next_thumbnail_job(),
+            WorkerKind::Refine => self.next_refine_job(),
         } {
             let frame = fframes::Frame::__internal_make_for_renderer(
                 job.frame,
@@ -309,20 +432,36 @@ impl Scheduler {
             );
 
             // A panicking frame is reported with its time and scene and skipped.
-            let tree = fframes::render_frame_guarded(video, frame, ctx)
-                .map_err(fframes::FFramesRendererError::from)
-                .and_then(|svgr| {
-                    Ok(svgr.into_svg_tree(usvg_options, &mut converter_cache, font_db)?)
-                });
+            let (step, stop) = match &job.kind {
+                JobKind::Refine { step, stop, .. } => (*step, stop.clone()),
+                _ => (0, Arc::default()),
+            };
+            let started = std::time::Instant::now();
+            let (tree, unfinished) = quality::preview(step, stop, || {
+                fframes::render_frame_guarded(video, frame, ctx)
+                    .map_err(fframes::FFramesRendererError::from)
+                    .and_then(|svgr| {
+                        Ok(svgr.into_svg_tree(usvg_options, &mut converter_cache, font_db)?)
+                    })
+            });
+            let tree = tree.map(|tree| Made { tree, unfinished });
+            if unfinished || step > 0 {
+                fframes::log::debug!(
+                    "frame {} at step {step} in {:.2?}{}",
+                    job.frame,
+                    started.elapsed(),
+                    if unfinished { "" } else { ", finished" }
+                );
+            }
 
             let concurrent_jobs = match kind {
                 WorkerKind::Playback => self.lock().in_flight,
-                WorkerKind::Thumbnails => 1,
+                WorkerKind::Thumbnails | WorkerKind::Refine => 1,
             };
             video_decoders.finish_preview_frame(concurrent_jobs);
             match (tree, job.kind) {
-                (Ok(tree), JobKind::Thumbnail(slot)) => {
-                    if let Some(image) = thumbnail(&tree, TVideo::BACKGROUND_COLOR) {
+                (Ok(made), JobKind::Thumbnail(slot)) => {
+                    if let Some(image) = thumbnail(&made.tree, TVideo::BACKGROUND_COLOR) {
                         on_frame_ready(FrameReady::Thumbnail(slot, image));
                     }
                 }
@@ -331,15 +470,40 @@ impl Scheduler {
                         on_frame_ready(FrameReady::Playback);
                     }
                 }
+                (
+                    Ok(made),
+                    JobKind::Refine {
+                        position, epoch, ..
+                    },
+                ) => {
+                    if self.complete_refine(position, epoch, Some(made)) {
+                        on_frame_ready(FrameReady::Playback);
+                    }
+                }
                 (Err(err), kind) => {
                     fframes::log::error!("failed to render frame {}: {err}", job.frame);
-                    if let JobKind::Playback { position, epoch } = kind {
-                        self.complete(position, epoch, None);
-                        on_frame_ready(FrameReady::Failed { position, epoch });
+                    match kind {
+                        JobKind::Playback { position, epoch } => {
+                            self.complete(position, epoch, None);
+                            on_frame_ready(FrameReady::Failed { position, epoch });
+                        }
+                        JobKind::Refine {
+                            position, epoch, ..
+                        } => {
+                            self.complete_refine(position, epoch, None);
+                        }
+                        JobKind::Thumbnail(_) => {}
                     }
                 }
             }
         }
+    }
+}
+
+impl State {
+    fn stop_refining(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.refined = None;
     }
 }
 
@@ -359,13 +523,75 @@ fn take_due<T>(
 mod tests {
     use super::*;
 
-    fn tree() -> usvgr::Tree {
-        usvgr::Tree::from_str(
+    fn tree() -> Made {
+        made(false)
+    }
+
+    fn made(unfinished: bool) -> Made {
+        let tree = usvgr::Tree::from_str(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"#,
             &usvgr::Options::default(),
             &usvgr::fontdb::Database::new(),
         )
-        .unwrap()
+        .unwrap();
+        Made { tree, unfinished }
+    }
+
+    /// The step of the next refine job and what stops it.
+    fn refine(scheduler: &Scheduler) -> Option<(u32, Arc<AtomicBool>)> {
+        match scheduler.claim_refine(&mut scheduler.lock())?.kind {
+            JobKind::Refine { step, stop, .. } => Some((step, stop)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_paused_frame_gets_better_step_by_step() {
+        let scheduler = Scheduler::new(100, 0, false, 0, false);
+        scheduler.set_paused(false);
+        assert_eq!(scheduler.next_job().unwrap().frame, 0);
+        assert!(scheduler.complete(0, 0, Some(made(true))));
+        assert!(refine(&scheduler).is_none(), "nothing is on the screen");
+        assert_eq!(scheduler.take(0).unwrap().0, 0);
+        assert!(refine(&scheduler).is_none(), "it plays");
+        scheduler.set_paused(true);
+        assert_eq!(refine(&scheduler).unwrap().0, 1);
+        assert!(refine(&scheduler).is_none(), "one at a time");
+        assert!(scheduler.complete_refine(0, 0, Some(made(true))));
+        assert_eq!(scheduler.take(0).unwrap().0, 0);
+        assert!(scheduler.take(0).is_none());
+        assert_eq!(refine(&scheduler).unwrap().0, 2);
+        assert!(scheduler.complete_refine(0, 0, Some(made(false))));
+        assert_eq!(scheduler.take(0).unwrap().0, 0);
+        assert!(refine(&scheduler).is_none(), "it is finished");
+    }
+
+    #[test]
+    fn moving_on_stops_the_work_on_a_better_picture() {
+        let scheduler = Scheduler::new(100, 0, false, 0, false);
+        let show = |position, epoch| {
+            scheduler.next_job().unwrap();
+            scheduler.complete(position, epoch, Some(made(true)));
+            scheduler.take(position).unwrap();
+        };
+        show(0, 0);
+        let (_, stop) = refine(&scheduler).unwrap();
+        scheduler.seek(40, false);
+        assert!(stop.load(Ordering::Relaxed));
+        // Its picture comes too late.
+        assert!(!scheduler.complete_refine(0, 0, Some(made(true))));
+        assert!(refine(&scheduler).is_none());
+        show(40, 1);
+        let (step, stop) = refine(&scheduler).unwrap();
+        assert_eq!(step, 1);
+        scheduler.set_paused(false);
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(!scheduler.complete_refine(40, 1, Some(made(true))));
+        scheduler.set_paused(true);
+        // A frame that fails is not tried again.
+        assert_eq!(refine(&scheduler).unwrap().0, 1);
+        assert!(!scheduler.complete_refine(40, 1, None));
+        assert!(refine(&scheduler).is_none());
     }
 
     #[test]

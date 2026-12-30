@@ -7,7 +7,7 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use glam::{Vec2, Vec3, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
 use super::{Lens, Traced};
@@ -68,6 +68,7 @@ struct Still {
     positions: Vec<Vec3>,
     /// The frames of a shot share them, as long as they do not change.
     triangles: Arc<Vec<[u32; 3]>>,
+    copies: Vec<Placed>,
     lens: Lens,
 }
 
@@ -77,6 +78,7 @@ impl Still {
             + size_of_val(&*self.color)
             + size_of_val(&*self.hits)
             + size_of_val(&*self.positions)
+            + size_of_val(&*self.copies)
     }
 }
 
@@ -94,6 +96,17 @@ impl Packed {
     }
 }
 
+/// A copy that shares its triangles with others.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Placed {
+    /// From the space of the triangles to world space.
+    pub matrix: Mat4,
+    /// The number of its first triangle when the triangles of all copies are counted.
+    pub start: u32,
+    /// Its first triangle in the list that all copies share.
+    pub first: u32,
+}
+
 /// The surface in the middle of a pixel. `triangle` is `u32::MAX` for the background.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Hit {
@@ -107,6 +120,11 @@ impl Hit {
         triangle: u32::MAX,
         weights: Vec2::ZERO,
         distance: 0.0,
+    };
+    /// A surface that has no number, because there are too many triangles.
+    pub const LOST: Self = Self {
+        triangle: 0x3fff_fffe,
+        ..Self::NONE
     };
 }
 
@@ -226,7 +244,10 @@ impl TracedShot {
             .iter()
             .map(|other| traced(other))
             // Another number of triangles is another scene.
-            .filter(|other| other.triangles.len() == still.triangles.len())
+            .filter(|other| {
+                other.triangles.len() == still.triangles.len()
+                    && other.copies.len() == still.copies.len()
+            })
             .collect();
         (0..still.light.len())
             .into_par_iter()
@@ -280,6 +301,7 @@ impl TracedShot {
                 hits,
                 positions,
                 triangles,
+                copies,
                 ..
             } = super::trace(&moments, (width, height), &settings, r.gpu);
             let (light, color) = super::turns::on_all(|| {
@@ -298,6 +320,7 @@ impl TracedShot {
                 hits,
                 positions,
                 triangles,
+                copies,
                 lens: Lens::new(&camera, width, height),
             }
         });
@@ -341,7 +364,8 @@ fn even(still: &Still, others: &[&Still], pixel: usize) -> Vec4 {
     let width = still.lens.size.x as usize;
     let center = Vec2::new((pixel % width) as f32, (pixel / width) as f32) + 0.5;
     let (mut sum, mut total) = (own, 1.0);
-    for other in others {
+    let known = hit.triangle != Hit::LOST.triangle;
+    for other in others.iter().filter(|_| known) {
         // Where the point is in the other frame. The background is infinitely far away.
         let (place, target) = if hit.triangle == u32::MAX {
             let direction = still.lens.center_ray(center).direction;
@@ -370,8 +394,21 @@ fn even(still: &Still, others: &[&Still], pixel: usize) -> Vec4 {
 impl Still {
     /// The place of a surface point of another frame in this one.
     fn point(&self, hit: &Hit) -> Vec3 {
-        let [a, b, c] = self.triangles[hit.triangle as usize].map(|i| self.positions[i as usize]);
+        let [a, b, c] = self.corners(hit.triangle);
         a + (b - a) * hit.weights.x + (c - a) * hit.weights.y
+    }
+
+    /// The corners of a triangle in world space.
+    fn corners(&self, triangle: u32) -> [Vec3; 3] {
+        let corners = |i: u32| self.triangles[i as usize].map(|i| self.positions[i as usize]);
+        // The last copy that starts at the triangle or before it.
+        match self.copies.partition_point(|c| c.start <= triangle) {
+            0 => corners(triangle),
+            next => {
+                let copy = &self.copies[next - 1];
+                corners(copy.first + triangle - copy.start).map(|p| copy.matrix.transform_point3(p))
+            }
+        }
     }
 
     /// The light at a place of the picture where it shows `target`, or the background for
@@ -393,11 +430,10 @@ impl Still {
             let hit = &self.hits[index];
             let same = match target {
                 None => hit.triangle == u32::MAX,
-                Some(target) if hit.triangle != u32::MAX => {
+                Some(target) if hit.triangle < Hit::LOST.triangle => {
                     // The distance to the plane of what the pixel shows, relative to the
                     // distance to the camera.
-                    let [a, b, c] =
-                        self.triangles[hit.triangle as usize].map(|i| self.positions[i as usize]);
+                    let [a, b, c] = self.corners(hit.triangle);
                     let normal = (b - a).cross(c - a).normalize_or_zero();
                     let away = (target - self.point(hit)).dot(normal).abs();
                     away < 0.005 * hit.distance.max(1e-3)

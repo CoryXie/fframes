@@ -2,10 +2,13 @@
 //! world space once per frame. Then each view projects them into screen triangles and
 //! screen particles.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::scene::{Mesh, Object};
-use crate::{Blending, Camera, Light, Material, Scene, Side};
+use crate::{Blending, Camera, Geometry, Light, Material, Scene, Shading, Side};
 
 /// A mesh instance of the frame.
 pub(crate) struct Draw<'s> {
@@ -100,6 +103,66 @@ pub(crate) struct World<'s> {
     pub tris: Vec<WorldTri>,
     pub draws: Vec<Draw<'s>>,
     pub sprites: Vec<WorldSprite>,
+    /// Triangles that several copies share. Their vertices are not in world space, and their
+    /// `draw` has no meaning.
+    pub shared: Vec<WorldTri>,
+    /// The copies of `shared`.
+    pub copies: Vec<Copy>,
+}
+
+/// A mesh that shares its triangles with others.
+#[cfg_attr(
+    not(all(feature = "gpu", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) struct Copy {
+    /// From the space of the triangles to world space.
+    pub matrix: Mat4,
+    pub color: Vec4,
+    pub draw: u32,
+    /// Its triangles in [`World::shared`].
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Copies share their triangles when that saves this number of them. Tracing is a little faster
+/// without it.
+const SHARE: usize = 20_000;
+
+/// The geometries that copies share, by address, with their place in [`World::shared`] once it
+/// is known.
+type Blocks = HashMap<*const Geometry, Option<(u32, u32)>>;
+
+/// Whether copies of the mesh can share its triangles. Lamps, glass and shadow catchers need
+/// theirs in world space, and so does a mesh that bends.
+fn can_share(mesh: &Mesh) -> bool {
+    let m = &mesh.material;
+    let dark = m.emissive.0 * m.emissive_intensity == Vec3::ZERO;
+    let plain = matches!(m.shading, Shading::Standard | Shading::Normals);
+    mesh.skin.is_none()
+        && mesh.morph_weights.iter().all(|w| *w == 0.0)
+        && dark
+        && plain
+        && m.transmission <= 0.0
+}
+
+fn blocks(scene: &Scene, visible: &[bool]) -> Blocks {
+    let mut counts: HashMap<*const Geometry, (usize, usize)> = HashMap::new();
+    for (id, node) in scene.nodes() {
+        if let Object::Mesh(mesh) = &node.object
+            && visible[id.index()]
+            && can_share(mesh)
+        {
+            let copies = mesh.instances.as_ref().map_or(1, |i| i.transforms.len());
+            let entry = counts.entry(Arc::as_ptr(&mesh.geometry)).or_default();
+            entry.0 += copies;
+            entry.1 = mesh.geometry.triangle_count();
+        }
+    }
+    (counts.into_iter())
+        .filter(|(_, (copies, triangles))| copies.saturating_sub(1) * triangles >= SHARE)
+        .map(|(geometry, _)| (geometry, None))
+        .collect()
 }
 
 /// A particle in world space.
@@ -113,10 +176,16 @@ pub(crate) struct WorldSprite {
 }
 
 /// Puts the visible meshes, particles and lights of `scene` into world space.
-pub(crate) fn build_world(scene: &Scene) -> (World<'_>, Lights) {
+/// With `share`, copies of large meshes go into [`World::copies`].
+pub(crate) fn build_world(scene: &Scene, share: bool) -> (World<'_>, Lights) {
     let worlds = scene.world_matrices();
     let visible = scene.visibilities();
     let mut world = World::default();
+    let mut blocks = if share {
+        blocks(scene, &visible)
+    } else {
+        Blocks::new()
+    };
     let mut lights = Lights::default();
     for (id, node) in scene.nodes() {
         if !visible[id.index()] {
@@ -125,7 +194,7 @@ pub(crate) fn build_world(scene: &Scene) -> (World<'_>, Lights) {
         let m = worlds[id.index()];
         match &node.object {
             Object::Group => {}
-            Object::Mesh(mesh) => push_mesh(&mut world, mesh, &m, &worlds),
+            Object::Mesh(mesh) => push_mesh(&mut world, mesh, &m, &worlds, &mut blocks),
             Object::Light(light) => push_light(&mut lights, light, &m),
             Object::Particles(particles) => {
                 let scale = m.x_axis.truncate().length();
@@ -202,7 +271,13 @@ pub(crate) fn push_light(lights: &mut Lights, light: &Light, m: &Mat4) {
 
 /// Adds `mesh` with the world matrix `m`. `worlds` holds the world matrices of all nodes,
 /// for the joints of skinned meshes.
-fn push_mesh<'s>(world: &mut World<'s>, mesh: &'s Mesh, m: &Mat4, worlds: &[Mat4]) {
+fn push_mesh<'s>(
+    world: &mut World<'s>,
+    mesh: &'s Mesh,
+    m: &Mat4,
+    worlds: &[Mat4],
+    blocks: &mut Blocks,
+) {
     let g = &*mesh.geometry;
     if g.indices.is_empty() || g.positions.is_empty() {
         return;
@@ -226,6 +301,20 @@ fn push_mesh<'s>(world: &mut World<'s>, mesh: &'s Mesh, m: &Mat4, worlds: &[Mat4
     });
 
     let count = g.positions.len();
+    let block = blocks.get_mut(&Arc::as_ptr(&mesh.geometry));
+    if let Some(block) = block.filter(|_| can_share(mesh)) {
+        let (first, count) = *block.get_or_insert_with(|| push_shared(world, g));
+        world
+            .copies
+            .extend(copies.into_iter().map(|(matrix, color)| Copy {
+                matrix,
+                color,
+                draw,
+                first,
+                count,
+            }));
+        return;
+    }
     for (m, tint) in copies {
         let base = world.streams.pos.len() as u32;
         let s = &mut world.streams;
@@ -263,6 +352,27 @@ fn push_mesh<'s>(world: &mut World<'s>, mesh: &'s Mesh, m: &Mat4, worlds: &[Mat4
                 }),
         );
     }
+}
+
+/// Adds the triangles of `g` as they are. Returns the first one and their number.
+fn push_shared(world: &mut World, g: &Geometry) -> (u32, u32) {
+    let count = g.positions.len();
+    let (first, base) = (world.shared.len() as u32, world.streams.pos.len() as u32);
+    let s = &mut world.streams;
+    let normal = |i: usize| g.normals.get(i).copied().unwrap_or(Vec3::Y);
+    s.pos.extend_from_slice(&g.positions);
+    s.nrm.extend((0..count).map(normal));
+    (s.uv).extend((0..count).map(|i| g.uvs.get(i).copied().unwrap_or_default()));
+    (s.col).extend((0..count).map(|i| g.colors.get(i).copied().unwrap_or(Vec4::ONE)));
+    let tris = g.indices.as_chunks::<3>().0.iter();
+    world.shared.extend(
+        tris.filter(|t| t.iter().all(|&i| (i as usize) < count))
+            .map(|t| WorldTri {
+                v: t.map(|i| base + i),
+                draw: 0,
+            }),
+    );
+    (first, world.shared.len() as u32 - first)
 }
 
 /// The world space positions and normals of a skinned or morphed mesh. `None` for a rigid

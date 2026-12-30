@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec2, Vec3, Vec4};
+use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
@@ -128,6 +128,23 @@ struct Map {
     pad: u32,
 }
 
+/// A mesh that shares its triangles with others.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Placed {
+    /// The rows of the matrix to world space.
+    rows: [[f32; 4]; 3],
+    /// The rows of the matrix for normals.
+    normals: [[f32; 4]; 3],
+    color: [f32; 4],
+    /// Its first triangle, and the number of that when all copies are counted.
+    first: u32,
+    start: u32,
+    draw: u32,
+    /// -1 for a copy that is mirrored.
+    side: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Emitter {
@@ -192,12 +209,12 @@ pub(crate) fn render(
     let lock = || device.lock().unwrap_or_else(PoisonError::into_inner);
     let trace = || {
         let mut picture = None;
-        let mut surfaces = (Vec::new(), Vec::new());
+        let mut surfaces = (Vec::new(), Vec::new(), Vec::new());
         let prepared = super::turns::prepared(moments);
         for (first, group) in moments.chunks(prepared).enumerate() {
             // The scenes are prepared outside the lock, while another frame may use the GPU.
             let prepare = |&(scene, camera)| {
-                let mut tracer = Tracer::without_bvh(scene, camera, settings);
+                let mut tracer = Tracer::without_bvh(scene, camera, settings, true);
                 let lens = Lens::new(camera, width, height);
                 tracer.find_casters(&lens);
                 let data = SceneData::new(&tracer);
@@ -243,7 +260,7 @@ pub(crate) fn render(
             Some(picture) => lock().read(picture)?,
             None => Traced::default(),
         };
-        (traced.positions, traced.triangles) = surfaces;
+        (traced.positions, traced.triangles, traced.copies) = surfaces;
         Ok(traced)
     };
     trace()
@@ -277,6 +294,13 @@ struct SceneData {
     shells: Vec<[f32; 3]>,
     /// The number of triangles before those of the shadow catchers.
     solid: usize,
+    /// The number of triangles in world space.
+    flat: usize,
+    copies: Vec<Placed>,
+    /// The first triangle and the number of them for each mesh that copies share.
+    blocks: Vec<(u32, u32)>,
+    /// The mesh of each copy in `blocks`.
+    block_of: Vec<u32>,
     sky_texels: Vec<[f32; 4]>,
     sky_size: [u32; 2],
     blurred_offset: u32,
@@ -290,7 +314,7 @@ struct SceneData {
 impl SceneData {
     /// Whether there are shadow catchers.
     fn catches(&self) -> bool {
-        self.solid < self.triangles.len()
+        self.solid < self.flat
     }
 
     fn new(tracer: &Tracer) -> Self {
@@ -425,6 +449,28 @@ impl SceneData {
                 .collect()
         });
 
+        let mut blocks = Vec::new();
+        let mut known = HashMap::new();
+        let (mut copies, mut block_of) = (Vec::new(), Vec::new());
+        for (copy, placed) in world.copies.iter().zip(tracer.placed()) {
+            let block = *known.entry(copy.first).or_insert_with(|| {
+                blocks.push((placed.first, copy.count));
+                blocks.len() as u32 - 1
+            });
+            block_of.push(block);
+            let row = |m: Mat4| [0, 1, 2].map(|i| m.row(i).to_array());
+            let turned = Mat3::from_mat4(copy.matrix).inverse().transpose();
+            copies.push(Placed {
+                rows: row(copy.matrix),
+                normals: row(Mat4::from_mat3(turned)),
+                color: copy.color.to_array(),
+                first: placed.first,
+                start: placed.start,
+                draw: copy.draw,
+                side: copy.matrix.determinant().signum(),
+            });
+        }
+
         let sky = &tracer.sky;
         let (sky_size, mut sky_texels) = sky.panorama().map_or(([0; 2], Vec::new()), |p| {
             let texels = p.2.iter().map(|c| c.extend(0.0).to_array()).collect();
@@ -471,6 +517,10 @@ impl SceneData {
                 .map(Vec3::to_array)
                 .collect(),
             solid: tracer.solid,
+            flat: tracer.flat,
+            copies,
+            blocks,
+            block_of,
             sky_texels,
             sky_size,
             blurred_offset,
@@ -590,7 +640,7 @@ impl Device {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::include_wgsl!("trace.wgsl"));
         // Both take the same buffers, also those that one of them does not read.
-        let entries: Vec<_> = (0..19)
+        let entries: Vec<_> = (0..20)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -602,7 +652,7 @@ impl Device {
                         ty: match binding {
                             1 => wgpu::BufferBindingType::Uniform,
                             _ => wgpu::BufferBindingType::Storage {
-                                read_only: !matches!(binding, 13 | 16..),
+                                read_only: !matches!(binding, 13 | 16..=18),
                             },
                         },
                         has_dynamic_offset: false,
@@ -690,7 +740,7 @@ impl Device {
         let build = wgpu::AccelerationStructureUpdateMode::Build;
         let mut tlas = self.device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: None,
-            max_instances: 3,
+            max_instances: 3 + data.copies.len() as u32,
             flags: fast,
             update_mode: build,
         });
@@ -700,9 +750,11 @@ impl Device {
         let parts = [
             surfaces(0..solid),
             (shells, data.shells.len(), None, 0..data.shells.len() as u32),
-            surfaces(solid..data.indices.len() as u32),
+            surfaces(solid..data.flat as u32 * 3),
         ];
-        let parts: Vec<_> = (parts.into_iter().enumerate())
+        let blocks =
+            (data.blocks.iter()).map(|(first, count)| surfaces(first * 3..(first + count) * 3));
+        let parts: Vec<_> = (parts.into_iter().chain(blocks).enumerate())
             .filter(|(_, (.., range))| !range.is_empty())
             .map(|(i, (vertices, count, indices, range))| {
                 let size = wgpu::BlasTriangleGeometrySizeDescriptor {
@@ -722,8 +774,18 @@ impl Device {
                         descriptors: vec![size.clone()],
                     },
                 );
-                let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-                tlas[i] = Some(wgpu::TlasInstance::new(&blas, identity, 0, 1 << i));
+                if i < 3 {
+                    let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                    tlas[i] = Some(wgpu::TlasInstance::new(&blas, identity, 0, 1 << i));
+                }
+                // The number of a copy starts at 1, and 0 is what is in world space.
+                for (k, copy) in data.copies.iter().enumerate() {
+                    if data.block_of[k] as usize + 3 == i {
+                        let place = std::array::from_fn(|n| copy.rows[n / 4][n % 4]);
+                        let copy = wgpu::TlasInstance::new(&blas, place, k as u32 + 1, 1);
+                        tlas[3 + k] = Some(copy);
+                    }
+                }
                 (blas, size, vertices, indices, range.start)
             })
             .collect();
@@ -851,6 +913,8 @@ impl Device {
         entries.push(photons.as_entire_binding());
         entries.push(lists.as_entire_binding());
         entries.push(blocks.as_entire_binding());
+        let copies = self.buffer(&data.copies, none);
+        entries.push(copies.as_entire_binding());
         let entries: Vec<_> = (entries.into_iter().enumerate())
             .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
@@ -866,6 +930,7 @@ impl Device {
                 || !m.value_maps.is_empty()
         };
         let effects = (tracer.world.draws.iter()).any(|d| special(d.material))
+            || !data.copies.is_empty()
             || !data.casters.is_empty()
             || tracer.fog.is_some()
             || tracer.air.is_some()
@@ -1007,6 +1072,7 @@ impl Device {
                 hits,
                 positions: Vec::new(),
                 triangles: Vec::new(),
+                copies: Vec::new(),
             }
         };
         Ok(super::turns::on_all(decode))
@@ -1068,7 +1134,7 @@ fn uniform_values(
         fog,
         fog_range: [near, far, density],
         reach: tracer.haze.reach,
-        solid: if data.solid < data.triangles.len() {
+        solid: if data.catches() {
             data.solid as u32
         } else {
             NONE

@@ -404,7 +404,7 @@ impl Renderer {
         if let Some(settings) = &self.path_tracing {
             return crate::trace::render(&[(scene, camera)], (width, height), settings, self.gpu);
         }
-        let (mut world, lights) = prepare::build_world(scene);
+        let (mut world, lights) = prepare::build_world(scene, false);
         let shadows: Vec<Option<ShadowMap>> = lights
             .shadow_casters
             .iter()

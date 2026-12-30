@@ -108,7 +108,7 @@ Each one ends with its tests green and a picture to look at.
 | --- | --- | --- | --- |
 | M0 | Reference harness: scene export, Cycles script, block metric | Cycles against itself with other seeds passes G1 | Done: 0.02 % and 0.9 % |
 | M1 | CPU tracer: BVH, diffuse, metal, plastic, coat, sun, lamps, emissive meshes, environment, textures, opacity | Math and closed form tests, G1 on 4 scenes | Done, see below |
-| M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | Works. Equal to the CPU; 0.7 to 3.0 s. Instances are still copied, and nothing is cached between frames |
+| M2 | GPU tracer with ray queries, instancing without copies, scene cache | Equals the CPU within noise, 1080p at 64 samples below 1 s | Works. Equal to the CPU; 0.7 to 3.0 s. Large copies share their triangles, see below. Nothing is cached between frames |
 | M3 | Clean images: low discrepancy samples, adaptive sampling, OIDN, temporal filter | G2 and G3 on the M1 scenes | Done, except adaptive sampling. G3 is met; G2 in time, see below |
 | M4 | Glass (clear, rough, tinted), thin glass, subsurface scattering, sheen, anisotropy, glTF material extensions | G1 on a glass, a skin and a cloth scene | Done, see below. Left out: anisotropy, and `KHR_materials_sheen` in glTF files (set `sheen` in code) |
 | M5 | Lens depth of field, motion blur through the shutter, shadow catcher, particles, fog | Raster features work, G1 on 2 scenes | Done, see below. Fog is that of the rasterizer, without beams of light, which are part of M6 |
@@ -245,8 +245,8 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | Brushed metal (`anisotropy`), thin films (`film`, `Material::bubble`), rainbows (`dispersion`) | G1, and `thin_film.rs` against the sum of all waves | Done, see the scenes brushed, films and rainbow |
 | Maps for eleven numbers of a material (`value_map`), bumps, patterns (`noise`, `Texture::bake`, `Geometry::unwrapped`), the glTF extensions with their textures | `maps_multiply_the_numbers_of_a_material`, `bumps_bend_the_normals`, `baked_patterns_are_at_their_places` | Done |
 | Adaptive sampling (`noise`, `PathTracing::until_clean`) | `clean_blocks_stop_early`, and less time for the same error | Done, opt-in, see below |
-| Instances without copies | The same picture with less memory | Open |
-| Subdivision and displacement | Closed forms | Open |
+| Copies share their triangles on the GPU: `Node::instanced`, and nodes with the same `Arc<Geometry>` | `copies_that_share_triangles_look_the_same`, and `a_forest_fits_into_the_memory`: 200 million triangles, three frames in 1.8 s | Done. The CPU still copies them |
+| `Geometry::subdivide` (Loop), `tessellate` and `displace` | Closed forms in `surface.rs`: the limit surface, volumes, heights and slopes, no holes | Done |
 | Smoke, fire and clouds | G1 | Open |
 
 Adaptive sampling looks at the grain of each block of 8 x 8 pixels after 32 samples and then after

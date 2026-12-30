@@ -225,6 +225,63 @@ fn shiny() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// A wood of copies. They share their triangles on the GPU, and the CPU has them all.
+fn copies() -> (Scene, Camera) {
+    let (mut scene, camera) = everything();
+    let sun = Light::sun(Rgb::WHITE, 2.0, vec3(0.4, 1.0, 0.2)).softness(0.02);
+    scene.add(Node::light(sun));
+    let stripes = checks(true, |x, _| {
+        [if x % 2 == 0 { 255 } else { 90 }, 200, 120, 255]
+    });
+    let bumps = checks(false, |x, y| {
+        [100 + 60 * (x % 2) as u8, 150 - 50 * (y % 2) as u8, 220, 255]
+    });
+    let place = |count: usize, z: f32| {
+        (0..count).map(move |i| {
+            let at = vec3((i % 12) as f32 * 0.3 - 1.7, 0.1, z + (i / 12) as f32 * 0.25);
+            let turn = Quat::from_rotation_y(i as f32) * Quat::from_rotation_x(0.4);
+            Mat4::from_scale_rotation_translation(
+                vec3(0.1, 0.05 + 0.01 * (i % 9) as f32, 0.08),
+                turn,
+                at,
+            )
+        })
+    };
+    let ball = Arc::new(Geometry::sphere(1.0, 40, 20));
+    let looks = [
+        Material::standard(Rgb::WHITE)
+            .map(stripes)
+            .normal_map(bumps)
+            .clearcoat(0.5),
+        Material::brushed(0xd0a060, 0.4),
+        Material::skin(0xe0a080, 3.0),
+        Material::standard(0x4080ff).opacity(0.5),
+    ];
+    for (i, look) in looks.into_iter().enumerate() {
+        let copies = Instances::new(place(24, 1.2 + 0.2 * i as f32))
+            .colors((0..24).map(|i| Rgb::linear(1.0, 0.04 * i as f32, 0.5)));
+        let node = Node::instanced(ball.clone(), look, copies);
+        // The last ones are mirrored.
+        scene.add(node.scaled3(if i == 3 { -1.0 } else { 1.0 }, 1.0, 1.0));
+    }
+    // The same mesh in nodes of its own.
+    for i in 0..3 {
+        let half = Material::metal(0xc0c0c0, 0.3).side(Side::Back);
+        scene.add(
+            Node::mesh(ball.clone(), half)
+                .at(i as f32 - 1.0, 1.6, 0.0)
+                .scaled(0.15),
+        );
+    }
+    let fur = Geometry::sphere(1.0, 24, 12).fur(&Fur::new(800, 0.4, 0.02));
+    scene.add(Node::instanced(
+        fur,
+        Material::hair(0xb07040, 0.3),
+        Instances::new(place(12, 2.3)),
+    ));
+    (scene, camera)
+}
+
 fn culled() -> (Scene, Camera) {
     let mut scene = Scene::new();
     let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
@@ -362,6 +419,51 @@ fn clean_blocks_stop_early() {
     assert!(error(&some) < 0.045, "{}", error(&some));
     assert!(some_time < all_time);
     assert!(apart(&picture(128, 1e-6, false).0, &picture(128, 0.0, false).0) < 1e-6);
+}
+
+#[test]
+fn copies_that_share_triangles_look_the_same() {
+    assert_same("copies", copies(), 0.01);
+}
+
+/// 200 million triangles, which would take 20 GB without sharing.
+#[test]
+fn a_forest_fits_into_the_memory() {
+    let settings = PathTracing::samples(4);
+    let renderer = Renderer::new(320, 180).path_traced(settings);
+    if !renderer.uses_gpu() {
+        return;
+    }
+    let bush = Geometry::sphere(0.4, 100, 50).fur(&Fur {
+        segments: 3,
+        ..Fur::new(1600, 0.2, 0.01)
+    });
+    let count = 200_000_000 / bush.triangle_count();
+    let side = (count as f32).sqrt() as usize;
+    let places = (0..side * side).map(|i| {
+        let (x, z) = ((i % side) as f32, (i / side) as f32);
+        Mat4::from_translation(vec3(x - side as f32 * 0.5, 0.3, -z))
+            * Mat4::from_rotation_y(i as f32)
+    });
+    let mut scene = Scene::new()
+        .environment(Environment::studio())
+        .background(Background::Color(Rgb::hex(0x88aacc)));
+    let leaves = Material::hair(0x408030, 0.4);
+    scene.add(Node::instanced(bush, leaves, Instances::new(places)));
+    let shot = TracedShot::new(renderer, 0..3);
+    let start = std::time::Instant::now();
+    let image = shot.render_linear(1, |i| {
+        let camera = Camera::perspective(40.0).at(i as f32 * 0.05, 3.0, 4.0);
+        (scene.clone(), camera.look_at(vec3(0.0, 0.0, -8.0)))
+    });
+    eprintln!(
+        "{} copies, three frames in {:?}",
+        side * side,
+        start.elapsed()
+    );
+    common::save("forest", &to_pixels(&image));
+    let green = image.rgba.iter().filter(|p| p[1] > p[2]).count();
+    assert!(green > image.rgba.len() / 3, "{green}");
 }
 
 #[test]

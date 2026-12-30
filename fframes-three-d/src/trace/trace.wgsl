@@ -68,6 +68,11 @@ const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128
 struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f,
     // The number of a material that the texture changes, and how.
     value: u32, channel: u32, low: f32, pad: u32 };
+// A mesh that shares its triangles with others: the rows of its matrices to world space for places
+// and for normals, its first triangle, the number of that when all copies are counted, its
+// material, and -1 when it is mirrored.
+struct Placed { rows: array<vec4f, 3>, normals: array<vec4f, 3>, color: vec4f,
+    first: u32, start: u32, draw: u32, side: f32 };
 struct Emitter { triangle: u32, area: f32, probability: f32, cumulative: f32 };
 struct Photon {
     position: vec3f, next: u32,
@@ -112,6 +117,7 @@ struct Light {
 @group(0) @binding(17) var<storage, read_write> photon_lists: array<atomic<u32>>;
 // 1 for each block of 8 x 8 pixels that is clean.
 @group(0) @binding(18) var<storage, read_write> clean: array<u32>;
+@group(0) @binding(19) var<storage, read> copies: array<Placed>;
 
 // Fog, air, particles, shadow catchers, hair, brushed metal, films, rainbows and maps of
 // numbers. Without them the shader is faster.
@@ -615,20 +621,37 @@ fn height_at(index: u32, at: vec2f) -> f32 {
 
 struct Point {
     position: vec3f, material: u32,
-    face: vec3f, uv: vec2f,
+    face: vec3f, copy: u32, uv: vec2f,
     normal: vec3f, color: vec4f,
     // The direction of a hair or of the marks of a brush, and how thick the hair is.
     along: vec3f, width: f32,
 };
-fn point_at(index: u32, w1: f32, w2: f32) -> Point {
-    let t = triangles[index];
-    let a = vertices[t.x]; let b = vertices[t.y]; let c = vertices[t.z];
+fn place(p: vec3f, copy: u32) -> vec3f {
+    let q = vec4f(p, 1.0);
+    return vec3f(dot(copies[copy].rows[0], q), dot(copies[copy].rows[1], q), dot(copies[copy].rows[2], q));
+}
+fn turn(n: vec3f, copy: u32) -> vec3f {
+    let q = vec4f(n, 0.0);
+    return safe_normal(vec3f(dot(copies[copy].normals[0], q), dot(copies[copy].normals[1], q), dot(copies[copy].normals[2], q)));
+}
+fn point_at(hit: Hit) -> Point {
+    let w1 = hit.w1; let w2 = hit.w2;
+    var t = triangles[hit.triangle];
+    var a = vertices[t.x]; var b = vertices[t.y]; var c = vertices[t.z];
+    var side = 1.0; var tint = vec4f(1.0);
+    if EFFECTS && hit.copy != 0u {
+        let i = hit.copy - 1u;
+        a.position = place(a.position, i); b.position = place(b.position, i); c.position = place(c.position, i);
+        a.normal = turn(a.normal, i); b.normal = turn(b.normal, i); c.normal = turn(c.normal, i);
+        side = copies[i].side; tint = copies[i].color; t.w = copies[i].draw;
+    }
     let w0 = 1.0 - w1 - w2;
     var p: Point;
     p.position = a.position * w0 + b.position * w1 + c.position * w2;
-    p.face = normalize(cross(b.position - a.position, c.position - a.position));
+    p.copy = hit.copy;
+    p.face = normalize(cross(b.position - a.position, c.position - a.position)) * side;
     p.uv = vec2f(a.u, a.v) * w0 + vec2f(b.u, b.v) * w1 + vec2f(c.u, c.v) * w2;
-    p.color = a.color * w0 + b.color * w1 + c.color * w2;
+    p.color = (a.color * w0 + b.color * w1 + c.color * w2) * tint;
     p.material = t.w;
     let m = materials[t.w];
     var n = p.face;
@@ -763,7 +786,8 @@ fn surface(m: Material, p: Point, base: vec3f, entering: bool) -> Bsdf {
     return b;
 }
 
-struct Hit { t: f32, triangle: u32, w1: f32, w2: f32 };
+// `copy` is 0 for a triangle in world space, and 1 for the first copy.
+struct Hit { t: f32, triangle: u32, w1: f32, w2: f32, copy: u32 };
 // naga writes invalid Metal code for a ray query that is declared in a loop, so all of them
 // are in functions of their own.
 const SURFACES = 1u; const PARTICLES = 2u; const CATCHERS = 4u;
@@ -772,8 +796,10 @@ fn nearest_in(which: u32, origin: vec3f, direction: vec3f, start: f32, end: f32)
     rayQueryInitialize(&query, scene, RayDesc(0u, which, start, end, origin, direction));
     while rayQueryProceed(&query) {}
     let hit = rayQueryGetCommittedIntersection(&query);
-    if hit.kind == RAY_QUERY_INTERSECTION_NONE { return Hit(end, NONE, 0.0, 0.0); }
-    return Hit(hit.t, hit.primitive_index, hit.barycentrics.x, hit.barycentrics.y);
+    if hit.kind == RAY_QUERY_INTERSECTION_NONE { return Hit(end, NONE, 0.0, 0.0, 0u); }
+    var first = 0u; let copy = hit.instance_custom_data;
+    if EFFECTS && copy != 0u { first = copies[copy - 1u].first; }
+    return Hit(hit.t, first + hit.primitive_index, hit.barycentrics.x, hit.barycentrics.y, copy);
 }
 fn nearest(origin: vec3f, direction: vec3f, start: f32, end: f32) -> Hit {
     return nearest_in(SURFACES, origin, direction, start, end);
@@ -786,11 +812,16 @@ fn is_blocked(origin: vec3f, direction: vec3f, end: f32) -> bool {
 }
 fn beyond(t: f32) -> f32 { return t * 1.000002 + 1e-6; }
 
-fn is_culled(triangle: u32, direction: vec3f) -> bool {
-    let t = triangles[triangle];
-    let side = materials[t.w].side;
+fn is_culled(hit: Hit, direction: vec3f) -> bool {
+    let t = triangles[hit.triangle];
     let a = vertices[t.x].position;
-    let n = cross(vertices[t.y].position - a, vertices[t.z].position - a);
+    var n = cross(vertices[t.y].position - a, vertices[t.z].position - a);
+    var side = materials[t.w].side;
+    if EFFECTS && hit.copy != 0u {
+        // Only the sign matters, which the matrix for normals keeps.
+        n = turn(n, hit.copy - 1u);
+        side = materials[copies[hit.copy - 1u].draw].side;
+    }
     return side != 2u && (dot(n, direction) < 0.0) != (side == 0u);
 }
 /// The shadow catcher that the camera sees on the ray.
@@ -800,17 +831,17 @@ fn find_catcher(origin: vec3f, direction: vec3f, end: f32) -> Hit {
         var hit = nearest_in(CATCHERS, origin, direction, start, end);
         if hit.triangle == NONE { break; }
         hit.triangle += u.solid;
-        if !is_culled(hit.triangle, direction) { return hit; }
+        if !is_culled(hit, direction) { return hit; }
         start = beyond(hit.t);
     }
-    return Hit(end, NONE, 0.0, 0.0);
+    return Hit(end, NONE, 0.0, 0.0, 0u);
 }
 /// The nearest surface that a ray stops at.
 fn find(origin: vec3f, direction: vec3f, end: f32, camera_ray: bool) -> Hit {
     var hit = nearest(origin, direction, 0.0, end);
     if !camera_ray || (u.flags & 8u) == 0u { return hit; }
     for (var i = 0u; i < 256u && hit.triangle != NONE; i++) {
-        if !is_culled(hit.triangle, direction) { break; }
+        if !is_culled(hit, direction) { break; }
         hit = nearest(origin, direction, beyond(hit.t), end);
     }
     return hit;
@@ -827,7 +858,7 @@ fn through_surfaces(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
     for (var i = 0u; i < 256u; i++) {
         let hit = nearest(origin, direction, start, end);
         if hit.triangle == NONE { return light; }
-        let p = point_at(hit.triangle, hit.w1, hit.w2);
+        let p = point_at(hit);
         let m = materials[p.material];
         let bits = m.bits;
         if (bits & CASTS) != 0u && (bits & ADDITIVE) == 0u {
@@ -1199,7 +1230,7 @@ fn direct(p: Point, f: Frame, shadows: bool, with_lamps: bool, env_intensity: f3
         let e = emitters[low];
         let q = random2();
         let radius = sqrt(q.x);
-        let target_point = point_at(e.triangle, radius * (1.0 - q.y), radius * q.y);
+        let target_point = point_at(Hit(0.0, e.triangle, radius * (1.0 - q.y), radius * q.y, 0u));
         let to = target_point.position - p.position;
         let distance = length(to);
         let direction = to / max(distance, 1e-12);
@@ -1272,9 +1303,13 @@ fn background(d: vec3f) -> vec4f {
 }
 
 struct Exit { hit: Hit, left: vec3f };
-fn nearest_of(origin: vec3f, direction: vec3f, end: f32, material: u32) -> Hit {
+fn is_of(hit: Hit, p: Point) -> bool {
+    if hit.copy != p.copy { return false; }
+    return hit.copy != 0u || triangles[hit.triangle].w == p.material;
+}
+fn nearest_of(origin: vec3f, direction: vec3f, end: f32, p: Point) -> Hit {
     var hit = nearest(origin, direction, 0.0, end);
-    for (var i = 0u; i < 64u && hit.triangle != NONE && triangles[hit.triangle].w != material; i++) {
+    for (var i = 0u; i < 64u && hit.triangle != NONE && !is_of(hit, p); i++) {
         hit = nearest(origin, direction, beyond(hit.t), end);
     }
     return hit;
@@ -1288,7 +1323,7 @@ fn quick2() -> vec2f {
 }
 /// Follows light under the surface until it comes out of the same mesh.
 fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
-    let nothing = Exit(Hit(0.0, NONE, 0.0, 0.0), vec3f(0.0));
+    let nothing = Exit(Hit(0.0, NONE, 0.0, 0.0, 0u), vec3f(0.0));
     let a = clamp(b.base, vec3f(0.0), vec3f(1.0));
     let s = 4.20863 * a - sqrt(9.59217 + a * (41.6808 + a * 17.7126)) + 4.09712;
     let albedo = clamp(1.0 - s * s, vec3f(1e-4), vec3f(0.999999));
@@ -1310,7 +1345,7 @@ fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
         let r = quick2();
         let which = select(0u, 1u, r.x >= chances.x) + select(0u, 1u, r.x >= chances.x + chances.y);
         let step = -log(1.0 - r.y) / density[which];
-        let hit = nearest_of(origin, direction, step, p.material);
+        let hit = nearest_of(origin, direction, step, p);
         if hit.triangle != NONE {
             let through = exp(-density * hit.t);
             left *= through / max(dot(chances, through), 1e-20);
@@ -1338,7 +1373,7 @@ var<private> guide_normal: vec3f;
 var<private> shade: vec4f;
 var<private> caught: vec2f;
 fn catch_shadow(hit: Hit, direction: vec3f) {
-    let p = point_at(hit.triangle, hit.w1, hit.w2);
+    let p = point_at(hit);
     var f: Frame;
     f.face = select(p.face, -p.face, dot(p.face, direction) > 0.0);
     is_paper = true;
@@ -1386,7 +1421,7 @@ fn photon(index: u32) {
     }
     let q = random2();
     let radius = sqrt(q.x);
-    var p = point_at(casters[low].triangle, radius * (1.0 - q.y), radius * q.y);
+    var p = point_at(Hit(0.0, casters[low].triangle, radius * (1.0 - q.y), radius * q.y, 0u));
     let lamp = view_lamp(light, p.position);
     let axes = basis(lamp.direction);
     let d = cone(random2(), lamp.height);
@@ -1428,7 +1463,7 @@ fn photon(index: u32) {
         for (var passed = 0u; passed <= 64u; passed++) {
             let hit = nearest(origin, direction, 0.0, 1e30);
             if hit.triangle == NONE { return; }
-            p = point_at(hit.triangle, hit.w1, hit.w2);
+            p = point_at(hit);
             flux *= exp(-inside * hit.t) * air_clearness(origin, direction, hit.t);
             let next = material_at(p);
             let base = base_color(p);
@@ -1511,7 +1546,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         if fresh { fresh = false; rng_dimension = (bounce + 1u) << 16u; }
         let camera_ray = bounce == 0u;
         let hit = find(origin, direction, end, camera_ray);
-        var catcher = Hit(hit.t, NONE, 0.0, 0.0);
+        var catcher = Hit(hit.t, NONE, 0.0, 0.0, 0u);
         if EFFECTS && camera_ray && catch_opacity < 0.0 && u.solid != NONE {
             catcher = find_catcher(origin, direction, hit.t);
         }
@@ -1566,7 +1601,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         if EFFECTS && catcher.triangle != NONE {
             before = vec4f(light, coverage);
             catch_shadow(catcher, direction);
-            let p = point_at(catcher.triangle, catcher.w1, catcher.w2);
+            let p = point_at(catcher);
             catch_opacity = clamp(materials[p.material].color.w, 0.0, 1.0);
             origin = offset_point(p.position, p.face, direction);
             end -= catcher.t;
@@ -1591,7 +1626,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             }
             break;
         }
-        var p = point_at(hit.triangle, hit.w1, hit.w2);
+        var p = point_at(hit);
         let m = material_at(p);
         let base = base_color(p);
         let entering = dot(p.face, direction) < 0.0;
@@ -1684,7 +1719,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
                 let exit = walk(p, f.n, f.face, view, f.bsdf);
                 if exit.hit.triangle == NONE { break; }
                 throughput *= exit.left * (below.x / below.y);
-                p = point_at(exit.hit.triangle, exit.hit.w1, exit.hit.w2);
+                p = point_at(exit.hit);
                 f.face = select(-p.face, p.face, entering);
                 f.n = f.face;
                 toward = f.face;
@@ -1832,6 +1867,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         if EFFECTS && u.solid != NONE {
             let catcher = find_catcher(eye, direction, hit.t);
             if catcher.triangle != NONE { hit = catcher; }
+        }
+        if EFFECTS && hit.copy != 0u {
+            let copy = copies[hit.copy - 1u];
+            hit.triangle = min(copy.start + hit.triangle - copy.first, 0x3ffffffeu);
         }
         output[at + 3u] = vec4f(bitcast<f32>(hit.triangle & 0x3fffffffu), hit.w1, hit.w2,
             select(hit.t, -1.0, hit.triangle == NONE));

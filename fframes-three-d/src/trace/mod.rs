@@ -164,6 +164,8 @@ pub(crate) struct Traced {
     /// The triangles of the scene in world space, to follow the surfaces to other frames.
     pub positions: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
+    /// The copies that share triangles. Their triangles are not in world space.
+    pub copies: Vec<film::Placed>,
 }
 
 /// What the denoiser needs to know about the surface that a path shows.
@@ -236,7 +238,7 @@ fn trace(
     let stop = fframes_media::quality::stop_signal();
     let stopped = || stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed));
     turns::apart(|| {
-        let _turn = turns::take(moments);
+        let _turn = turns::take(moments, gpu);
         // The GPU needs them while it is locked.
         turns::on_all(bsdf::prepare_tables);
         trace_now(moments, size, settings, gpu, &stopped)
@@ -301,6 +303,7 @@ impl Traced {
             self.hits = other.hits;
             self.positions = other.positions;
             self.triangles = other.triangles;
+            self.copies = other.copies;
         }
     }
 
@@ -333,11 +336,11 @@ fn on_cpu(
     samples: Range<u32>,
     moments: usize,
 ) -> Traced {
-    let mut tracer = Tracer::without_bvh(scene, camera, settings);
+    let mut tracer = Tracer::without_bvh(scene, camera, settings, false);
     tracer.build_bvh();
     let lens = Lens::new(camera, width, height);
     tracer.find_casters(&lens);
-    let limit = noise_limit(settings, moments, tracer.solid < tracer.world.tris.len());
+    let limit = noise_limit(settings, moments, tracer.solid < tracer.flat);
     let trace = |i: usize, samples: Range<u32>, photons: Option<&Photons>| {
         let mut sums = [Vec4::ZERO; 5];
         let position = Vec2::new((i % width) as f32, (i / width) as f32);
@@ -413,10 +416,10 @@ fn on_cpu(
         })
     };
     let hits = (0..width * height).into_par_iter().map(surface).collect();
-    let catches = tracer.solid < tracer.world.tris.len();
+    let catches = tracer.solid < tracer.flat;
     let shadow = |k: usize| if catches { plane(k) } else { Vec::new() };
     let (shade, caught) = (shadow(3), shadow(4));
-    let (positions, triangles) = tracer.into_triangles();
+    let (positions, triangles, copies) = tracer.into_triangles();
     Traced {
         light: plane(0),
         shade,
@@ -426,6 +429,7 @@ fn on_cpu(
         hits,
         positions,
         triangles,
+        copies,
     }
 }
 
@@ -546,6 +550,8 @@ struct Tracer<'s> {
     /// The triangles of the shadow catchers come after the first `solid` ones.
     world: World<'s>,
     solid: usize,
+    /// The number of triangles in world space. After them come those that copies share.
+    flat: usize,
     lights: Lights,
     bvh: Bvh,
     catchers: Bvh,
@@ -606,9 +612,15 @@ impl Point {
 }
 
 impl<'s> Tracer<'s> {
-    /// Everything except the structure that the CPU needs to find triangles.
-    fn without_bvh(scene: &'s Scene, camera: &Camera, settings: &'s PathTracing) -> Self {
-        let (mut world, lights) = prepare::build_world(scene);
+    /// Everything except the structure that the CPU needs to find triangles. With `share`, the
+    /// copies of large meshes share their triangles, which only the GPU can trace.
+    fn without_bvh(
+        scene: &'s Scene,
+        camera: &Camera,
+        settings: &'s PathTracing,
+        share: bool,
+    ) -> Self {
+        let (mut world, lights) = prepare::build_world(scene, share);
         let World { tris, draws, .. } = &mut world;
         let catches =
             |t: &WorldTri| draws[t.draw as usize].material.shading == Shading::ShadowCatcher;
@@ -639,14 +651,19 @@ impl<'s> Tracer<'s> {
                 power.push(strength);
             }
         }
+        let around = Medium::around(&world, camera.position);
+        let flat = world.tris.len();
+        let shared = std::mem::take(&mut world.shared);
+        world.tris.extend(shared);
         Self {
+            flat,
             bvh: Bvh::new(&[]),
             catchers: Bvh::new(&[]),
             haze: Haze::new(std::mem::take(&mut world.sprites)),
             fog: scene.fog,
             air: scene.air.filter(|air| air.density > 0.0),
             casters: None,
-            around: Medium::around(&world, camera.position),
+            around,
             eye: camera.position,
             solid,
             emitter_choice: Distribution::new(power),
@@ -660,10 +677,25 @@ impl<'s> Tracer<'s> {
         }
     }
 
-    /// The corners of the triangles in world space.
-    fn into_triangles(self) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    /// The corners of the triangles, and the copies that share some of them.
+    fn into_triangles(self) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<film::Placed>) {
         let triangles = self.world.tris.iter().map(|t| t.v).collect();
-        (self.world.streams.pos, triangles)
+        let copies = self.placed().collect();
+        (self.world.streams.pos, triangles, copies)
+    }
+
+    /// Where each copy is. The triangles of all copies are counted on from those in world space.
+    fn placed(&self) -> impl Iterator<Item = film::Placed> {
+        let mut start = self.flat as u64;
+        self.world.copies.iter().map(move |copy| {
+            let placed = film::Placed {
+                matrix: copy.matrix,
+                start: start.min(u64::from(film::Hit::LOST.triangle)) as u32,
+                first: self.flat as u32 + copy.first,
+            };
+            start += u64::from(copy.count);
+            placed
+        })
     }
 
     fn build_bvh(&mut self) {

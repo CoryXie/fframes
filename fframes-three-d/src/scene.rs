@@ -76,6 +76,10 @@ impl Mesh {
 /// let fence = Node::instanced(Geometry::cuboid(0.1, 1.0, 0.1), Material::standard(0x806040), posts);
 /// ```
 ///
+/// With path tracing on the GPU, the copies of a large mesh share its memory: a wood of 10 000
+/// trees takes hardly more than one tree. So do nodes with the same `Arc<Geometry>`. Copies that
+/// shine or let light through need memory each.
+///
 /// The copies are rigid. A skinned or morphed mesh ignores them.
 #[derive(Debug, Clone, Default)]
 pub struct Instances {

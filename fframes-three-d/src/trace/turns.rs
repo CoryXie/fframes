@@ -1,38 +1,50 @@
 //! How several frames share the computer. Exports render many frames at the same time.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::{Camera, Object, Scene};
 
 /// A scene with more triangles than this takes hundreds of megabytes while it is prepared.
 const LARGE: usize = 400_000;
 
-fn triangles(scene: &Scene) -> usize {
-    let count = |object: &Object| match object {
+/// The triangles that have to be in the memory. On the GPU, copies share theirs.
+fn triangles(scene: &Scene, gpu: bool) -> usize {
+    let mut seen = HashSet::new();
+    let mut count = |object: &Object| match object {
         Object::Mesh(mesh) => {
             let copies = mesh.instances.as_ref().map_or(1, |i| i.transforms.len());
-            mesh.geometry.indices.len() / 3 * copies
+            let triangles = mesh.geometry.triangle_count();
+            if !gpu {
+                triangles * copies
+            } else if seen.insert(Arc::as_ptr(&mesh.geometry)) {
+                triangles + copies
+            } else {
+                copies
+            }
         }
         _ => 0,
     };
     scene.nodes().map(|(_, node)| count(&node.object)).sum()
 }
 
-fn is_large(moments: &[(&Scene, &Camera)]) -> bool {
-    moments.first().is_some_and(|(s, _)| triangles(s) > LARGE)
+fn is_large(moments: &[(&Scene, &Camera)], gpu: bool) -> bool {
+    moments
+        .first()
+        .is_some_and(|(s, _)| triangles(s, gpu) > LARGE)
 }
 
 /// Large scenes are traced one after the other, so that they fit into the memory. They would
 /// wait for the GPU anyway.
-pub(crate) fn take(moments: &[(&Scene, &Camera)]) -> Option<MutexGuard<'static, ()>> {
+pub(crate) fn take(moments: &[(&Scene, &Camera)], gpu: bool) -> Option<MutexGuard<'static, ()>> {
     static TURN: Mutex<()> = Mutex::new(());
-    is_large(moments).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner))
+    is_large(moments, gpu).then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// How many moments of a frame are prepared at the same time.
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) fn prepared(moments: &[(&Scene, &Camera)]) -> usize {
-    if is_large(moments) { 1 } else { 4 }
+    if is_large(moments, true) { 1 } else { 4 }
 }
 
 // Frames hold locks: that of the GPU, that of the denoiser, and their place in a shot. A thread of

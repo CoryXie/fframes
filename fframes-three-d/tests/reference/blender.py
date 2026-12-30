@@ -181,6 +181,73 @@ wire(start.outputs[0], both.inputs[0])
 wire(both.outputs[0], finish.inputs[0])
 bed.modifiers.new("scatter", "NODES").node_group = group
 
+# A brush of hair curves, and particle hair on a ball that turns.
+
+
+def hair_look(name, kind, **values):
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.remove(tree.nodes["Principled BSDF"])
+    node = tree.nodes.new("ShaderNodeBsdfHairPrincipled")
+    node.model, node.parametrization = "CHIANG", kind
+    for key, value in {**values, "Roughness": 0.35, "Radial_Roughness": 0.35}.items():
+        node.inputs[key.replace("_", " ")].default_value = value
+    tree.links.new(node.outputs[0], tree.nodes["Material Output"].inputs["Surface"])
+    return material
+
+
+rng = np.random.default_rng(3)
+brush = bpy.data.hair_curves.new("brush")
+brush.add_curves([5] * 500)
+roots = np.concatenate([rng.normal(0, 0.09, (500, 2)), np.zeros((500, 1))], axis=1)
+part = np.linspace(0, 1, 5)[None, :, None]
+points = roots[:, None] * (1 + part) + np.array([0, 0, 0.45]) * part
+brush.position_data.foreach_set("vector", points.astype(np.float32).reshape(-1))
+brush.points.foreach_set("radius", np.tile(0.006 * (1 - 0.7 * part[0, :, 0]), 500).astype(np.float32))
+brush.materials.append(hair_look("straw", "COLOR", Color=(0.6, 0.4, 0.12, 1)))
+tuft = bpy.data.objects.new("brush", brush)
+tuft.location = (-1.1, -1.2, 0)
+scene.collection.objects.link(tuft)
+bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12, radius=0.2, location=(1.15, -1.3, 0.4))
+burr = wear(look("skin", Base_Color=(0.5, 0.3, 0.2, 1)))
+burr.data.materials.append(hair_look("brown", "MELANIN", Melanin=0.55, Melanin_Redness=0.8))
+bpy.ops.object.shade_smooth()
+burr.modifiers.new("fur", "PARTICLE_SYSTEM")
+fur = burr.particle_systems[0].settings
+fur.type, fur.count, fur.hair_length, fur.material, fur.render_step = "HAIR", 500, 0.12, 2, 2
+fur.root_radius, fur.tip_radius, fur.radius_scale, fur.use_close_tip = 1, 0.3, 0.01, False
+key(burr, "rotation_euler", (1, (0, 0, 0)), (9, (0.5, 0.8, 0)))
+scene.cycles_curves.shape, scene.cycles_curves.subdivisions = "THICK", 3
+
+# A drop with other vertices in each frame, which knows its speed. It is behind the camera.
+bpy.ops.mesh.primitive_plane_add(size=1, location=(0, -9, 0))
+drop = context.object
+drop.name = "drop"
+group = bpy.data.node_groups.new("drop", "GeometryNodeTree")
+group.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+group.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+clock, more, up = (group.nodes.new(f"ShaderNodeMath" if i else "GeometryNodeInputSceneTime") for i in range(3))
+more.operation, more.inputs[1].default_value = "ADD", 6
+up.operation, up.inputs[1].default_value = "MULTIPLY", 0.1
+ball_node, move, tell = (group.nodes.new(f"GeometryNode{n}") for n in ("MeshUVSphere", "Transform", "StoreNamedAttribute"))
+shift = group.nodes.new("ShaderNodeCombineXYZ")
+tell.data_type, tell.domain = "FLOAT_VECTOR", "POINT"
+tell.inputs["Name"].default_value = "velocity"
+next(i for i in tell.inputs if i.name == "Value" and i.enabled).default_value = (0, 0, 0.1 * 24)
+wire = group.links.new
+ball_node.inputs["Rings"].default_value = 6
+wire(clock.outputs["Frame"], more.inputs[0])
+wire(clock.outputs["Frame"], up.inputs[0])
+wire(more.outputs[0], ball_node.inputs["Segments"])
+wire(up.outputs[0], shift.inputs["Z"])
+wire(ball_node.outputs["Mesh"], move.inputs["Geometry"])
+wire(shift.outputs[0], move.inputs["Translation"])
+wire(move.outputs[0], tell.inputs["Geometry"])
+wire(tell.outputs[0], group.nodes.new("NodeGroupOutput").inputs[0])
+drop.modifiers.new("drop", "NODES").node_group = group
+drop.data.materials.append(look("water", Transmission_Weight=1, IOR=1.33))
+
 # A hot cloud from a file.
 import openvdb
 

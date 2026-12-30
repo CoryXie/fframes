@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use glam::{Mat4, Vec2, Vec3};
 use gltf::json::Value;
 
+use crate::Strand;
 use crate::smoke::Grid;
 use crate::{
     Background, Camera, Environment, EnvironmentMap, Focus, Geometry, Instances, Light, Material,
@@ -39,7 +40,7 @@ impl std::fmt::Display for BlenderError {
 impl std::error::Error for BlenderError {}
 
 /// A shot from Blender with everything that moves in it: models, skeletons, rigid bodies, cloth,
-/// liquids, smoke, scattered copies, lights, the camera and the world.
+/// liquids, hair, smoke, scattered copies, lights, the camera and the world.
 ///
 /// `blender -b shot.blend -P blender/export.py -- shot/` writes the folder.
 ///
@@ -70,6 +71,7 @@ pub struct BlenderShot {
     meshes: Vec<Moving>,
     smokes: Vec<Plume>,
     copies: Vec<Copies>,
+    furs: Vec<Hairs>,
     /// Nodes that are not there in some frames.
     hidden: Vec<(NodeId, Vec<bool>)>,
     notes: Vec<String>,
@@ -106,8 +108,17 @@ struct LampFrame {
     blend: f32,
 }
 
+/// The part of a mesh with one material.
+#[derive(Debug)]
+struct Part {
+    material: usize,
+    geometry: Arc<Geometry>,
+    /// How far each vertex goes in a frame, empty when it is not known.
+    speed: Vec<Vec3>,
+}
+
 /// The geometry of a mesh for each of its materials.
-type List = Vec<(usize, Arc<Geometry>)>;
+type List = Vec<Part>;
 type Parts = Arc<List>;
 
 /// A mesh with other vertices in each frame.
@@ -125,6 +136,30 @@ struct MeshFrame {
     shape: usize,
     /// The material, the number of vertices and the number of indices of each part.
     parts: Vec<(usize, usize, usize)>,
+    /// The way of each vertex in a frame is in the file too.
+    speed: bool,
+}
+
+/// Hair with other points in each frame.
+#[derive(Debug)]
+struct Hairs {
+    file: Blob,
+    frames: Vec<Option<HairFrame>>,
+    material: Material,
+    /// How much each hair differs in brightness.
+    vary: f32,
+    /// The hairs of the last frame that was read.
+    recent: Mutex<Option<(usize, Arc<Vec<Strand>>)>>,
+}
+
+#[derive(Debug)]
+struct HairFrame {
+    at: u64,
+    /// The frame that has the number of points and the radii of the hairs.
+    shape: usize,
+    is_first: bool,
+    hairs: usize,
+    points: usize,
 }
 
 #[derive(Debug)]
@@ -344,6 +379,13 @@ impl BlenderShot {
             copies: (list(&data, "copies")?.iter())
                 .map(|v| copies(v, folder, count, &looks))
                 .collect::<Result<_, _>>()?,
+            furs: (data
+                .get("hair")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten())
+            .map(|v| hairs(v, folder, count))
+            .collect::<Result<_, _>>()?,
             hidden,
             notes: (list(&data, "notes")?.iter())
                 .filter_map(|v| v.as_str().map(str::to_owned))
@@ -403,20 +445,45 @@ impl BlenderShot {
             }
         }
         for (k, mesh) in self.meshes.iter().enumerate() {
-            let parts = self.parts(k, index).map(|now| {
-                let later = (part > 0.0).then(|| self.parts(k, next)).flatten();
-                (now, later.filter(|_| mesh.same_shape(index, next)))
-            });
-            let Some((now, later)) = parts else {
+            let Some(now) = self.parts(k, index) else {
                 continue;
             };
-            for (i, (material, geometry)) in now.iter().enumerate() {
-                let geometry = match &later {
-                    Some(later) => Arc::new(between(geometry, &later[i].1, part)),
-                    None => geometry.clone(),
-                };
-                scene.add(Node::mesh(geometry, mesh.materials[*material].clone()));
+            let later = (part > 0.0).then(|| self.parts(k, next)).flatten();
+            if let Some(later) = later.as_ref().filter(|_| mesh.same_shape(index, next)) {
+                for (now, later) in now.iter().zip(later.iter()) {
+                    let geometry = between(&now.geometry, &later.geometry, part);
+                    scene.add(Node::mesh(geometry, mesh.materials[now.material].clone()));
+                }
+                continue;
             }
+            // A liquid has other vertices in each frame, but they know their way.
+            let (list, way) = match later {
+                Some(later) if part > 0.5 => (later, part - 1.0),
+                _ => (now, part),
+            };
+            for now in list.iter() {
+                let geometry = if way == 0.0 || now.speed.is_empty() {
+                    now.geometry.clone()
+                } else {
+                    Arc::new(moved(&now.geometry, &now.speed, way))
+                };
+                scene.add(Node::mesh(geometry, mesh.materials[now.material].clone()));
+            }
+        }
+        for fur in &self.furs {
+            let Some(now) = told(fur.at(index)).flatten() else {
+                continue;
+            };
+            let later = (part > 0.0).then(|| told(fur.at(next)).flatten()).flatten();
+            let same = |later: &Arc<Vec<Strand>>| {
+                later.len() == now.len()
+                    && (now.iter().zip(later.iter())).all(|(a, b)| a.points.len() == b.points.len())
+            };
+            let hairs = match later.filter(same) {
+                Some(later) => fur.mesh(&strands_between(&now, &later, part)),
+                None => fur.mesh(&now),
+            };
+            scene.add(Node::mesh(hairs, fur.material.clone()));
         }
         for smoke in self
             .smokes
@@ -726,6 +793,7 @@ fn moving(
             if flag(f, "new") {
                 shape = Some(i);
             }
+            let speed = flag(f, "speed");
             for part in list(f, "parts")? {
                 let number = |k: usize| part.get(k).and_then(Value::as_u64).map(|n| n as usize);
                 let (Some(material), Some(vertices), Some(indices)) =
@@ -736,7 +804,7 @@ fn moving(
                 if material >= materials.len() || vertices.max(indices) > 1 << 30 {
                     return Err(missing("parts"));
                 }
-                bytes += vertices * 24;
+                bytes += vertices * if speed { 36 } else { 24 };
                 if flag(f, "new") {
                     bytes += vertices * 8 + indices * 4;
                 }
@@ -750,7 +818,12 @@ fn moving(
                     file.path.display()
                 )));
             }
-            Ok(MeshFrame { at, shape, parts })
+            Ok(MeshFrame {
+                at,
+                shape,
+                parts,
+                speed,
+            })
         })?;
         frames.push(frame);
     }
@@ -778,37 +851,43 @@ impl Moving {
         let mut found = Vec::new();
         for &(material, vertices, indices) in &now.parts {
             let numbers = self.file.floats(at, vertices * 6)?;
-            let vectors = |n: &[f32]| {
-                n.as_chunks::<3>()
-                    .0
-                    .iter()
+            let vectors = |n: &[f32]| -> Vec<Vec3> {
+                (n.as_chunks::<3>().0.iter())
                     .map(|p| Vec3::from_array(*p))
                     .collect()
             };
             let (places, normals) = numbers.split_at(vertices * 3);
-            from += vertices as u64 * 24;
-            let uvs = self.file.floats(from, vertices * 2)?;
-            from += vertices as u64 * 8;
-            let bytes = self.file.read(from, indices * 4)?;
-            from += indices as u64 * 4;
-            at = if frame == now.shape {
-                from
+            let (row, shape) = (
+                vertices as u64 * 12,
+                vertices as u64 * 8 + indices as u64 * 4,
+            );
+            let uvs = self.file.floats(from + row * 2, vertices * 2)?;
+            let bytes = self
+                .file
+                .read(from + row * 2 + vertices as u64 * 8, indices * 4)?;
+            at += row * 2 + if frame == now.shape { shape } else { 0 };
+            let speed = if now.speed {
+                at += row;
+                vectors(&self.file.floats(at - row, vertices * 3)?)
             } else {
-                at + vertices as u64 * 24
+                Vec::new()
             };
+            from += row * if first.speed { 3 } else { 2 } + shape;
             let geometry = Geometry::new(
                 vectors(places),
                 vectors(normals),
-                uvs.as_chunks::<2>()
-                    .0
-                    .iter()
+                (uvs.as_chunks::<2>().0.iter())
                     .map(|p| Vec2::from_array(*p))
                     .collect(),
                 (bytes.as_chunks::<4>().0.iter())
                     .map(|b| u32::from_le_bytes(*b))
                     .collect(),
             );
-            found.push((material, Arc::new(geometry)));
+            found.push(Part {
+                material,
+                geometry: Arc::new(geometry),
+                speed,
+            });
         }
         Ok(Some(found))
     }
@@ -823,6 +902,136 @@ fn between(a: &Geometry, b: &Geometry, t: f32) -> Geometry {
         a.uvs.clone(),
         a.indices.clone(),
     )
+}
+
+/// A mesh a part of a frame later or earlier.
+fn moved(a: &Geometry, speed: &[Vec3], t: f32) -> Geometry {
+    let places = a.positions.iter().zip(speed).map(|(p, v)| *p + *v * t);
+    Geometry::new(
+        places.collect(),
+        a.normals.clone(),
+        a.uvs.clone(),
+        a.indices.clone(),
+    )
+}
+
+fn strands_between(a: &[Strand], b: &[Strand], t: f32) -> Vec<Strand> {
+    let mix = |(a, b): (&Strand, &Strand)| Strand {
+        points: a
+            .points
+            .iter()
+            .zip(&b.points)
+            .map(|(a, b)| a.lerp(*b, t))
+            .collect(),
+        ..*a
+    };
+    a.iter().zip(b).map(mix).collect()
+}
+
+fn hairs(v: &Value, folder: &Path, count: usize) -> Result<Hairs, BlenderError> {
+    let file = Blob::open(folder, text(v, "file")?)?;
+    let mut shape = None;
+    let mut frames = Vec::new();
+    for (i, frame) in each(v, "frames", count)?.iter().enumerate() {
+        frames.push(some(frame, |f| {
+            let is_first = flag(f, "new");
+            if is_first {
+                shape = Some(i);
+            }
+            let (hairs, points) = (whole(f, "hairs")?, whole(f, "points")?);
+            let at = whole(f, "at")? as u64;
+            // A still frame points to the place of an earlier one, which may have the shape too.
+            let bytes =
+                hairs.min(1 << 30) * if is_first { 12 } else { 0 } + points.min(1 << 32) * 12;
+            if !file.has(at, bytes) {
+                return Err(BlenderError::Format(format!(
+                    "{} is too short",
+                    file.path.display()
+                )));
+            }
+            Ok(HairFrame {
+                at,
+                shape: shape.ok_or_else(|| missing("new"))?,
+                is_first,
+                hairs,
+                points,
+            })
+        })?);
+    }
+    // Frames that stand still have the place of the frame that was written.
+    for i in 1..frames.len() {
+        let (before, after) = frames.split_at_mut(i);
+        if let (Some(Some(a)), Some(b)) = (before.last(), &mut after[0])
+            && a.at == b.at
+        {
+            b.is_first = a.is_first;
+        }
+    }
+    Ok(Hairs {
+        file,
+        frames,
+        material: Material::hair(Rgb(vector(v, "color")?), number(v, "roughness")?),
+        vary: number_or(v, "vary", 0.0),
+        recent: Mutex::default(),
+    })
+}
+
+impl Hairs {
+    fn at(&self, frame: usize) -> Result<Option<Arc<Vec<Strand>>>, BlenderError> {
+        let Some(now) = &self.frames[frame] else {
+            return Ok(None);
+        };
+        let lock = || self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, hairs)) = &*lock()
+            && self.frames[*at].as_ref().is_some_and(|f| f.at == now.at)
+        {
+            return Ok(Some(hairs.clone()));
+        }
+        let Some(first) = &self.frames[now.shape] else {
+            return Ok(None);
+        };
+        let shape = self.file.read(first.at, now.hairs * 12)?;
+        let (counts, radii) = shape.split_at(now.hairs * 4);
+        let head = if now.is_first {
+            now.hairs as u64 * 12
+        } else {
+            0
+        };
+        let points = self.file.floats(now.at + head, now.points * 3)?;
+        let mut points = points
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| Vec3::from_array(*p));
+        let hairs = (counts.as_chunks::<4>().0.iter())
+            .zip(radii.as_chunks::<8>().0)
+            .map(|(n, r)| {
+                let radius = |k: usize| f32::from_le_bytes([r[k], r[k + 1], r[k + 2], r[k + 3]]);
+                Strand {
+                    points: points
+                        .by_ref()
+                        .take(u32::from_le_bytes(*n) as usize)
+                        .collect(),
+                    root: radius(0),
+                    tip: radius(4),
+                }
+            })
+            .collect();
+        let hairs = Arc::new(hairs);
+        *lock() = Some((frame, Arc::clone(&hairs)));
+        Ok(Some(hairs))
+    }
+
+    fn mesh(&self, hairs: &[Strand]) -> Geometry {
+        if self.vary <= 0.0 {
+            return Geometry::strands(hairs);
+        }
+        let colors = (0..hairs.len() as u32).map(|i| {
+            let random = (crate::trace::hash(i ^ 0x51ed_270b) >> 8) as f32 / 16_777_216.0;
+            [Vec3::splat(1.0 + self.vary * (2.0 * random - 1.0)); 2]
+        });
+        Geometry::strands_with(hairs, colors)
+    }
 }
 
 fn plume(v: &Value, folder: &Path, count: usize) -> Result<Plume, BlenderError> {
@@ -916,7 +1125,7 @@ fn copies(
     };
     let frames = (each(v, "count", count)?.iter().map(frame)).collect::<Result<_, _>>()?;
     let parts = (mesh.read(0)?.unwrap_or_default().into_iter())
-        .map(|(material, geometry)| (mesh.materials[material].clone(), geometry))
+        .map(|part| (mesh.materials[part.material].clone(), part.geometry))
         .collect();
     Ok(Copies {
         parts,

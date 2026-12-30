@@ -118,7 +118,7 @@ def reaches_image(socket, depth=0):
 def material_values(material):
     node = surface_node(material)
     if node is None or node.type != "BSDF_PRINCIPLED":
-        if node is not None:
+        if node is not None and node.type != "BSDF_HAIR_PRINCIPLED":
             note(f"material {material.name}: only the Principled BSDF looks the same, not {node.type}")
         return None
     values = {}
@@ -179,8 +179,9 @@ class MeshFile:
         self.first = None
         self.moves = False
 
-    def add(self, mesh, matrix, slots):
-        """`matrix` goes from the mesh to the world of fframes."""
+    def add(self, mesh, matrix, slots, speed=None):
+        """`matrix` goes from the mesh to the world of fframes. `speed` is how far each vertex of a
+        liquid goes in a frame, in the space of the mesh."""
         mesh.calc_loop_triangles()
         count, loops = len(mesh.loop_triangles), len(mesh.loops)
         shape = (len(mesh.vertices), loops, count)
@@ -194,6 +195,8 @@ class MeshFile:
         mesh.loop_triangles.foreach_get("loops", corners)
         surfaces = np.zeros(count, np.int32)
         mesh.loop_triangles.foreach_get("material_index", surfaces)
+        # glTF moves the object as a whole, so only a change of the mesh itself counts.
+        own = places.reshape(-1, 3)
         m = np.array(matrix, dtype=np.float64)
         places = places.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
         turn = np.linalg.inv(m[:3, :3])
@@ -204,14 +207,16 @@ class MeshFile:
             corners = corners.reshape(-1, 3)[:, ::-1].reshape(-1)
         same = self.shape is not None and self.shape[0] == shape and np.array_equal(self.shape[1], corners)
         if self.first is None:
-            self.first = places
-        elif not same or not np.allclose(self.first, places, atol=1e-5):
+            self.first = own
+        elif not same or not np.allclose(self.first, own, atol=1e-5):
             self.moves = True
         if not same:
             self.pick(mesh, corner_vertex, corners, surfaces, slots)
             self.flat = self.flat_triangles(mesh)
             self.shape = (shape, corners.copy())
-        entry = {"at": self.out.tell(), "new": not same, "parts": []}
+        entry = {"at": self.out.tell(), "new": not same, "speed": speed is not None, "parts": []}
+        if speed is not None:
+            speed = speed @ m[:3, :3].T
         # Flat faces have the normal of each of their triangles.
         a, b, c = (places[corner_vertex[corners[k::3]]] for k in range(3))
         faces = np.cross(b - a, c - a)
@@ -224,6 +229,8 @@ class MeshFile:
             if not same:
                 self.out.write(uvs.astype("<f4").tobytes())
                 self.out.write(indices.astype("<u4").tobytes())
+            if speed is not None:
+                self.out.write(speed[corner_vertex[corners[chosen]]].astype("<f4").tobytes())
         self.frames.append(entry)
 
     def flat_triangles(self, mesh):
@@ -274,6 +281,41 @@ class MeshFile:
 
     def entry(self):
         return {"name": self.name, "file": self.file, "materials": self.materials, "frames": self.frames}
+
+
+def liquid_speed(thing, mesh):
+    """How far each vertex of a liquid goes in a frame, for motion blur."""
+    named = mesh.attributes.get("velocity")
+    if named and named.domain == "POINT" and named.data_type == "FLOAT_VECTOR":
+        speed = np.empty(len(mesh.vertices) * 3, np.float32)
+        named.data.foreach_get("vector", speed)
+        if np.any(speed):
+            return speed.reshape(-1, 3) / (scene.render.fps / scene.render.fps_base)
+    if not is_liquid(thing):
+        return None
+    settings = next(m for m in thing.modifiers if m.type == "FLUID").domain_settings
+    size = np.array(settings.domain_resolution)
+    grid = np.array(settings.velocity_grid, np.float32)
+    if grid.size == 0 or grid.size != np.prod(size) * 3:
+        return None
+    grid = grid.reshape(size[2], size[1], size[0], 3)
+    # `bound_box` is that of the liquid now, and the grid fills the whole domain.
+    corners = np.array([v.co for v in thing.original.data.vertices])
+    low, high = corners.min(axis=0), corners.max(axis=0)
+    places = np.empty(len(mesh.vertices) * 3, np.float32)
+    mesh.vertices.foreach_get("co", places)
+    at = np.clip((places.reshape(-1, 3) - low) / (high - low) * size - 0.5, 0, size - 1)
+    first = np.minimum(at.astype(int), np.maximum(size - 2, 0))
+    part = at - first
+    speed = np.zeros((len(at), 3), np.float32)
+    for i in range(8):
+        step = np.array([i & 1, i >> 1 & 1, i >> 2])
+        x, y, z = np.minimum(first + step, size - 1).T
+        weight = np.prod(np.where(step, part, 1 - part), axis=1)
+        speed += grid[z, y, x] * weight[:, None]
+    # The simulation counts in cells and in steps of a tenth of 25 frames per second.
+    rate = scene.render.fps / scene.render.fps_base
+    return speed * ((high - low) / size) * (0.1 * 25 / rate * settings.time_scale)
 
 
 def slots_of(thing):
@@ -532,6 +574,130 @@ class Baker:
             bend.uv_map = self.LAYER
             tree.links.new(show(images["Normal"]).outputs["Color"], bend.inputs["Color"])
             tree.links.new(bend.outputs[0], node.inputs["Normal"])
+
+
+# ---- hair
+
+
+class HairFile:
+    """The points of all hairs in each frame."""
+
+    def __init__(self, name, material):
+        self.name = name
+        self.file = file_name(name, "hair")
+        self.out = open(os.path.join(folder, self.file), "wb")
+        self.look = hair_look(material, name)
+        self.shape, self.last, self.frames = None, None, []
+
+    def add(self, points, counts, radii):
+        """Places in the world of fframes, the number of points of each hair, and its radius at the
+        root and at the tip."""
+        points = points.astype("<f4").tobytes()
+        shape = counts.astype("<u4").tobytes() + radii.astype("<f4").tobytes()
+        if (points, shape) == (self.last, self.shape):
+            self.frames.append(dict(self.frames[-1], new=False))
+            return
+        new = shape != self.shape
+        entry = {"at": self.out.tell(), "new": new, "hairs": len(counts), "points": len(points) // 12}
+        self.frames.append(entry)
+        self.last, self.shape = points, shape
+        self.out.write((shape if new else b"") + points)
+
+    def nothing(self):
+        self.frames.append(None)
+
+    def close(self):
+        self.out.close()
+
+    def entry(self):
+        return {"name": self.name, "file": self.file, "frames": self.frames, **self.look}
+
+
+def hair_look(material, name):
+    look = {"color": [0.3, 0.15, 0.08], "roughness": 0.3}
+    node = surface_node(material)
+    if node is None:
+        return look
+    if node.type == "BSDF_PRINCIPLED":
+        look["color"] = list(node.inputs["Base Color"].default_value)[:3]
+        look["roughness"] = node.inputs["Roughness"].default_value
+        if node.inputs["Base Color"].is_linked:
+            note(f"hair {name}: the nodes at Base Color are left out, use Groom::paint")
+        return look
+    if node.type != "BSDF_HAIR_PRINCIPLED":
+        note(f"hair {name}: only the Principled Hair BSDF looks the same, not {node.type}")
+        return look
+    if node.model != "CHIANG":
+        note(f"hair {name}: the model {node.model} becomes Chiang")
+    rough = look["roughness"] = node.inputs["Roughness"].default_value
+    if abs(node.inputs["Radial Roughness"].default_value - rough) > 0.05:
+        note(f"hair {name}: the radial roughness is that along the hair")
+    if node.inputs["Coat"].default_value > 0:
+        note(f"hair {name}: Coat is left out")
+    if node.parametrization == "COLOR":
+        look["color"] = list(node.inputs["Color"].default_value)[:3]
+        if node.inputs["Color"].is_linked:
+            note(f"hair {name}: the nodes at Color are left out, use Groom::paint")
+        return look
+    if node.parametrization == "ABSORPTION":
+        loss = np.array(node.inputs["Absorption Coefficient"].default_value)[:3]
+    else:
+        amount = -math.log(max(1 - node.inputs["Melanin"].default_value, 1e-4))
+        red = node.inputs["Melanin Redness"].default_value
+        dark = amount * (1 - red) * np.array([0.506, 0.841, 1.653])
+        loss = dark + amount * red * np.array([0.343, 0.733, 1.924])
+        tint = np.maximum(np.array(node.inputs["Tint"].default_value)[:3], 1e-3)
+        loss += (np.log(tint) / roundness(rough)) ** 2
+        look["vary"] = node.inputs["Random Color"].default_value
+    # The color that much of this hair has together (Chiang 2016).
+    look["color"] = [float(x) for x in np.exp(-np.sqrt(loss) * roundness(rough))]
+    return look
+
+
+def roundness(r):
+    return 5.969 - 0.215 * r + 2.532 * r**2 - 10.73 * r**3 + 5.574 * r**4 + 0.245 * r**5
+
+
+def curve_hairs(thing):
+    data = thing.data
+    points = np.empty(len(data.points) * 3, np.float32)
+    data.position_data.foreach_get("vector", points)
+    firsts = np.empty(len(data.curves) + 1, np.int32)
+    data.curve_offset_data.foreach_get("value", firsts)
+    widths = np.full(len(data.points), 0.005, np.float32)
+    named = data.attributes.get("radius")
+    if named:
+        named.data.foreach_get("value", widths)
+    counts = np.diff(firsts)
+    m = np.array(TURN @ thing.matrix_world)
+    points = points.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+    size = abs(np.linalg.det(m[:3, :3])) ** (1 / 3)
+    if not len(counts):
+        return points, counts, np.zeros((0, 2), np.float32)
+    return points, counts, np.stack([widths[firsts[:-1]], widths[firsts[1:] - 1]], axis=1) * size
+
+
+def particle_hairs(thing, system):
+    settings = system.settings
+    count = len(system.particles) + len(system.child_particles)
+    # With children, the parents only guide them.
+    first = len(system.particles) if len(system.child_particles) and not settings.use_parent_particles else 0
+    steps = 2**settings.render_step + 1
+    points = np.empty((count - first, steps, 3), np.float32)
+    for i in range(first, count):
+        for k in range(steps):
+            points[i - first, k] = system.co_hair(object=thing, particle_no=i, step=k)
+    points = turned(points.reshape(-1, 3))
+    width = settings.radius_scale * 0.5
+    tip = 0.0 if settings.use_close_tip else settings.tip_radius
+    radii = np.tile([settings.root_radius * width, tip * width], (count - first, 1))
+    return points, np.full(count - first, steps), radii
+
+
+def hair_systems(thing):
+    return [
+        s for s in thing.particle_systems if s.settings.type == "HAIR" and s.settings.render_type == "PATH"
+    ]
 
 
 # ---- smoke
@@ -798,13 +964,15 @@ for thing in scene.objects:
             modifier.levels = modifier.render_levels
     for system in thing.particle_systems:
         if system.settings.type == "HAIR" and system.settings.render_type == "PATH":
-            note(f"object {thing.name}: hair is left out")
+            system.settings.display_step = system.settings.render_step
+            system.settings.display_percentage = 100
+            system.settings.child_percent = system.settings.rendered_child_count
 
 if not args.no_bake:
     Baker(max(args.textures, 16)).run()
 
 frames = range(start, end + 1)
-meshes, smokes, lamps, copies, hidden = {}, {}, {}, {}, {}
+meshes, smokes, lamps, copies, hidden, furs = {}, {}, {}, {}, {}, {}
 cameras, exposures = [], []
 for index, frame in enumerate(frames):
     scene.frame_set(frame)
@@ -831,12 +999,24 @@ for index, frame in enumerate(frames):
             store = meshes.get(thing.name) or meshes.setdefault(thing.name, MeshFile(thing.name))
             mesh = result.to_mesh()
             if mesh is not None and shown and result.show_instancer_for_render:
-                store.add(mesh, TURN @ result.matrix_world, slots_of(result))
+                store.add(mesh, TURN @ result.matrix_world, slots_of(result), liquid_speed(result, mesh))
             else:
                 store.frames.append(None)
                 store.moves = True
             result.to_mesh_clear()
-        elif thing.type in {"CURVES", "POINTCLOUD", "GREASEPENCIL"}:
+        if thing.type == "CURVES":
+            fur = furs.get(thing.name)
+            if fur is None:
+                fur = furs[thing.name] = HairFile(thing.name, next(iter(slots_of(thing)), None))
+            fur.add(*curve_hairs(result)) if shown else fur.nothing()
+        for i, system in enumerate(hair_systems(result)):
+            key = f"{thing.name} {system.name}"
+            if key not in furs:
+                slots = slots_of(thing)
+                slot = min(system.settings.material, len(slots)) - 1
+                furs[key] = HairFile(key, slots[slot] if slots else None)
+            furs[key].add(*particle_hairs(result, system)) if shown else furs[key].nothing()
+        if thing.type in {"POINTCLOUD", "GREASEPENCIL"}:
             note(f"object {thing.name}: {thing.type} is left out")
     # Particles, scattered leaves and other copies.
     found = {}
@@ -880,7 +1060,7 @@ for store in meshes.values():
     store.keep = any(store.frames) and store.moves
     store.close(store.keep)
 meshes = {name: store for name, store in meshes.items() if store.keep}
-for smoke in smokes.values():
+for smoke in [*smokes.values(), *furs.values()]:
     smoke.close()
 for entry in copies.values():
     entry["out"].close()
@@ -913,7 +1093,7 @@ holder = bpy.data.objects.new("fframes materials", carrier)
 scene.collection.objects.link(holder)
 
 bpy.ops.object.select_all(action="DESELECT")
-left_out = set(meshes) | set(smokes) | set(lamps)
+left_out = set(meshes) | set(smokes) | set(lamps) | {t.name for t in scene.objects if t.type == "CURVES"}
 for thing in scene.objects:
     if thing.name in left_out or thing.name not in bpy.context.view_layer.objects:
         continue
@@ -970,6 +1150,7 @@ result = {
     "materials": materials,
     "meshes": [m.entry() for m in meshes.values()],
     "smoke": [s.entry() for s in smokes.values()],
+    "hair": [f.entry() for f in furs.values() if any(f.frames)],
     "copies": [
         {**c["mesh"].entry(), "places": c["file"], "count": c["frames"]}
         for c in copies.values()

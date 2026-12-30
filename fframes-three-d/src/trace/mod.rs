@@ -18,6 +18,7 @@ mod haze;
 mod lamp;
 mod sampler;
 mod sky;
+mod thin_film;
 mod turns;
 
 use std::f32::consts::PI;
@@ -30,7 +31,7 @@ use rayon::prelude::*;
 use crate::render::prepare::{self, Lights, World, WorldTri};
 use crate::render::shade::{bend, uv_directions};
 use crate::scene::Background;
-use crate::{Air, Blending, Camera, Fog, Scene, Shading, Side};
+use crate::{Air, Blending, Camera, Fog, Material, Scene, Shading, Side};
 use bsdf::{Bsdf, fresnel};
 use bvh::{Bvh, Hit, Ray};
 use caustics::{Casters, Medium, Photons};
@@ -683,6 +684,8 @@ impl<'s> Tracer<'s> {
         let mut through = false;
         // The glass or water around the ray.
         let mut inside = self.around;
+        // The wavelength in nanometers after the path met glass that splits light, 0 before.
+        let mut wave = 0.0;
         let mut guide = Guide::default();
         // The color of the mirrors before the surface that the guide shows, `None` after it.
         let mut mirrors = Some(Vec3::ONE);
@@ -851,9 +854,13 @@ impl<'s> Tracer<'s> {
                 || (material.is_blended() && rng.next() >= alpha);
             if !passes && material.thin && material.transmission > 0.0 {
                 // A pane reflects a part of the light and leaves the rest as it is.
-                passes = rng.next() < pane(material, point.face.dot(ray.direction));
+                let part = pane(material, point.face.dot(ray.direction));
+                let chance = part.element_sum() / 3.0;
+                passes = rng.next() < chance;
                 if passes {
-                    throughput *= base;
+                    throughput *= base * part / chance;
+                } else if material.film_thickness > 0.0 {
+                    throughput *= (1.0 - part) / (1.0 - chance);
                 }
             }
             if passes && passed < 64 {
@@ -898,7 +905,8 @@ impl<'s> Tracer<'s> {
                 normal = face;
             }
             let mut face = face;
-            let mut bsdf = self.bsdf(&point, base, entering);
+            self.split(material, &mut wave, &mut throughput, rng);
+            let mut bsdf = self.bsdf(&point, base, entering, wave);
             if let Some(color) = mirrors {
                 let color = color * behind(bsdf.base + emitted);
                 (guide.albedo, guide.normal) = (color, normal);
@@ -954,7 +962,7 @@ impl<'s> Tracer<'s> {
                     throughput /= 1.0 - chance;
                 }
             }
-            let (t, b) = basis(normal);
+            let (t, b) = self.axes(&hit, material, normal);
             let local = |v: Vec3| Vec3::new(v.dot(t), v.dot(b), v.dot(normal));
             let local_wo = local(wo);
             let scatter = |wi: Vec3| {
@@ -1361,7 +1369,38 @@ impl<'s> Tracer<'s> {
         normal
     }
 
-    fn bsdf(&self, point: &Point, base: Vec3, entering: bool) -> Bsdf {
+    /// The axes along the surface. Highlights on brushed metal are long along the first one.
+    fn axes(&self, hit: &Hit, material: &Material, normal: Vec3) -> (Vec3, Vec3) {
+        let plain = basis(normal);
+        if material.anisotropy <= 0.0 {
+            return plain;
+        }
+        let [a, b, c] = self.world.tris[hit.triangle as usize].v.map(|i| i as usize);
+        let s = &self.world.streams;
+        let (du, _) = uv_directions(
+            s.pos[b] - s.pos[a],
+            s.pos[c] - s.pos[a],
+            s.uv[b] - s.uv[a],
+            s.uv[c] - s.uv[a],
+        );
+        let along = (du - normal * normal.dot(du)).normalize_or(plain.0);
+        let (sin, cos) = material.anisotropy_rotation.sin_cos();
+        let t = along * cos + normal.cross(along) * sin;
+        (t, normal.cross(t))
+    }
+
+    /// Gives a path its wavelength where it meets glass that splits light.
+    fn split(&self, material: &Material, wave: &mut f32, light: &mut Vec3, rng: &mut Rng) {
+        let splits = material.dispersion > 0.0 && material.transmission > 0.0 && !material.thin;
+        if splits && *wave == 0.0 {
+            let color;
+            (*wave, color) = thin_film::split(rng.next());
+            *light *= color;
+        }
+    }
+
+    /// `wave` is the wavelength of the light in nanometers, 0 for all of them.
+    fn bsdf(&self, point: &Point, base: Vec3, entering: bool, wave: f32) -> Bsdf {
         let draw = &self.world.draws[point.draw];
         let material = draw.material;
         let (mut metalness, mut roughness) = (material.metalness, material.roughness);
@@ -1389,6 +1428,9 @@ impl<'s> Tracer<'s> {
             );
         }
         bsdf.subsurface = material.subsurface.clamp(0.0, 1.0);
+        bsdf = bsdf
+            .with_marks(material.anisotropy)
+            .with_film(material.film_thickness, material.film_ior);
         if material.transmission <= 0.0 {
             return bsdf;
         }
@@ -1401,7 +1443,12 @@ impl<'s> Tracer<'s> {
                 bsdf
             };
         }
-        bsdf.with_glass(material.transmission, material.ior, entering)
+        let ior = if wave > 0.0 && material.dispersion > 0.0 {
+            thin_film::dispersed(material.ior, material.dispersion, wave)
+        } else {
+            material.ior
+        };
+        bsdf.with_glass(material.transmission, ior, entering)
     }
 }
 
@@ -1431,10 +1478,23 @@ fn scattering(color: Vec3, radius: Vec3) -> (Vec3, Vec3) {
 
 /// The part of the light that a thin pane lets through. Between its two sides light goes to and
 /// fro.
-fn pane(material: &crate::Material, cos: f32) -> f32 {
+fn pane(material: &Material, cos: f32) -> Vec3 {
+    let amount = material.transmission.clamp(0.0, 1.0);
+    if material.film_thickness > 0.0 {
+        // As in a bubble, the film is all there is.
+        let ior = material.film_ior.clamp(1.0, 3.0);
+        let film = thin_film::reflectance(
+            cos.abs(),
+            material.film_thickness,
+            ior,
+            Vec3::ONE,
+            Vec3::ZERO,
+        );
+        return (1.0 - film) * amount;
+    }
     let once = fresnel(cos.abs(), material.ior.clamp(1.01, 3.0));
     let reflected = 2.0 * once / (1.0 + once);
-    (1.0 - reflected) * material.transmission.clamp(0.0, 1.0)
+    Vec3::splat((1.0 - reflected) * amount)
 }
 
 /// Moves a point off its surface to the side that `direction` goes, by more than the error of

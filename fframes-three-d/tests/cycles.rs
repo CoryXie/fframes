@@ -449,8 +449,103 @@ fn hairs() -> Vec<Strand> {
     Geometry::sphere(BALL, 64, 32).fur_strands(&fur)
 }
 
+/// Brushed metal: a pan, a can and a ball, with marks in different directions.
+fn brushed() -> (Scene, Camera) {
+    let mut scene = Scene::new()
+        .environment(Environment::studio().intensity(1.5))
+        .background(Background::Environment { blur: 0.0 });
+    let items = [
+        (
+            Geometry::cylinder(0.42, 0.42, 0.9, 96),
+            Material::metal(gray(0.85), 0.35).anisotropy(0.9, PI / 2.0),
+        ),
+        (
+            Geometry::sphere(0.46, 96, 48),
+            Material::metal(Rgb::linear(0.9, 0.55, 0.3), 0.45).anisotropy(0.8, 0.0),
+        ),
+        (
+            Geometry::sphere(0.46, 96, 48),
+            Material::standard(Rgb::linear(0.02, 0.05, 0.3))
+                .roughness(0.4)
+                .anisotropy(0.7, 0.6),
+        ),
+    ];
+    for (i, (geometry, material)) in items.into_iter().enumerate() {
+        scene.add(Node::mesh(geometry, material).at((i as f32 - 1.0) * 1.15, 0.5, 0.0));
+    }
+    scene.add(Node::mesh(
+        Geometry::cuboid(12.0, 0.02, 12.0).translate(0.0, -0.01, 0.0),
+        Material::metal(gray(0.6), 0.5).anisotropy(0.6, 0.3),
+    ));
+    let camera = Camera::perspective(26.0)
+        .at(0.5, 1.5, 5.2)
+        .look_at(vec3(0.0, 0.42, 0.0));
+    (scene, camera)
+}
+
+/// Films of oil on plastic, of oxide on steel and on glass.
+fn films() -> (Scene, Camera) {
+    let mut scene = Scene::new()
+        .environment(Environment::studio().intensity(1.5))
+        .background(Background::Environment { blur: 0.0 });
+    let materials = [
+        Material::standard(gray(0.02))
+            .roughness(0.15)
+            .film(380.0, 1.45),
+        Material::metal(gray(0.55), 0.2).film(260.0, 2.2),
+        Material::metal(Rgb::linear(0.9, 0.6, 0.3), 0.35).film(450.0, 1.8),
+        Material::glass(0.0).film(520.0, 1.33),
+    ];
+    for (i, material) in materials.into_iter().enumerate() {
+        let x = (i as f32 - 1.5) * 1.05;
+        scene.add(Node::mesh(Geometry::sphere(0.48, 96, 48), material).at(x, 0.49, 0.0));
+    }
+    scene.add(Node::mesh(
+        Geometry::cuboid(12.0, 0.02, 12.0).translate(0.0, -0.01, 0.0),
+        Material::standard(gray(0.35)).specular(0.0),
+    ));
+    let camera = Camera::perspective(28.0)
+        .at(0.6, 1.3, 5.2)
+        .look_at(vec3(0.0, 0.4, 0.0));
+    (scene, camera)
+}
+
+/// Glass that splits light: a prism and a ball in front of a bright slit.
+fn rainbow() -> (Scene, Camera) {
+    let mut scene = Scene::new().background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(gray(1.0), PI * 0.12)));
+    let lamp = || {
+        Material::standard(gray(0.0))
+            .specular(0.0)
+            .emissive(gray(1.0), 6.0)
+    };
+    for x in -3..=3 {
+        let bar = Geometry::cuboid(0.12, 2.4, 0.02);
+        scene.add(Node::mesh(bar, lamp()).at(x as f32 * 0.6, 1.0, -2.0));
+    }
+    let prism = Geometry::cylinder(0.55, 0.55, 1.1, 3);
+    let glass = Material::glass(0.0).ior(1.6).dispersion(1.0);
+    scene.add(
+        Node::mesh(prism.flat(), glass.clone())
+            .at(-0.75, 0.6, 0.0)
+            .rotate_y(0.4),
+    );
+    scene.add(Node::mesh(Geometry::sphere(0.5, 128, 64), glass.roughness(0.05)).at(0.7, 0.6, 0.0));
+    scene.add(Node::mesh(
+        Geometry::cuboid(12.0, 0.02, 12.0).translate(0.0, -0.01, 0.0),
+        Material::standard(gray(0.4)).specular(0.0),
+    ));
+    let camera = Camera::perspective(30.0)
+        .at(0.0, 1.0, 4.6)
+        .look_at(vec3(0.0, 0.55, 0.0));
+    (scene, camera)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 13] = [
+const SCENES: [(&str, Build); 16] = [
+    ("brushed", brushed),
+    ("films", films),
+    ("rainbow", rainbow),
     ("fur", fur),
     ("water", water),
     ("beams", beams),
@@ -561,6 +656,17 @@ fn compare(name: &str) {
             .path_traced(PathTracing::samples(samples / 4))
             .render_motion_blur_pixels(moments, &moment),
     );
+    if let Some(dir) = std::env::var_os("FFRAMES_3D_OUT") {
+        // The light itself, to look for differences.
+        let light: Vec<u8> = (image.rgba.iter().flatten())
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("{name}.f32")),
+            light,
+        )
+        .unwrap();
+    }
     let (whole, most) = errors(&blocks(&image), &reference(name));
     let device = if renderer.uses_gpu() { "GPU" } else { "CPU" };
     eprintln!(
@@ -568,7 +674,13 @@ fn compare(name: &str) {
         whole * 100.0,
         most * 100.0
     );
-    assert!(whole < 0.02 && most < limit, "{name}: {whole} {most}");
+    // Blender loses up to 15 % of the light on brushed metal, see `wide_alpha` in `bsdf.rs`.
+    let (mean_limit, limit) = if name == "brushed" {
+        (0.035, limit + 0.02)
+    } else {
+        (0.02, limit)
+    };
+    assert!(whole < mean_limit && most < limit, "{name}: {whole} {most}");
 }
 
 #[test]
@@ -667,6 +779,21 @@ fn flicker() {
 }
 
 #[test]
+fn brushed_metal_matches_cycles() {
+    compare("brushed");
+}
+
+#[test]
+fn films_match_cycles() {
+    compare("films");
+}
+
+#[test]
+fn rainbows_match_cycles() {
+    compare("rainbow");
+}
+
+#[test]
 fn skin_matches_cycles() {
     compare("skin");
 }
@@ -757,7 +884,7 @@ fn export() {
                     let s = &mesh.material;
                     let emissive = s.emissive.0 * s.emissive_intensity;
                     meshes.push(format!(
-                        r#"{{"motion":{},"catcher":{},"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"transmission":{},"ior":{},"absorption":{},"subsurface":{},"radius":{},"sheen":{},"sheen_color":{},"sheen_roughness":{},"emissive":{}}}}}"#,
+                        r#"{{"motion":{},"catcher":{},"positions":{},"normals":{},"indices":{:?},"material":{{"color":{},"metalness":{},"roughness":{},"specular":{},"clearcoat":{},"clearcoat_roughness":{},"transmission":{},"ior":{},"absorption":{},"subsurface":{},"radius":{},"sheen":{},"sheen_color":{},"sheen_roughness":{},"emissive":{},"anisotropy":{},"turn":{},"film":{},"film_ior":{},"dispersion":{}}},"uvs":{:?}}}"#,
                         list(&[if node.name.as_deref() == Some("mover") { MOTION } else { Vec3::ZERO }]),
                         s.shading == Shading::ShadowCatcher,
                         list(&positions),
@@ -778,6 +905,12 @@ fn export() {
                         list(&[s.sheen_color.0]),
                         s.sheen_roughness,
                         list(&[emissive]),
+                        s.anisotropy,
+                        s.anisotropy_rotation / TAU,
+                        s.film_thickness,
+                        s.film_ior,
+                        s.dispersion,
+                        g.uvs.iter().flat_map(Vec2::to_array).collect::<Vec<_>>(),
                     ));
                 }
                 Object::Light(Light::Ambient { color, intensity }) => {

@@ -112,6 +112,25 @@ pub struct Material {
     pub sheen_color: Rgb,
     /// 0.3 for silk velvet to 0.8 for wool. Default 0.5.
     pub sheen_roughness: f32,
+    /// How much longer the highlights are in one direction than in the other, `0..1`, as on
+    /// brushed metal, satin and records. They are long along `+U` of the texture coordinates,
+    /// which is across the marks of the brush. Default 0. It means the same as `Anisotropic` in
+    /// Blender. Only path tracing reads it.
+    pub anisotropy: f32,
+    /// Turns the long direction counterclockwise from `+U`, in radians. Default 0.
+    pub anisotropy_rotation: f32,
+    /// The thickness of a clear film on the surface in nanometers, 0 for none. 100 to 1000 give
+    /// the colors of soap bubbles, oil on water, beetles and hot steel. Default 0. On a `thin`
+    /// surface that lets all light through it is the only thing there, as in a bubble. Only path
+    /// tracing reads it.
+    pub film_thickness: f32,
+    /// The refractive index of the film: 1.33 for water and soap, 1.5 for oil, 2 for oxides.
+    /// Default 1.33.
+    pub film_ior: f32,
+    /// How much more glass bends blue light than red light, which makes rainbows: 0.31 for
+    /// window glass, 0.36 for diamond, 0.6 for lead crystal, and more for show. It is 20 divided
+    /// by the Abbe number, as in glTF. Default 0. Only path tracing reads it.
+    pub dispersion: f32,
     /// Light on it as on a hair, for the meshes of [`Geometry::fur`](crate::Geometry::fur) and
     /// [`Geometry::strands`](crate::Geometry::strands). `color` is that of much hair together.
     /// Default `false`. Only path tracing shows it.
@@ -174,6 +193,11 @@ impl Default for Material {
             sheen: 0.0,
             sheen_color: Rgb::WHITE,
             sheen_roughness: 0.5,
+            anisotropy: 0.0,
+            anisotropy_rotation: 0.0,
+            film_thickness: 0.0,
+            film_ior: 1.33,
+            dispersion: 0.0,
             hair: false,
             reflection: 0.0,
             env_intensity: 1.0,
@@ -221,6 +245,16 @@ impl Material {
             roughness,
             ..Default::default()
         }
+    }
+
+    /// Metal with the marks of a brush along `+U` for path tracing, see [`Material::anisotropy`].
+    pub fn brushed(color: impl Into<Rgb>, roughness: f32) -> Self {
+        Self::metal(color, roughness).anisotropy(0.8, std::f32::consts::FRAC_PI_2)
+    }
+
+    /// A soap bubble for path tracing: only a film, see [`Material::film_thickness`].
+    pub fn bubble(thickness: f32) -> Self {
+        Self::glass(0.0).thin().film(thickness, 1.33)
     }
 
     /// Skin for path tracing, see [`Material::subsurface`]. `size` is 1 for a scene in meters,
@@ -330,6 +364,27 @@ impl Material {
         self.sheen = amount;
         self.sheen_color = color.into();
         self.sheen_roughness = roughness;
+        self
+    }
+
+    /// Stretches the highlights as on brushed metal, see [`Material::anisotropy`]. `rotation` is
+    /// in radians.
+    pub fn anisotropy(mut self, amount: f32, rotation: f32) -> Self {
+        self.anisotropy = amount;
+        self.anisotropy_rotation = rotation;
+        self
+    }
+
+    /// Puts a film with the colors of soap on the surface, see [`Material::film_thickness`].
+    pub fn film(mut self, thickness: f32, ior: f32) -> Self {
+        self.film_thickness = thickness;
+        self.film_ior = ior;
+        self
+    }
+
+    /// Makes glass split light into a rainbow, see [`Material::dispersion`].
+    pub fn dispersion(mut self, amount: f32) -> Self {
+        self.dispersion = amount;
         self
     }
 

@@ -153,11 +153,20 @@ ends after the samples that the GPU works on, about 60 ms.
 | beams (dusty air, a sun through a hole, a lamp) | 1.03 % | 3.0 % |
 | water (a pool with waves, light patterns, a glass ball) | 0.14 % | 1.9 % |
 | fur (9000 long hairs in the sun) | 0.05 % | 2.4 % |
+| brushed (marks in several directions) | 2.9 % | 5.8 % |
+| films (oil, oxides on metal, coated glass) | 0.03 % | 1.8 % |
+| rainbow (a prism and a ball that split light) | 0.09 % | 4.7 % |
 
-With `--features gpu` the same scenes run on the GPU, in the order of the table: 0.15 %, 0.20 %,
+The last three rows are of the GPU. Brushed metal is brighter here on purpose: Blender loses up to
+15 % of its light. With the energy term of Blender the difference is 0.10 % and 0.9 %. With `--features gpu` the other scenes run there too, in the order of the table: 0.15 %, 0.20 %,
 0.05 %, 0.59 %, 0.21 %, 0.18 %, 0.23 %, 0.04 %, 0.20 %, 0.01 %, 1.03 %, 0.15 % and 0.06 % for the mean, and 1.0 %, 2.0 %,
 0.4 %, 1.1 %, 1.5 %, 3.0 %, 1.2 %, 0.3 %, 0.6 %, 0.1 %, 1.7 %, 1.7 % and 2.0 % for the blocks. The CPU and the GPU take the same random
 numbers, and `tests/path_tracing_gpu.rs` finds a difference of 0.001 % between them.
+
+Light that meets glass with `dispersion` gets one wavelength for the rest of its way, and the three
+colors of that wavelength as its weight. Some of them are negative, because no screen shows such
+pure colors. The sum over many paths is right. A film is computed for all wavelengths at once: the
+colors of its reflection are a sum of a few waves of its thickness (Belcour 2017).
 
 Skin follows `RANDOM_WALK` of Cycles: light bends on its way in, wanders under the surface and
 leaves in all directions. As in Cycles, a surface comes out a little darker than its
@@ -233,7 +242,7 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | --- | --- | --- |
 | AgX colors, `ToneMapping::AgX` | `agx_is_that_of_blender`: 0.0023 mean difference in sRGB values, 0.08 at most | Done |
 | Sky and sun, `Daylight` | `the_sky_is_that_of_blender`, multiple scattering of Blender 5.3: 15 %, 10 % and 7 % of the light is at another place or of another color with the sun 3, 20 and 60 degrees high | Done |
-| Brushed metal, thin films, dispersion | G1 | Open |
+| Brushed metal (`anisotropy`), thin films (`film`, `Material::bubble`), rainbows (`dispersion`) | G1, and `thin_film.rs` against the sum of all waves | Done, see the scenes brushed, films and rainbow |
 | More maps, procedural textures | G1 | Open |
 | Adaptive sampling | The same error in less time | Open |
 | Instances without copies | The same picture with less memory | Open |

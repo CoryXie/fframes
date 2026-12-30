@@ -21,6 +21,8 @@ impl NodeId {
 }
 
 /// The content of a [`Node`].
+// A mesh is a few hundred bytes, and most nodes are meshes.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Object {
     /// A transform only, three.js `Group` / `Object3D`.

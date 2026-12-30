@@ -42,11 +42,21 @@ def shader(material, spec):
         "Coat Weight": spec["clearcoat"],
         "Coat Roughness": spec["clearcoat_roughness"],
         "Coat IOR": 1.5,
+        "Anisotropic": spec["anisotropy"],
+        "Anisotropic Rotation": spec["turn"],
+        "Thin Film Thickness": spec["film"],
+        "Thin Film IOR": spec["film_ior"],
+        "Transmission Dispersion Scale": 1.0 if spec["dispersion"] else 0.0,
+        "Transmission Dispersion Abbe Number": 20 / (spec["dispersion"] or 1),
         "Emission Color": (*spec["emissive"], 1),
         "Emission Strength": 1.0 if any(spec["emissive"]) else 0.0,
     }
     for name, value in values.items():
         node.inputs[name].default_value = value
+    if spec["anisotropy"]:
+        tangent = material.node_tree.nodes.new("ShaderNodeTangent")
+        tangent.direction_type, tangent.uv_map = "UV_MAP", "UVMap"
+        material.node_tree.links.new(tangent.outputs[0], node.inputs["Tangent"])
     if any(spec["absorption"]):
         density = max(spec["absorption"])
         volume = material.node_tree.nodes.new("ShaderNodeVolumeAbsorption")
@@ -165,6 +175,9 @@ def load(spec):
         mesh.polygons.foreach_set("use_smooth", [True] * len(faces))
         normals = np.array(item["normals"]).reshape(-1, 3)
         mesh.normals_split_custom_set(normals[faces.reshape(-1)].tolist())
+        if item["uvs"]:
+            uvs = np.array(item["uvs"]).reshape(-1, 2)[faces.reshape(-1)]
+            mesh.uv_layers.new(name="UVMap").uv.foreach_set("vector", uvs.reshape(-1))
         material = bpy.data.materials.new(f"material{i}")
         shader(material, item["material"])
         mesh.materials.append(material)

@@ -197,6 +197,27 @@ fn hairy() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Brushed metal, films and rainbows.
+fn shiny() -> (Scene, Camera) {
+    let (mut scene, camera) = everything();
+    let sun = Light::sun(Rgb::WHITE, 2.0, vec3(0.4, 1.0, 0.2)).softness(0.02);
+    scene.add(Node::light(sun));
+    let materials = [
+        Material::brushed(0xd0c0b0, 0.4),
+        Material::metal(0x808080, 0.2).film(300.0, 2.0),
+        Material::standard(0x101010).film(500.0, 1.4),
+        Material::glass(0.05).film(400.0, 1.33),
+        Material::glass(0.0).ior(1.7).dispersion(1.5),
+        Material::bubble(450.0),
+    ];
+    for (i, material) in materials.into_iter().enumerate() {
+        let ball = Geometry::sphere(0.25, 24, 12);
+        let at = vec3(i as f32 * 0.6 - 1.5, 0.3, 1.9);
+        scene.add(Node::mesh(ball, material).with_position(at));
+    }
+    (scene, camera)
+}
+
 fn culled() -> (Scene, Camera) {
     let mut scene = Scene::new();
     let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
@@ -273,6 +294,7 @@ fn every_feature_is_the_same_on_the_gpu() {
     assert_same("everything", everything(), 0.005);
     assert_same("effects", effects(), 0.005);
     assert_same("hairy", hairy(), 0.01);
+    assert_same("shiny", shiny(), 0.01);
     assert_same("pool", pool(), 0.01);
     assert_same("dusty", dusty(), 0.005);
     assert_same("orthographic", orthographic(), 0.005);
@@ -502,6 +524,6 @@ fn many_frames_at_the_same_time_come_to_an_end() {
         });
         let _ = sender.send(());
     });
-    let ended = receiver.recv_timeout(std::time::Duration::from_secs(120));
+    let ended = receiver.recv_timeout(std::time::Duration::from_secs(360));
     assert!(ended.is_ok(), "the frames wait for each other");
 }

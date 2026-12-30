@@ -224,6 +224,7 @@ impl Tracer<'_> {
         }
         let mut direction = -toward;
         let mut inside = Vec3::ZERO;
+        let mut wave = 0.0;
         for step in 0..=self.settings.bounces {
             // Through the glass.
             rng.bounce(step);
@@ -238,9 +239,12 @@ impl Tracer<'_> {
             if normal.dot(-direction) <= 1e-3 {
                 normal = face;
             }
+            self.split(material, &mut wave, &mut flux, &mut rng);
             let (t, b) = basis(normal);
             let wo = Vec3::new(-direction.dot(t), -direction.dot(b), -direction.dot(normal));
-            let sample = self.bsdf(&point, base, entering).sample(wo, &mut rng)?;
+            let sample = self
+                .bsdf(&point, base, entering, wave)
+                .sample(wo, &mut rng)?;
             direction = t * sample.wi.x + b * sample.wi.y + normal * sample.wi.z;
             if direction.dot(face) * sample.wi.z <= 0.0 {
                 return None;
@@ -277,10 +281,12 @@ impl Tracer<'_> {
                 let mut passes = material.blending == Blending::Additive
                     || (material.is_blended() && rng.next() >= alpha);
                 if !passes && material.thin && material.transmission > 0.0 {
-                    if rng.next() >= pane(material, point.face.dot(direction)) {
+                    let part = pane(material, point.face.dot(direction));
+                    let chance = part.element_sum() / 3.0;
+                    if rng.next() >= chance {
                         return None;
                     }
-                    flux *= base;
+                    flux *= base * part / chance;
                     passes = true;
                 }
                 if !passes {

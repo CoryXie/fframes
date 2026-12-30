@@ -50,12 +50,14 @@ struct Material {
     coat_roughness: f32, normal_scale: f32, shading: u32, side: u32,
     // map, emissive map, metal and roughness map, normal map
     maps: vec4u,
-    bits: u32, transmission: f32, ior: f32, pad: f32,
+    bits: u32, transmission: f32, ior: f32, dispersion: f32,
     // What glass takes away per meter.
     absorption: vec4f,
     // How far each color goes under the surface, and the amount.
     radius: vec3f, subsurface: f32,
     sheen: vec3f, sheen_roughness: f32,
+    // The marks of a brush and their direction, the thickness and the refractive index of a film.
+    marks: vec4f,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
 const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u; const HAIR = 1024u;
@@ -104,7 +106,8 @@ struct Light {
 @group(0) @binding(16) var<storage, read_write> photons: array<Photon>;
 @group(0) @binding(17) var<storage, read_write> photon_lists: array<atomic<u32>>;
 
-// Fog, air, particles and shadow catchers. Without them the shader is faster.
+// Fog, air, particles, shadow catchers, hair, brushed metal, films and rainbows. Without them
+// the shader is faster.
 override EFFECTS: bool = true;
 
 const PI = 3.14159265358979;
@@ -175,7 +178,12 @@ fn mis(a: f32, b: f32) -> f32 {
 // ---- surfaces, `bsdf.rs`
 
 struct Bsdf { base: vec3f, metalness: f32, alpha: f32, f0: f32, coat: f32, coat_alpha: f32,
-    transmission: f32, eta: f32, subsurface: f32, sheen: vec3f, sheen_roughness: f32 };
+    transmission: f32, eta: f32, subsurface: f32, sheen: vec3f, sheen_roughness: f32,
+    // The roughness along X and Y, and the thickness and the refractive index of a film.
+    alphas: vec2f, film: vec2f };
+fn exit_bsdf() -> Bsdf {
+    return Bsdf(vec3f(1.0), 0.0, 1.0, 0.0, 0.0, 0.002025, 0.0, 1.5, 0.0, vec3f(0.0), 0.5, vec2f(1.0), vec2f(0.0));
+}
 struct Scattered { f: vec3f, density: f32 };
 
 fn albedo(alpha: f32, c: f32) -> vec2f {
@@ -190,24 +198,131 @@ fn albedo(alpha: f32, c: f32) -> vec2f {
 fn pow5(x: f32) -> f32 { let y = x * x; return y * y * x; }
 fn schlick(f0: vec3f, voh: f32) -> vec3f { return f0 + (1.0 - f0) * pow5(1.0 - voh); }
 
+// Thin films, dispersion: `thin_film.rs`
+struct Waves { even: vec3f, odd: vec3f };
+fn waves(nanometers: f32) -> Waves {
+    let x = nanometers * 1e-3 * TAU;
+    let r = vec4f(0.04643, 0.06711, 0.08258, 0.12462) * x;
+    let g = vec4f(0.17858, 0.05131, 0.10424, 0.09223) * x;
+    let b = vec4f(0.05219, 0.11679, 0.03, 0.11197) * x;
+    let r_bells = vec4f(0.30373, 1.29746, 0.09997, -0.70116) * exp(-0.5 * r * r);
+    let g_bells = vec4f(0.16891, -0.11239, 1.08254, -0.13906) * exp(-0.5 * g * g);
+    let b_bells = vec4f(-0.04787, 1.18835, 0.00813, -0.14861) * exp(-0.5 * b * b);
+    let r_turn = vec4f(1.75543, 1.64142, 2.27575, 1.89716) * x;
+    let g_turn = vec4f(1.96767, 1.61369, 1.84129, 2.2483) * x;
+    let b_turn = vec4f(2.42875, 2.22061, 1.86948, 1.82076) * x;
+    return Waves(vec3f(dot(r_bells, cos(r_turn)), dot(g_bells, cos(g_turn)), dot(b_bells, cos(b_turn))),
+        vec3f(dot(r_bells, sin(r_turn)), dot(g_bells, sin(g_turn)), dot(b_bells, sin(b_turn))));
+}
+fn film_part(front: f32, up_x: vec3f, up_y: vec3f, down_x: vec3f, down_y: vec3f, once: Waves, twice: Waves, thrice: Waves) -> vec3f {
+    let size = max(down_x * down_x + down_y * down_y, vec3f(1e-12));
+    let x = (up_x * down_x + up_y * down_y) / size * -front;
+    let y = (up_y * down_x - up_x * down_y) / size * -front;
+    let back = (up_x * up_x + up_y * up_y) / size;
+    let f = front * front;
+    let lost = (1.0 - f) * (1.0 - back) / max(1.0 - f * back, vec3f(1e-6));
+    let x2 = x * x - y * y; let y2 = 2.0 * x * y;
+    let swing = x * once.even - y * once.odd + x2 * twice.even - y2 * twice.odd
+        + (x2 * x - y2 * y) * thrice.even - (x2 * y + y2 * x) * thrice.odd;
+    return 1.0 - lost * (1.0 + 2.0 * swing);
+}
+struct Index { n: vec3f, k: vec3f };
+fn film_reflectance(c: f32, film: vec2f, base: Index) -> vec3f {
+    let c0 = clamp(c, 1e-4, 1.0);
+    let flat = 1.0 - c0 * c0;
+    let c1 = sqrt(max(1.0 - flat / (film.y * film.y), 1e-6));
+    let square_x = base.n * base.n - base.k * base.k; let square_y = 2.0 * base.n * base.k;
+    let a = square_x - flat;
+    let size = sqrt(a * a + square_y * square_y);
+    let x = sqrt(max((size + a) * 0.5, vec3f(0.0))); let y = sqrt(max((size - a) * 0.5, vec3f(0.0)));
+    let way = 2.0 * film.y * film.x * c1;
+    let once = waves(way); let twice = waves(2.0 * way); let thrice = waves(3.0 * way);
+    let front = film.y * c1;
+    let across = film_part((c0 - front) / (c0 + front), front - x, -y, front + x, y, once, twice, thrice);
+    let along = film_part((film.y * c0 - c1) / (film.y * c0 + c1),
+        square_x * c1 - film.y * x, square_y * c1 - film.y * y,
+        square_x * c1 + film.y * x, square_y * c1 + film.y * y, once, twice, thrice);
+    return clamp((across + along) * 0.5, vec3f(0.0), vec3f(1.0));
+}
+fn clear_index(ior: f32) -> Index { return Index(vec3f(ior), vec3f(0.0)); }
+fn metal_index(f0: vec3f) -> Index {
+    let r = clamp(f0, vec3f(0.0), vec3f(0.999));
+    let root = sqrt(r);
+    let edge = r + (1.0 - r) * 0.46266436;
+    let most = (1.0 + root) / (1.0 - root);
+    let n = most + ((1.0 - r) / (1.0 + r) - most) * edge;
+    let k = (r * (n + 1.0) * (n + 1.0) - (n - 1.0) * (n - 1.0)) / (1.0 - r);
+    return Index(n, sqrt(max(k, vec3f(0.0))));
+}
+fn bell(w: f32, weight: f32, place: f32, left: f32, right: f32) -> f32 {
+    let q = (w - place) / select(right, left, w < place);
+    return weight * exp(-0.5 * q * q);
+}
+fn color_of(w: f32) -> vec3f {
+    let x = bell(w, 1.056, 599.8, 37.9, 31.0) + bell(w, 0.362, 442.0, 16.0, 26.7) - bell(w, 0.065, 501.1, 20.4, 26.2);
+    let y = bell(w, 0.821, 568.8, 46.9, 40.5) + bell(w, 0.286, 530.9, 16.3, 31.1);
+    let z = bell(w, 1.217, 437.0, 11.8, 36.0) + bell(w, 0.681, 459.0, 26.0, 13.8);
+    return vec3f(1.4913 * x - 0.7074 * y - 0.2294 * z, -0.4722 * x + 0.914 * y + 0.02025 * z,
+        0.02578 * x - 0.09453 * y + 0.4898 * z) * (pow5(560.0 / w) / (exp(2212.18 / w) - 1.0));
+}
+// The wavelength in nanometers after the path met glass that splits light, 0 before.
+var<private> wave: f32;
+fn split(m: Material) -> vec3f {
+    if !EFFECTS || m.dispersion <= 0.0 || m.transmission <= 0.0 || (m.bits & THIN) != 0u || wave != 0.0 { return vec3f(1.0); }
+    wave = 538.0 - 138.88889 * atanh(0.8569106 - 1.827502 * random());
+    let c = cosh(0.0072 * (wave - 538.0));
+    return color_of(wave) * (c * c / 0.0039398042);
+}
+
 /// `D · G2 / (4 · cos · cos)`, and the density of `visible_normal`.
-fn ggx(wo: vec3f, wi: vec3f, h: vec3f, alpha: f32) -> vec2f {
-    let a2 = alpha * alpha;
-    let d = h.z * h.z * (a2 - 1.0) + 1.0;
-    let distribution = a2 / (PI * d * d);
-    let root_o = sqrt(a2 + (1.0 - a2) * wo.z * wo.z);
-    let root_i = sqrt(a2 + (1.0 - a2) * wi.z * wi.z);
+fn ggx(wo: vec3f, wi: vec3f, h: vec3f, alpha: vec2f) -> vec2f {
+    let q = vec3f(h.xy / alpha, h.z);
+    let d = dot(q, q);
+    let distribution = 1.0 / (PI * alpha.x * alpha.y * d * d);
+    let root_o = length(vec3f(wo.xy * alpha, wo.z));
+    let root_i = length(vec3f(wi.xy * alpha, wi.z));
     let visibility = 0.5 / max(wi.z * root_o + wo.z * root_i, 1e-12);
     return vec2f(distribution * visibility, distribution / (2.0 * (wo.z + root_o)));
 }
-fn visible_normal(wo: vec3f, alpha: f32, r: vec2f) -> vec3f {
+fn visible_normal(wo: vec3f, alpha: vec2f, r: vec2f) -> vec3f {
     let w = normalize(vec3f(wo.xy * alpha, wo.z));
     let z = (1.0 - r.y) * (1.0 + w.z) - w.z;
     let s = sqrt(max(1.0 - z * z, 0.0));
     let h = vec3f(s * cos(TAU * r.x), s * sin(TAU * r.x), z) + w;
     return normalize(vec3f(h.xy * alpha, max(h.z, 1e-7)));
 }
-fn dielectric_albedo(b: Bsdf, a: vec2f) -> f32 {
+/// The even roughness that keeps as much light as the two of brushed metal.
+fn wide_alpha(b: Bsdf) -> f32 {
+    if !EFFECTS || b.alphas.x == b.alphas.y { return b.alpha; }
+    return sqrt(dot(b.alphas, b.alphas) * 0.5);
+}
+fn largest(v: vec3f) -> f32 { return max(v.x, max(v.y, v.z)); }
+fn has_film(b: Bsdf) -> bool { return EFFECTS && b.film.x > 0.0; }
+fn metal_fresnel(b: Bsdf, voh: f32) -> vec3f {
+    if has_film(b) { return film_reflectance(voh, b.film, metal_index(b.base)); }
+    return schlick(b.base, voh);
+}
+fn dielectric_fresnel(b: Bsdf, voh: f32) -> vec3f {
+    if has_film(b) && b.f0 > 0.0 {
+        let root = sqrt(clamp(b.f0, 0.0, 0.999));
+        return film_reflectance(voh, b.film, clear_index((1.0 + root) / (1.0 - root)));
+    }
+    return vec3f(b.f0 + (min(b.f0 * 25.0, 1.0) - b.f0) * pow5(1.0 - voh));
+}
+/// The part of the light that glass reflects for each color, and as a chance.
+fn glass_fresnel(b: Bsdf, voh: f32) -> vec4f {
+    let plain = fresnel(voh, b.eta);
+    if !has_film(b) || plain >= 1.0 { return vec4f(plain); }
+    var c = voh; var ior = b.eta;
+    if b.eta < 1.0 {
+        c = sqrt(max(1.0 - (1.0 - voh * voh) / (b.eta * b.eta), 0.0));
+        ior = 1.0 / b.eta;
+    }
+    let color = film_reflectance(c, b.film, clear_index(ior));
+    return vec4f(color, (color.x + color.y + color.z) / 3.0);
+}
+fn dielectric_albedo(b: Bsdf, a: vec2f, c: f32) -> f32 {
+    if has_film(b) { return largest(dielectric_fresnel(b, c)); }
     let single = b.f0 * a.x + min(b.f0 * 25.0, 1.0) * a.y;
     return single * (1.0 + b.f0 * (1.0 / (a.x + a.y) - 1.0));
 }
@@ -242,12 +357,14 @@ fn fiber_density(f: Fibers, wo: vec3f, wi: vec3f) -> f32 {
 }
 /// Coat, specular, glass and fibers. The rest is diffuse.
 fn probabilities(b: Bsdf, c: f32) -> vec4f {
-    let a = albedo(b.alpha, c);
+    let a = albedo(wide_alpha(b), c);
     let coat = coat_albedo(b, c);
     let base = (b.base.x + b.base.y + b.base.z) / 3.0;
-    let dielectric = dielectric_albedo(b, a);
+    let dielectric = dielectric_albedo(b, a, c);
     let plastic = 1.0 - b.metalness - b.transmission;
-    let specular = (base * a.x + a.y) * b.metalness + dielectric * plastic;
+    var metal = base * a.x + a.y;
+    if has_film(b) { let m = metal_fresnel(b, c); metal = (m.x + m.y + m.z) / 3.0; }
+    let specular = metal * b.metalness + dielectric * plastic;
     let diffuse = base * plastic * (1.0 - dielectric) * (1.0 - b.subsurface);
     let has_sheen = any(b.sheen != vec3f(0.0));
     var sheen = 0.0;
@@ -294,8 +411,9 @@ fn glass(b: Bsdf, wo: vec3f, wi: vec3f) -> Scattered {
     let all = glass_albedo(b.alpha, o, b.eta);
     if wi.z > 0.0 {
         let h = normalize(wo + wi);
-        let p = fresnel(dot(wo, h), b.eta) * ggx(wo, wi, h, b.alpha).y;
-        return Scattered(vec3f(p * masking / all), p);
+        let part = glass_fresnel(b, dot(wo, h));
+        let p = ggx(wo, wi, h, vec2f(b.alpha)).y;
+        return Scattered(part.xyz * (p * masking / all), part.w * p);
     }
     var h = normalize(wo + wi * b.eta);
     if h.z < 0.0 { h = -h; }
@@ -304,8 +422,9 @@ fn glass(b: Bsdf, wo: vec3f, wi: vec3f) -> Scattered {
     let d = h.z * h.z * (a2 - 1.0) + 1.0;
     let seen = 2.0 * a2 / (PI * d * d) * voh / (o + root(a2, o));
     let bend = loh + voh / b.eta;
-    let p = (1.0 - fresnel(voh, b.eta)) * seen * -loh / max(bend * bend, 1e-12);
-    return Scattered(sqrt(b.base) * (p * masking / all), p);
+    let part = glass_fresnel(b, voh);
+    let p = seen * -loh / max(bend * bend, 1e-12);
+    return Scattered(sqrt(b.base) * (1.0 - part.xyz) * (p * masking / all), (1.0 - part.w) * p);
 }
 fn scatter(b: Bsdf, wo: vec3f, wi: vec3f) -> Scattered {
     if wo.z <= 0.0 || wi.z == 0.0 { return Scattered(vec3f(0.0), 0.0); }
@@ -318,14 +437,13 @@ fn scatter(b: Bsdf, wo: vec3f, wi: vec3f) -> Scattered {
     if wi.z > 0.0 {
         let h = normalize(wo + wi);
         let voh = clamp(dot(wo, h), 0.0, 1.0);
-        let lobe = ggx(wo, wi, h, b.alpha);
-        let a = albedo(b.alpha, wo.z);
+        let lobe = ggx(wo, wi, h, b.alphas);
+        let a = albedo(wide_alpha(b), wo.z);
         let lost = 1.0 / (a.x + a.y) - 1.0;
-        let metal = schlick(b.base, voh) * (1.0 + b.base * lost) * b.metalness;
+        let metal = metal_fresnel(b, voh) * (1.0 + b.base * lost) * b.metalness;
         let plastic = 1.0 - b.metalness - b.transmission;
-        let mirror = b.f0 + (min(b.f0 * 25.0, 1.0) - b.f0) * pow5(1.0 - voh);
-        let dielectric = mirror * (1.0 + b.f0 * lost) * plastic;
-        let diffuse = b.base * (plastic * (1.0 - dielectric_albedo(b, a)) * (1.0 - b.subsurface) / PI);
+        let dielectric = dielectric_fresnel(b, voh) * (1.0 + b.f0 * lost) * plastic;
+        let diffuse = b.base * (plastic * (1.0 - dielectric_albedo(b, a, wo.z)) * (1.0 - b.subsurface) / PI);
         f += ((metal + dielectric) * lobe.x + diffuse) * wi.z;
         density += shares.y * lobe.y + max(1.0 - shares.x - shares.y - shares.z - shares.w, 0.0) * wi.z / PI;
     }
@@ -342,7 +460,7 @@ fn scatter(b: Bsdf, wo: vec3f, wi: vec3f) -> Scattered {
         f *= 1.0 - coat_albedo(b, wo.z);
         if wi.z > 0.0 {
             let h = normalize(wo + wi);
-            let top = ggx(wo, wi, h, b.coat_alpha);
+            let top = ggx(wo, wi, h, vec2f(b.coat_alpha));
             let coat = (0.04 + 0.96 * pow5(1.0 - clamp(dot(wo, h), 0.0, 1.0))) * b.coat;
             f += coat * top.x * wi.z;
             density += shares.x * top.y;
@@ -356,9 +474,11 @@ fn choose(b: Bsdf, wo: vec3f) -> vec3f {
     let pick = random();
     let r = random2();
     if pick < p.x + p.y + p.z {
-        let h = visible_normal(wo, select(b.alpha, b.coat_alpha, pick < p.x), r);
+        var alpha = vec2f(b.alpha);
+        if pick < p.x { alpha = vec2f(b.coat_alpha); } else if pick < p.x + p.y { alpha = b.alphas; }
+        let h = visible_normal(wo, alpha, r);
         let c = dot(wo, h);
-        if pick >= p.x + p.y && (pick - p.x - p.y) / p.z >= fresnel(c, b.eta) {
+        if pick >= p.x + p.y && (pick - p.x - p.y) / p.z >= glass_fresnel(b, c).w {
             let behind = sqrt(max(1.0 - (1.0 - c * c) / (b.eta * b.eta), 0.0));
             let down = h * (c / b.eta - behind) - wo / b.eta;
             return select(vec3f(0.0), down, down.z < 0.0);
@@ -383,16 +503,20 @@ fn cosine(r: vec2f) -> vec3f {
 fn light_below(b: Bsdf, c: f32) -> vec2f {
     if b.subsurface <= 0.0 || c <= 0.0 { return vec2f(0.0); }
     var light = (1.0 - b.metalness - b.transmission) * b.subsurface
-        * (1.0 - dielectric_albedo(b, albedo(b.alpha, c))) * (1.0 - coat_albedo(b, c));
+        * (1.0 - dielectric_albedo(b, albedo(wide_alpha(b), c), c)) * (1.0 - coat_albedo(b, c));
     if any(b.sheen != vec3f(0.0)) {
         light *= 1.0 - max(b.sheen.x, max(b.sheen.y, b.sheen.z)) * fibers(c, b.sheen_roughness).albedo;
     }
     let part = light * max(b.base.x, max(b.base.y, b.base.z));
     return vec2f(light, min(part / (part + 0.15), 0.95));
 }
-fn pane(m: Material, c: f32) -> f32 {
+fn pane(m: Material, c: f32) -> vec3f {
+    let amount = clamp(m.transmission, 0.0, 1.0);
+    if EFFECTS && m.marks.z > 0.0 {
+        return (1.0 - film_reflectance(abs(c), vec2f(m.marks.z, clamp(m.marks.w, 1.0, 3.0)), clear_index(1.0))) * amount;
+    }
     let once = fresnel(abs(c), clamp(m.ior, 1.01, 3.0));
-    return (1.0 - 2.0 * once / (1.0 + once)) * clamp(m.transmission, 0.0, 1.0);
+    return vec3f((1.0 - 2.0 * once / (1.0 + once)) * amount);
 }
 
 // ---- the sky, `sky.rs`
@@ -480,7 +604,7 @@ struct Point {
     position: vec3f, material: u32,
     face: vec3f, uv: vec2f,
     normal: vec3f, color: vec4f,
-    // The direction of a hair, and how thick it is.
+    // The direction of a hair or of the marks of a brush, and how thick the hair is.
     along: vec3f, width: f32,
 };
 fn point_at(index: u32, w1: f32, w2: f32) -> Point {
@@ -508,6 +632,10 @@ fn point_at(index: u32, w1: f32, w2: f32) -> Point {
         if abs(a.v - b.v) < 1e-6 { p.width = distance(a.position, b.position); }
         if abs(b.v - c.v) < 1e-6 { p.width = max(p.width, distance(b.position, c.position)); }
         if abs(a.v - c.v) < 1e-6 { p.width = max(p.width, distance(a.position, c.position)); }
+    }
+    if EFFECTS && m.marks.x > 0.0 {
+        let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
+        p.along = ((b.position - a.position) * d2.y - (c.position - a.position) * d1.y) * sign(d1.x * d2.y - d1.y * d2.x);
     }
     if m.maps.w != NONE && (m.bits & HAS_UV) != 0u {
         let e1 = b.position - a.position; let e2 = c.position - a.position;
@@ -559,14 +687,28 @@ fn surface(p: Point, base: vec3f, entering: bool) -> Bsdf {
     let f0 = (ior - 1.0) / (ior + 1.0);
     var b = Bsdf(clamp(base, vec3f(0.0), vec3f(1.0)), clamp(metalness, 0.0, 1.0), r * r,
         f0 * f0 * clamp(m.specular, 0.0, 1.0), clamp(m.coat, 0.0, 1.0), c * c, 0.0, 1.5,
-        clamp(m.subsurface, 0.0, 1.0), clamp(m.sheen, vec3f(0.0), vec3f(1.0)), m.sheen_roughness);
+        clamp(m.subsurface, 0.0, 1.0), clamp(m.sheen, vec3f(0.0), vec3f(1.0)), m.sheen_roughness,
+        vec2f(r * r), vec2f(0.0));
+    if EFFECTS {
+        let aspect = sqrt(1.0 - 0.9 * clamp(m.marks.x, 0.0, 1.0));
+        b.alphas = clamp(vec2f(b.alpha / aspect, b.alpha * aspect), vec2f(0.002025), vec2f(1.0));
+        b.film = vec2f(m.marks.z, clamp(m.marks.w, 1.0, 3.0));
+    }
     if m.transmission <= 0.0 { return b; }
     if (m.bits & THIN) != 0u {
-        if m.transmission >= 1.0 { return Bsdf(vec3f(1.0), 1.0, r * r, 0.0, 0.0, 0.002025, 0.0, 1.5, 0.0, vec3f(0.0), 0.5); }
+        if m.transmission >= 1.0 {
+            b = exit_bsdf();
+            b.metalness = 1.0; b.alpha = r * r; b.alphas = vec2f(r * r);
+        }
         return b;
     }
     b.transmission = clamp(m.transmission, 0.0, 1.0) * (1.0 - b.metalness);
-    let index = clamp(m.ior, 1.01, 3.0);
+    var ior_here = m.ior;
+    if EFFECTS && wave > 0.0 && m.dispersion > 0.0 {
+        let bend = 523655.0 / (wave * wave) - 1.5168;
+        ior_here = max(m.ior + (m.ior - 1.0) * m.dispersion * 0.05 * bend, 1.0);
+    }
+    let index = clamp(ior_here, 1.01, 3.0);
     b.eta = select(1.0 / index, index, entering);
     if !entering && b.transmission > 0.0 { b.coat = 0.0; }
     return b;
@@ -1104,7 +1246,7 @@ fn walk(p: Point, normal: vec3f, face: vec3f, view: vec3f, b: Bsdf) -> Exit {
     let density = 1.0 / max(materials[p.material].radius, vec3f(1e-6));
     let axes = basis(normal);
     let wo = vec3f(dot(view, axes.t), dot(view, axes.b), dot(view, normal));
-    let h = visible_normal(wo, b.alpha, random2());
+    let h = visible_normal(wo, vec2f(b.alpha), random2());
     let eta = clamp(materials[p.material].ior, 1.01, 3.0);
     let c = dot(wo, h);
     let d = h * (c / eta - sqrt(max(1.0 - (1.0 - c * c) / (eta * eta), 0.0))) - wo / eta;
@@ -1208,6 +1350,7 @@ fn photon(index: u32) {
     if bright <= 0.0 { return; }
     var direction = -toward;
     var inside = vec3f(0.0);
+    wave = 0.0;
     for (var step = 0u; step <= u.run.w; step++) {
         rng_dimension = (step + 1u) << 16u;
         let m = materials[p.material];
@@ -1218,6 +1361,7 @@ fn photon(index: u32) {
         let axes = basis(n);
         let wo = -vec3f(dot(direction, axes.t), dot(direction, axes.b), dot(direction, n));
         if wo.z <= 0.0 { return; }
+        flux *= split(m);
         let b = surface(p, base_color(p).xyz, entering);
         let wi = choose(b, wo);
         let s = scatter(b, wo, wi);
@@ -1242,8 +1386,10 @@ fn photon(index: u32) {
             var passes = (next.bits & ADDITIVE) != 0u;
             if !passes && (next.bits & BLENDED) != 0u { passes = random() >= base.w; }
             if !passes && (next.bits & THIN) != 0u {
-                if random() >= pane(next, dot(p.face, direction)) { return; }
-                flux *= base.xyz;
+                let part = pane(next, dot(p.face, direction));
+                let chance = (part.x + part.y + part.z) / 3.0;
+                if random() >= chance { return; }
+                flux *= base.xyz * part / chance;
                 passes = true;
             }
             if !passes { landed = true; break; }
@@ -1286,6 +1432,15 @@ fn gather(p: Point, f: Frame) -> vec3f {
     return sum * (2.0 / (PI * r * r));
 }
 
+/// The axes along the surface. Highlights on brushed metal are long along the first one.
+fn marked(m: Material, p: Point, n: vec3f) -> Basis {
+    let plain = basis(n);
+    if !EFFECTS || m.marks.x <= 0.0 { return plain; }
+    var along = safe_normal(p.along - n * dot(n, p.along));
+    if dot(along, along) < 0.5 { along = plain.t; }
+    let t = along * cos(m.marks.y) + cross(n, along) * sin(m.marks.y);
+    return Basis(t, cross(n, t));
+}
 fn unit(c: vec3f) -> vec3f { return clamp(c, vec3f(0.0), vec3f(1.0)); }
 
 fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
@@ -1301,6 +1456,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     guide_albedo = vec3f(0.0); guide_normal = vec3f(0.0);
     var open = 1.0; var travelled = 0.0; var start = origin;
     var before = vec4f(0.0); var catch_opacity = -1.0;
+    wave = 0.0;
     is_paper = false; is_air = false; is_hair = false; shade = vec4f(0.0); caught = vec2f(0.0);
     loop {
         if fresh { fresh = false; rng_dimension = (bounce + 1u) << 16u; }
@@ -1412,8 +1568,11 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         var passes = (m.bits & ADDITIVE) != 0u;
         if !passes && (m.bits & BLENDED) != 0u { passes = random() >= base.w; }
         if !passes && is_pane {
-            passes = random() < pane(m, dot(p.face, direction));
-            if passes { throughput *= base.xyz; }
+            let part = pane(m, dot(p.face, direction));
+            let chance = (part.x + part.y + part.z) / 3.0;
+            passes = random() < chance;
+            if passes { throughput *= base.xyz * part / chance; }
+            else if EFFECTS && m.marks.z > 0.0 { throughput *= (1.0 - part) / (1.0 - chance); }
         }
         if passes && passed < 64u {
             passed++;
@@ -1435,6 +1594,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         f.face = select(p.face, -p.face, dot(p.face, view) < 0.0);
         f.n = select(p.normal, -p.normal, dot(p.normal, f.face) < 0.0);
         if dot(f.n, view) <= 1e-3 { f.n = f.face; }
+        throughput *= split(m);
         f.bsdf = surface(p, base.xyz, entering);
         if !guided {
             mirrors *= unit((f.bsdf.base + glow) * (1.0 - fog) + mist);
@@ -1479,12 +1639,12 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
                 f.face = select(-p.face, p.face, entering);
                 f.n = f.face;
                 toward = f.face;
-                f.bsdf = Bsdf(vec3f(1.0), 0.0, 1.0, 0.0, 0.0, 0.002025, 0.0, 1.5, 0.0, vec3f(0.0), 0.5);
+                f.bsdf = exit_bsdf();
             } else {
                 throughput /= 1.0 - below.y;
             }
         }
-        let axes = basis(f.n);
+        let axes = marked(m, p, f.n);
         f.t = axes.t; f.b = axes.b;
         f.wo = to_local(f, toward);
         let casts = has_photons && (m.bits & LENS) != 0u;

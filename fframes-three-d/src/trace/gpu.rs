@@ -97,12 +97,14 @@ struct Material {
     bits: u32,
     transmission: f32,
     ior: f32,
-    pad: f32,
+    dispersion: f32,
     absorption: [f32; 4],
     /// The radius of the light under the surface and its amount.
     subsurface: [f32; 4],
     /// The color of the fibers and their roughness.
     sheen: [f32; 4],
+    /// The marks of a brush and their direction, the thickness and the refractive index of a film.
+    marks: [f32; 4],
 }
 
 #[repr(C)]
@@ -326,12 +328,18 @@ impl SceneData {
                     bits: bits.sum(),
                     transmission: m.transmission,
                     ior: m.ior,
-                    pad: 0.0,
+                    dispersion: m.dispersion,
                     absorption: m.absorption().extend(0.0).to_array(),
                     subsurface: m.subsurface_radius.extend(m.subsurface).to_array(),
                     sheen: (m.sheen_color.0 * m.sheen)
                         .extend(m.sheen_roughness)
                         .to_array(),
+                    marks: [
+                        m.anisotropy,
+                        m.anisotropy_rotation,
+                        m.film_thickness.max(0.0),
+                        m.film_ior,
+                    ],
                 }
             })
             .collect();
@@ -801,8 +809,10 @@ impl Device {
                 resource,
             })
             .collect();
-        let has_hair = tracer.world.draws.iter().any(|d| d.material.hair);
-        let effects = has_hair
+        let special = |m: &crate::Material| {
+            m.hair || m.anisotropy > 0.0 || m.film_thickness > 0.0 || m.dispersion > 0.0
+        };
+        let effects = (tracer.world.draws.iter()).any(|d| special(d.material))
             || !data.casters.is_empty()
             || tracer.fog.is_some()
             || tracer.air.is_some()

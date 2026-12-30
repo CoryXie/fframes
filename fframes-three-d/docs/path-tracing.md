@@ -156,8 +156,9 @@ ends after the samples that the GPU works on, about 60 ms.
 | brushed (marks in several directions) | 2.9 % | 5.8 % |
 | films (oil, oxides on metal, coated glass) | 0.03 % | 1.8 % |
 | rainbow (a prism and a ball that split light) | 0.09 % | 4.7 % |
+| smoke (a cloud, a dark plume and a fire) | 0.03 % | 0.3 % |
 
-The last three rows are of the GPU. Brushed metal is brighter here on purpose: Blender loses up to
+The last four rows are of the GPU. Brushed metal is brighter here on purpose: Blender loses up to
 15 % of its light. With the energy term of Blender the difference is 0.10 % and 0.9 %. With `--features gpu` the other scenes run there too, in the order of the table: 0.15 %, 0.20 %,
 0.05 %, 0.59 %, 0.21 %, 0.18 %, 0.23 %, 0.04 %, 0.20 %, 0.01 %, 1.03 %, 0.15 % and 0.06 % for the mean, and 1.0 %, 2.0 %,
 0.4 %, 1.1 %, 1.5 %, 3.0 %, 1.2 %, 0.3 %, 0.6 %, 0.1 %, 1.7 %, 1.7 % and 2.0 % for the blocks. The CPU and the GPU take the same random
@@ -247,7 +248,14 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | Adaptive sampling (`noise`, `PathTracing::until_clean`) | `clean_blocks_stop_early`, and less time for the same error | Done, opt-in, see below |
 | Copies share their triangles on the GPU: `Node::instanced`, and nodes with the same `Arc<Geometry>` | `copies_that_share_triangles_look_the_same`, and `a_forest_fits_into_the_memory`: 200 million triangles, three frames in 1.8 s | Done. The CPU still copies them |
 | `Geometry::subdivide` (Loop), `tessellate` and `displace` | Closed forms in `surface.rs`: the limit surface, volumes, heights and slopes, no holes | Done |
-| Smoke, fire and clouds | G1 | Open |
+| Smoke, clouds and fire: `Scene::smoke`, `Smoke::{new, with_heat, cloud, plume, fire}` | G1, `light_gets_through_as_beer_says`, `fire_shines_for_each_meter`, `a_white_cloud_vanishes_in_a_white_sky`, `smoke_throws_a_shadow_and_fire_lights_the_floor` | Done, see the scene smoke |
+
+Smoke is a grid of densities. Light goes as if each block of 8 x 8 x 8 cells were as thick as its
+thickest cell, and at each stop a dice tells whether something is there (delta tracking), so no
+step is too long and no detail gets lost. Shadow rays count the part that gets through at each stop
+(ratio tracking). Both are right in the mean. A path may meet smoke 64 times more than surfaces,
+because clouds are bright only then. The picture of the scene smoke with 8192 samples takes 13 s,
+and Blender takes 34 s for it.
 
 Adaptive sampling looks at the grain of each block of 8 x 8 pixels after 32 samples and then after
 every 16. A block stops when it and the eight around it are clean. At 1280 x 720 with the denoiser

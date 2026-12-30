@@ -34,7 +34,7 @@ struct Uniforms {
     first: u32, noise: f32,
     air_min: vec3f, air_density: f32,
     air_max: vec3f, air_forward: f32,
-    air_color: vec4f,
+    air_color: vec3f, volumes: u32,
     // The number of triangles that photons start at, their area for each photon and lamp, how
     // near a photon has to be, and the seed of the round.
     casters: u32, caster_area: f32, photon_radius: f32, round: u32,
@@ -68,6 +68,10 @@ const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128
 struct Map { offset: u32, width: u32, height: u32, srgb: u32, repeat: vec2f, shift: vec2f,
     // The number of a material that the texture changes, and how.
     value: u32, channel: u32, low: f32, pad: u32 };
+// Smoke in a box: the rows of the matrix from the world to cells, and the light of fire by its heat.
+struct Volume { rows: array<vec4f, 3>, color: vec3f, forward: f32, size: vec3u, density: f32,
+    blocks: vec3u, looks: f32, first_cell: u32, first_block: u32, burns: u32, pad: u32,
+    ramp: array<vec4f, 32> };
 // A mesh that shares its triangles with others: the rows of its matrices to world space for places
 // and for normals, its first triangle, the number of that when all copies are counted, its
 // material, and -1 when it is mirrored.
@@ -118,6 +122,10 @@ struct Light {
 // 1 for each block of 8 x 8 pixels that is clean.
 @group(0) @binding(18) var<storage, read_write> clean: array<u32>;
 @group(0) @binding(19) var<storage, read> copies: array<Placed>;
+@group(0) @binding(20) var<storage, read> volumes: array<Volume>;
+// The density and the heat of each cell, and the largest ones of each block of cells.
+@group(0) @binding(21) var<storage, read> cells: array<u32>;
+@group(0) @binding(22) var<storage, read> cell_blocks: array<vec2f>;
 
 // Fog, air, particles, shadow catchers, hair, brushed metal, films, rainbows and maps of
 // numbers. Without them the shader is faster.
@@ -848,9 +856,11 @@ fn find(origin: vec3f, direction: vec3f, end: f32, camera_ray: bool) -> Hit {
 }
 /// The part of the light that gets through what lies on the ray.
 fn visibility(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
-    let light = through_surfaces(origin, direction, end);
-    if !EFFECTS || (u.flags & 16u) == 0u || all(light == vec3f(0.0)) { return light; }
-    return light * clearness(origin, direction, end);
+    var light = through_surfaces(origin, direction, end);
+    if !EFFECTS || all(light == vec3f(0.0)) { return light; }
+    if (u.flags & 16u) != 0u { light *= clearness(origin, direction, end); }
+    if u.volumes > 0u && any(light != vec3f(0.0)) { light *= through_smoke(origin, direction, end); }
+    return light;
 }
 fn through_surfaces(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
     if (u.flags & 4u) == 0u { return vec3f(select(1.0, 0.0, is_blocked(origin, direction, end))); }
@@ -1000,13 +1010,15 @@ fn air_sample(origin: vec3f, direction: vec3f, part: vec2f, r: vec2f) -> vec2f {
     }
     return vec2f(t, density);
 }
+// Whether light goes on ahead in the air or the smoke where the path is.
+var<private> forward: f32;
 fn air_phase(c: f32) -> f32 {
-    let g = u.air_forward;
+    let g = forward;
     let d = max(1.0 + g * g - 2.0 * g * c, 1e-6);
     return (1.0 - g * g) / (4.0 * PI * d * sqrt(d));
 }
 fn air_turn(direction: vec3f, r: vec2f) -> vec3f {
-    let g = u.air_forward;
+    let g = forward;
     var c = 1.0 - 2.0 * r.x;
     if abs(g) >= 1e-3 {
         let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * r.x);
@@ -1015,6 +1027,131 @@ fn air_turn(direction: vec3f, r: vec2f) -> vec3f {
     let s = sqrt(max(1.0 - c * c, 0.0));
     let axes = basis(direction);
     return axes.t * (s * cos(TAU * r.y)) + axes.b * (s * sin(TAU * r.y)) + direction * c;
+}
+
+// ---- smoke, `smoke.rs`
+
+var<private> dice: u32;
+fn start_dice() { dice = hash(hash(rng_pixel ^ 0x6d2b79f5u) ^ rng_sample); }
+fn roll() -> vec2f {
+    let a = hash(dice);
+    dice = hash(a + 1u);
+    return vec2f(f32(a >> 8u), f32(dice >> 8u)) / 16777216.0;
+}
+struct March { volume: u32, origin: vec3f, direction: vec3f, at: f32, end: f32 };
+fn start_march(volume: u32, from_: vec3f, to: vec3f, end: f32) -> March {
+    let v = volumes[volume].rows;
+    let o = vec4f(from_, 1.0); let d = vec4f(to, 0.0);
+    let origin = vec3f(dot(v[0], o), dot(v[1], o), dot(v[2], o));
+    let direction = vec3f(dot(v[0], d), dot(v[1], d), dot(v[2], d));
+    let a = -origin / direction;
+    let b = (vec3f(volumes[volume].size) - origin) / direction;
+    let low = min(a, b); let high = max(a, b);
+    return March(volume, origin, direction, max(max(low.x, max(low.y, low.z)), 0.0),
+        min(min(high.x, min(high.y, high.z)), end));
+}
+/// The end of the next part of the ray, and the largest density and heat there.
+fn next_part(m: March) -> vec3f {
+    let last = vec3f(volumes[m.volume].blocks) - 1.0;
+    let ahead = m.at + 1e-3 / length(m.direction);
+    let block = clamp(floor((m.origin + m.direction * ahead) / 8.0), vec3f(0.0), last);
+    let sides = (block + select(vec3f(0.0), vec3f(1.0), m.direction > vec3f(0.0))) * 8.0;
+    let ways = select((sides - m.origin) / m.direction, vec3f(1e30), m.direction == vec3f(0.0));
+    let end = min(max(min(ways.x, min(ways.y, ways.z)), ahead), m.end);
+    let b = vec3u(block); let n = volumes[m.volume].blocks;
+    return vec3f(end, cell_blocks[volumes[m.volume].first_block + (b.z * n.y + b.y) * n.x + b.x]);
+}
+fn cell_at(volume: u32, at: vec3i) -> vec2f {
+    let n = volumes[volume].size;
+    let c = vec3u(clamp(at, vec3i(0), vec3i(n) - 1));
+    return unpack2x16float(cells[volumes[volume].first_cell + (c.z * n.y + c.y) * n.x + c.x]);
+}
+/// The density and the heat on the ray.
+fn smoke_at(m: March, t: f32) -> vec2f {
+    let p = m.origin + m.direction * t - 0.5;
+    let low = floor(p); let f = p - low; let c = vec3i(low);
+    let a = mix(mix(cell_at(m.volume, c), cell_at(m.volume, c + vec3i(1, 0, 0)), f.x),
+        mix(cell_at(m.volume, c + vec3i(0, 1, 0)), cell_at(m.volume, c + vec3i(1, 1, 0)), f.x), f.y);
+    let b = mix(mix(cell_at(m.volume, c + vec3i(0, 0, 1)), cell_at(m.volume, c + vec3i(1, 0, 1)), f.x),
+        mix(cell_at(m.volume, c + vec3i(0, 1, 1)), cell_at(m.volume, c + vec3i(1, 1, 1)), f.x), f.y);
+    return mix(a, b, f.z);
+}
+/// Where light meets something before `end`, or `end`.
+fn meet_smoke(volume: u32, from_: vec3f, to: vec3f, end: f32, r: f32) -> f32 {
+    var m = start_march(volume, from_, to, end);
+    let scale = volumes[volume].density;
+    var left = -log(1.0 - r);
+    while m.at < m.end {
+        let part = next_part(m);
+        let most = part.y * scale;
+        var a = m.at;
+        while most > 0.0 {
+            let way = left / most;
+            if a + way >= part.x { left -= (part.x - a) * most; break; }
+            a += way;
+            let q = roll();
+            if q.x * most < smoke_at(m, a).x * scale { return a; }
+            left = -log(1.0 - q.y);
+        }
+        m.at = part.x;
+    }
+    return end;
+}
+/// The part of the light that gets through all smoke before `end`.
+fn through_smoke(from_: vec3f, to: vec3f, end: f32) -> f32 {
+    if !EFFECTS { return 1.0; }
+    var all = 1.0;
+    for (var i = 0u; i < u.volumes; i++) { all *= smoke_clearness(i, from_, to, end); }
+    return all;
+}
+fn smoke_clearness(volume: u32, from_: vec3f, to: vec3f, end: f32) -> f32 {
+    var m = start_march(volume, from_, to, end);
+    if m.at >= m.end { return 1.0; }
+    let scale = volumes[volume].density;
+    var clear = 1.0;
+    var left = -log(1.0 - roll().x);
+    while m.at < m.end {
+        let part = next_part(m);
+        let most = part.y * scale;
+        var a = m.at;
+        while most > 0.0 {
+            let way = left / most;
+            if a + way >= part.x { left -= (part.x - a) * most; break; }
+            a += way;
+            clear *= 1.0 - smoke_at(m, a).x * scale / most;
+            let q = roll();
+            if clear < 0.1 {
+                if q.x < 0.5 { return 0.0; }
+                clear *= 2.0;
+            }
+            left = -log(1.0 - q.y);
+        }
+        m.at = part.x;
+    }
+    return clear;
+}
+/// The light of a fire on the ray before `end`.
+fn fire_glow(volume: u32, from_: vec3f, to: vec3f, end: f32) -> vec3f {
+    var light = vec3f(0.0);
+    var m = start_march(volume, from_, to, end);
+    if m.at >= m.end { return light; }
+    var left = -log(1.0 - roll().x);
+    while m.at < m.end {
+        let part = next_part(m);
+        let often = part.z * volumes[volume].looks;
+        var a = m.at;
+        while often > 0.0 {
+            let way = left / often;
+            if a + way >= part.x { left -= (part.x - a) * often; break; }
+            a += way;
+            let x = clamp(smoke_at(m, a).y, 0.0, 1.0) * 31.0;
+            let i = min(u32(x), 30u);
+            light += mix(volumes[volume].ramp[i], volumes[volume].ramp[i + 1u], x - f32(i)).xyz / often;
+            left = -log(1.0 - roll().x);
+        }
+        m.at = part.x;
+    }
+    return light;
 }
 
 // ---- hair, `hair.rs`
@@ -1412,6 +1549,7 @@ fn photon(index: u32) {
     rng_pixel = hash((0x5bd1e995u ^ u.round) ^ hash(u.run.z));
     rng_sample = index;
     rng_dimension = 0u;
+    start_dice();
     let light = lights[min(u32(random() * f32(u.lights)), u.lights - 1u)];
     let r = random();
     var low = 0u; var high = u.casters - 1u;
@@ -1464,7 +1602,7 @@ fn photon(index: u32) {
             let hit = nearest(origin, direction, 0.0, 1e30);
             if hit.triangle == NONE { return; }
             p = point_at(hit);
-            flux *= exp(-inside * hit.t) * air_clearness(origin, direction, hit.t);
+            flux *= exp(-inside * hit.t) * air_clearness(origin, direction, hit.t) * through_smoke(origin, direction, hit.t);
             let next = material_at(p);
             let base = base_color(p);
             var passes = (next.bits & ADDITIVE) != 0u;
@@ -1540,7 +1678,8 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
     guide_albedo = vec3f(0.0); guide_normal = vec3f(0.0);
     var open = 1.0; var travelled = 0.0; var start = origin;
     var before = vec4f(0.0); var catch_opacity = -1.0;
-    wave = 0.0;
+    wave = 0.0; start_dice();
+    var drift = 0u;
     is_paper = false; is_air = false; is_hair = false; shade = vec4f(0.0); caught = vec2f(0.0);
     loop {
         if fresh { fresh = false; rng_dimension = (bounce + 1u) << 16u; }
@@ -1552,8 +1691,24 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
         }
         // Light in the air before the surface, and where the path meets something there.
         var before_end = catcher.t; var is_met = false;
+        var medium = vec3f(0.0); var in_smoke = false; var ahead = 0.0;
+        if EFFECTS && u.volumes > 0u {
+            for (var i = 0u; i < u.volumes; i++) {
+                let way = meet_smoke(i, origin, direction, before_end, random());
+                if way < before_end {
+                    before_end = way; is_met = true; in_smoke = true;
+                    medium = volumes[i].color; ahead = volumes[i].forward;
+                }
+            }
+            for (var i = 0u; i < u.volumes; i++) {
+                if volumes[i].burns != 0u {
+                    light += limited(throughput * fire_glow(i, origin, direction, before_end), bounce);
+                }
+            }
+        }
         if EFFECTS && u.air_density > 0.0 {
-            let part = air_inside(origin, direction, catcher.t);
+            forward = u.air_forward;
+            let part = air_inside(origin, direction, before_end);
             if part.y > part.x {
                 let place = air_sample(origin, direction, part, random2());
                 var there: Point; var f: Frame;
@@ -1563,9 +1718,12 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
                 let found = direct(there, f, true, true, 1.0);
                 is_air = false;
                 let share = u.air_density * exp(-u.air_density * (place.x - part.x)) / place.y;
-                light += limited(throughput * u.air_color.xyz * found * share, bounce);
+                light += limited(throughput * u.air_color * found * share, bounce);
                 let way = part.x - log(1.0 - random()) / u.air_density;
-                if way < part.y { is_met = true; before_end = way; }
+                if way < part.y {
+                    is_met = true; before_end = way; in_smoke = false;
+                    medium = u.air_color; ahead = u.air_forward;
+                }
             }
         }
         if EFFECTS && u.particles > 0u {
@@ -1578,10 +1736,20 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             if !camera_ray && !(quiet && through) {
                 light += limited(throughput * met_lamps(start, direction, travelled, before_end, density), bounce);
             }
-            if !guided { guided = true; guide_albedo = mirrors * unit(u.air_color.xyz); }
+            if !guided { guided = true; guide_albedo = mirrors * unit(medium); }
             if camera_ray { coverage += open; }
-            if bounce >= u.run.w { break; }
-            throughput *= u.air_color.xyz;
+            throughput *= medium;
+            forward = ahead;
+            if in_smoke {
+                var there: Point; var f: Frame;
+                there.position = origin + direction * before_end;
+                f.face = vec3f(0.0); f.wo = direction;
+                is_air = true;
+                light += limited(throughput * direct(there, f, true, true, 1.0), bounce);
+                is_air = false;
+                drift = min(drift + 1u, 64u);
+            }
+            if bounce >= u.run.w + drift { break; }
             let next = air_turn(direction, random2());
             density = air_phase(dot(direction, next));
             env_intensity = 1.0;
@@ -1696,7 +1864,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             let s = scatter_hair(next);
             let behind = leave(p.position, f.face, next);
             is_hair = false;
-            if bounce >= u.run.w || !(s.density > 0.0 && s.density < 1e30) { break; }
+            if bounce >= u.run.w + drift || !(s.density > 0.0 && s.density < 1e30) { break; }
             throughput *= s.f / s.density;
             density = s.density;
             env_intensity = m.env_intensity;
@@ -1740,7 +1908,7 @@ fn radiance(ray_origin: vec3f, ray_direction: vec3f, ray_end: f32) -> vec4f {
             through = false;
             if quiet { light += limited(throughput * gather(p, f) * inside.w, bounce); }
         }
-        if bounce >= u.run.w || f.wo.z <= 0.0 { break; }
+        if bounce >= u.run.w + drift || f.wo.z <= 0.0 { break; }
 
         let wi = choose(f.bsdf, f.wo);
         let s = scatter(f.bsdf, f.wo, wi);

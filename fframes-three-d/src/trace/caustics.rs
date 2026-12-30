@@ -218,7 +218,8 @@ impl Tracer<'_> {
             direction: toward,
             max: lamp.distance,
         };
-        flux *= self.visibility(&ray);
+        let dice = rng.dice();
+        flux *= self.visibility(&ray, &dice);
         let bright = flux.max_element();
         if bright <= 0.0 {
             return None;
@@ -276,7 +277,10 @@ impl Tracer<'_> {
                 };
                 hit = self.bvh.intersect(&ray, |_| true)?;
                 point = self.point_at(&hit);
-                flux *= (-inside * hit.t).exp() * self.clearness(origin, direction, hit.t);
+                let part = super::Ray { max: hit.t, ..ray };
+                flux *= (-inside * hit.t).exp()
+                    * self.clearness(origin, direction, hit.t)
+                    * self.through_smoke(&part, &dice);
                 let material = &*self.material(&point);
                 let (base, alpha) = self.base(&point);
                 let mut passes = material.blending == Blending::Additive

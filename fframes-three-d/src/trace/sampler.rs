@@ -6,6 +6,8 @@ use std::f32::consts::TAU;
 
 use glam::{Vec2, Vec3, vec3};
 
+use super::smoke::Dice;
+
 /// The numbers of one light path: points of the Sobol sequence with Owen scrambling (Burley
 /// 2020, Ahmed 2024).
 ///
@@ -57,6 +59,11 @@ impl Quick {
 }
 
 impl Rng {
+    /// The dice for smoke of this sample.
+    pub fn dice(&self) -> Dice {
+        Dice::new(self.pixel, self.sample)
+    }
+
     pub fn quick(&self) -> Quick {
         Quick(hash(hash(self.pixel ^ self.dimension) ^ self.sample))
     }

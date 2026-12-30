@@ -4,7 +4,7 @@ use std::sync::Arc;
 use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::math::{Aabb, euler};
-use crate::{Blending, Environment, Geometry, Light, Material, Rgb};
+use crate::{Blending, Environment, Geometry, Light, Material, Rgb, Smoke};
 
 /// The handle of a node in a [`Scene`].
 ///
@@ -488,6 +488,8 @@ pub struct Scene {
     pub fog: Option<Fog>,
     /// Air that shows beams of light, for path tracing. Default `None`.
     pub air: Option<Air>,
+    /// Smoke, clouds and fires, see [`Smoke`].
+    pub smoke: Vec<Smoke>,
     /// The plane that materials with [`Material::reflection`] mirror. Default `None`.
     pub reflector: Option<Reflector>,
 }
@@ -582,6 +584,12 @@ impl Scene {
     /// Sets the fog.
     pub fn fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
+        self
+    }
+
+    /// Adds smoke, a cloud or a fire, see [`Smoke`].
+    pub fn smoke(mut self, smoke: Smoke) -> Self {
+        self.smoke.push(smoke);
         self
     }
 

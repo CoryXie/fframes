@@ -130,8 +130,13 @@ pub(crate) fn split(u: f32) -> (f32, Vec3) {
     (w, color(w) / density)
 }
 
-/// The part of red, green and blue in daylight for each nanometer (Wyman 2013).
+/// The part of red, green and blue in daylight for each nanometer.
 fn color(w: f32) -> Vec3 {
+    matching(w) * ((560.0 / w).powi(5) / ((2212.18 / w).exp() - 1.0))
+}
+
+/// How red, green and blue light of a wavelength looks to the eye (Wyman 2013).
+pub(crate) fn matching(w: f32) -> Vec3 {
     let bell = |weight: f32, place: f32, left: f32, right: f32| {
         let width = if w < place { left } else { right };
         weight * (-0.5 * ((w - place) / width).powi(2)).exp()
@@ -140,11 +145,10 @@ fn color(w: f32) -> Vec3 {
         - bell(0.065, 501.1, 20.4, 26.2);
     let y = bell(0.821, 568.8, 46.9, 40.5) + bell(0.286, 530.9, 16.3, 31.1);
     let z = bell(1.217, 437.0, 11.8, 36.0) + bell(0.681, 459.0, 26.0, 13.8);
-    let day = (560.0 / w).powi(5) / ((2212.18 / w).exp() - 1.0);
     let red = 1.491_3 * x - 0.707_4 * y - 0.229_4 * z;
     let green = -0.472_2 * x + 0.914 * y + 0.020_25 * z;
     let blue = 0.025_78 * x - 0.094_53 * y + 0.489_8 * z;
-    vec3(red, green, blue) * day
+    vec3(red, green, blue)
 }
 
 #[cfg(test)]

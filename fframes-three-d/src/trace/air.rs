@@ -1,7 +1,7 @@
 //! Air that catches light. Light meets something in it at random distances and goes on in
 //! another direction.
 
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::TAU;
 
 use glam::{Vec2, Vec3};
 
@@ -94,17 +94,9 @@ pub(crate) fn sample(
     (t, density)
 }
 
-/// The part of the light that goes on at an angle with the cosine `cos` (Henyey and Greenstein
-/// 1941), which is also the density of [`turn`].
-pub(crate) fn phase(air: &Air, cos: f32) -> f32 {
-    let g = air.forward.clamp(-0.99, 0.99);
-    let d = (1.0 + g * g - 2.0 * g * cos).max(1e-6);
-    (1.0 - g * g) / (4.0 * PI * d * d.sqrt())
-}
-
 /// The next direction of light that came in `direction`.
-pub(crate) fn turn(air: &Air, direction: Vec3, u: Vec2) -> Vec3 {
-    let g = air.forward.clamp(-0.99, 0.99);
+pub(crate) fn turn(forward: f32, direction: Vec3, u: Vec2) -> Vec3 {
+    let g = forward.clamp(-0.99, 0.99);
     let cos = if g.abs() < 1e-3 {
         1.0 - 2.0 * u.x
     } else {
@@ -118,21 +110,23 @@ pub(crate) fn turn(air: &Air, direction: Vec3, u: Vec2) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::PI;
+
     use super::super::sampler::Rng;
+    use super::super::smoke::phase;
     use super::*;
     use crate::vec3;
 
     #[test]
     fn turns_follow_the_phase() {
         for forward in [-0.4, 0.0, 0.8] {
-            let air = Air::new(1.0, Vec3::splat(-1.0), Vec3::ONE).forward(forward);
             let n = 20_000;
             let axis = vec3(0.6, 0.0, 0.8);
             let (mut mean, mut all) = (0.0, 0.0);
             for i in 0..n {
                 let mut rng = Rng::new(3, i, 0);
-                mean += turn(&air, axis, rng.next2()).dot(axis) / n as f32;
-                all += phase(&air, 1.0 - 2.0 * rng.next()) * 4.0 * PI / n as f32;
+                mean += turn(forward, axis, rng.next2()).dot(axis) / n as f32;
+                all += phase(forward, 1.0 - 2.0 * rng.next()) * 4.0 * PI / n as f32;
             }
             assert!((mean - forward).abs() < 0.01, "{mean} {forward}");
             assert!((all - 1.0).abs() < 0.02, "{all}");

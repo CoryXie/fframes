@@ -541,8 +541,41 @@ fn rainbow() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// A cloud, a dark plume and a fire over the ground in the sun.
+fn smoke() -> (Scene, Camera) {
+    let cloud = Smoke::cloud(vec3(-2.3, 0.9, -0.8), vec3(-0.1, 2.1, 0.8), 64, 2).density(0.35);
+    let plume = Smoke::plume(vec3(0.0, 0.0, -0.6), vec3(1.2, 2.4, 0.6), 64, 1.0)
+        .color(gray(0.6))
+        .forward(0.3)
+        .density(1.5);
+    let mut fire = Smoke::fire(vec3(1.2, 0.0, 0.0), vec3(2.2, 1.4, 1.0), 48, 0.7);
+    // As much light as heat, which is simple to do in Blender.
+    fire.glow = vec![Rgb::BLACK, Rgb::linear(8.0, 3.0, 0.6)];
+    fire.color = gray(0.2);
+    let mut scene = Scene::new()
+        .background(Background::Environment { blur: 0.0 })
+        .smoke(cloud)
+        .smoke(plume)
+        .smoke(fire);
+    scene.add(Node::light(Light::ambient(
+        Rgb::linear(0.35, 0.5, 0.8),
+        PI * 0.4,
+    )));
+    let sun = Light::sun(Rgb::linear(1.0, 0.92, 0.8), 3.0, vec3(-1.0, 2.0, 1.2));
+    scene.add(Node::light(sun.softness(3f32.to_radians())));
+    scene.add(Node::mesh(
+        Geometry::cuboid(20.0, 0.02, 20.0).translate(0.0, -0.01, 0.0),
+        Material::standard(gray(0.4)).specular(0.0),
+    ));
+    let camera = Camera::perspective(32.0)
+        .at(0.0, 1.5, 6.0)
+        .look_at(vec3(0.0, 1.0, 0.0));
+    (scene, camera)
+}
+
 type Build = fn() -> (Scene, Camera);
-const SCENES: [(&str, Build); 16] = [
+const SCENES: [(&str, Build); 17] = [
+    ("smoke", smoke),
     ("brushed", brushed),
     ("films", films),
     ("rainbow", rainbow),
@@ -813,6 +846,11 @@ fn flicker() {
 }
 
 #[test]
+fn smoke_matches_cycles() {
+    compare("smoke");
+}
+
+#[test]
 fn brushed_metal_matches_cycles() {
     compare("brushed");
 }
@@ -989,17 +1027,38 @@ fn export() {
                 list(&[air.bounds.max]),
             )
         });
+        // Each cell of the smoke as density and heat, X first.
+        let mut smoke = Vec::new();
+        for (i, s) in scene.smoke.iter().enumerate() {
+            let (size, cells) = s.cells();
+            let bytes: Vec<u8> = (cells.flat_map(|c| c.to_array()))
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            std::fs::write(dir.join(format!("{name}.{i}.smoke")), bytes).unwrap();
+            let corner = |x: f32| s.transform.transform_point3(Vec3::splat(x));
+            let glow = s.glow.last().map_or(Vec3::ZERO, |c| c.0);
+            smoke.push(format!(
+                r#"{{"size":{size:?},"min":{},"max":{},"density":{},"color":{},"forward":{},"glow":{}}}"#,
+                list(&[corner(0.0)]),
+                list(&[corner(1.0)]),
+                s.density,
+                list(&[s.color.0]),
+                s.forward,
+                list(&[glow]),
+            ));
+        }
         // The radius of the lens, as in the documentation of `Focus::blur`.
         let (aperture, focus) = camera.focus.map_or((0.0, 1.0), |f| {
             let half = (camera.fov.to_radians() * 0.5).tan();
             (f.blur / 540.0 * half * f.distance, f.distance)
         });
         let json = format!(
-            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"particles":[{}],"strands":[{}],"backdrop":{},"air":{air},"lights":[{}],"camera":{{"aperture":{aperture},"focus":{focus},"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
+            r#"{{"name":"{name}","width":{WIDTH},"height":{HEIGHT},"samples":8192,"meshes":[{}],"particles":[{}],"strands":[{}],"backdrop":{},"smoke":[{}],"air":{air},"lights":[{}],"camera":{{"aperture":{aperture},"focus":{focus},"fov":{},"at":{},"right":{},"up":{},"forward":{}}}}}"#,
             meshes.join(","),
             particles.join(","),
             strands.join(","),
             list(&[backdrop]),
+            smoke.join(","),
             lights.join(","),
             camera.fov,
             list(&[camera.position]),

@@ -110,6 +110,7 @@ pub mod math;
 pub mod noise;
 mod render;
 mod scene;
+mod smoke;
 mod strands;
 mod surface;
 mod texture;
@@ -133,6 +134,7 @@ pub use scene::{
     Air, Background, Fog, Instances, Mesh, Node, NodeId, Object, Particle, Particles, Reflector,
     Scene, Skin,
 };
+pub use smoke::Smoke;
 pub use strands::{Fur, Strand};
 pub use texture::Texture;
 pub use trace::PathTracing;

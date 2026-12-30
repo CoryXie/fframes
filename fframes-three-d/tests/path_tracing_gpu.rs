@@ -282,6 +282,25 @@ fn copies() -> (Scene, Camera) {
     (scene, camera)
 }
 
+/// Smoke, a cloud and a fire between everything else.
+fn smoky() -> (Scene, Camera) {
+    let (mut scene, camera) = everything();
+    let sun = Light::sun(Rgb::WHITE, 2.0, vec3(0.4, 1.0, 0.2)).softness(0.02);
+    scene.add(Node::light(sun));
+    let mut plume =
+        Smoke::plume(vec3(-0.4, 0.0, -0.4), vec3(0.4, 1.6, 0.4), 40, 1.7).color(0xc0b0a0);
+    plume.transform = Mat4::from_translation(vec3(-1.2, 0.2, 1.4))
+        * Mat4::from_rotation_z(-0.3)
+        * plume.transform;
+    let cloud = Smoke::cloud(vec3(-0.4, 0.9, 0.9), vec3(1.0, 1.7, 1.9), 40, 3).density(0.3);
+    let fire = Smoke::fire(vec3(0.7, 0.0, 1.4), vec3(1.5, 1.0, 2.2), 40, 0.6);
+    let dust = Air::new(0.1, vec3(-2.5, 0.0, -2.0), vec3(0.5, 2.5, 3.0));
+    (
+        scene.smoke(plume).smoke(cloud).smoke(fire).air(dust),
+        camera,
+    )
+}
+
 fn culled() -> (Scene, Camera) {
     let mut scene = Scene::new();
     let inside = Material::standard(Rgb::linear(0.7, 0.6, 0.5)).side(Side::Back);
@@ -417,8 +436,14 @@ fn clean_blocks_stop_early() {
         error(&some)
     );
     assert!(error(&some) < 0.045, "{}", error(&some));
-    assert!(some_time < all_time);
+    // `adaptive` in cycles.rs measures the time. Here other tests may run next to this one.
+    assert!(some.rgba != all.rgba, "nothing stopped");
     assert!(apart(&picture(128, 1e-6, false).0, &picture(128, 0.0, false).0) < 1e-6);
+}
+
+#[test]
+fn smoke_is_the_same_on_the_gpu() {
+    assert_same("smoky", smoky(), 0.02);
 }
 
 #[test]

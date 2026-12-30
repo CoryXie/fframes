@@ -52,7 +52,8 @@ struct Uniforms {
     air_density: f32,
     air_max: [f32; 3],
     air_forward: f32,
-    air_color: [f32; 4],
+    air_color: [f32; 3],
+    volumes: u32,
     casters: u32,
     caster_area: f32,
     photon_radius: f32,
@@ -126,6 +127,25 @@ struct Map {
     channel: u32,
     low: f32,
     pad: u32,
+}
+
+/// Smoke in a box.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Volume {
+    /// The rows of the matrix from the world to cells.
+    rows: [[f32; 4]; 3],
+    color: [f32; 3],
+    forward: f32,
+    size: [u32; 3],
+    density: f32,
+    blocks: [u32; 3],
+    looks: f32,
+    first_cell: u32,
+    first_block: u32,
+    burns: u32,
+    pad: u32,
+    ramp: [[f32; 4]; crate::smoke::RAMP],
 }
 
 /// A mesh that shares its triangles with others.
@@ -301,6 +321,11 @@ struct SceneData {
     blocks: Vec<(u32, u32)>,
     /// The mesh of each copy in `blocks`.
     block_of: Vec<u32>,
+    volumes: Vec<Volume>,
+    /// The density and the heat of all cells, 16 bits each.
+    cells: Vec<u32>,
+    /// The largest density and heat of all blocks of cells.
+    cell_blocks: Vec<Vec2>,
     sky_texels: Vec<[f32; 4]>,
     sky_size: [u32; 2],
     blurred_offset: u32,
@@ -471,6 +496,32 @@ impl SceneData {
             });
         }
 
+        let (mut cells, mut cell_blocks) = (Vec::new(), Vec::new());
+        let volumes = (tracer.volumes.iter())
+            .map(|v| {
+                let (first_cell, first_block) = (cells.len() as u32, cell_blocks.len() as u32);
+                let pack = |c: &[half::f16; 2]| {
+                    u32::from(c[0].to_bits()) | u32::from(c[1].to_bits()) << 16
+                };
+                cells.par_extend(v.grid.cells.par_iter().map(pack));
+                cell_blocks.extend_from_slice(&v.grid.most);
+                Volume {
+                    rows: [0, 1, 2].map(|i| v.to_cells.row(i).to_array()),
+                    color: v.smoke.color.0.to_array(),
+                    forward: v.smoke.forward.clamp(-0.99, 0.99),
+                    size: v.grid.size.map(|n| n as u32),
+                    density: v.smoke.density,
+                    blocks: v.grid.blocks.map(|n| n as u32),
+                    looks: v.looks,
+                    first_cell,
+                    first_block,
+                    burns: u32::from(v.burns()),
+                    pad: 0,
+                    ramp: v.ramp().map(|c| c.extend(0.0).to_array()),
+                }
+            })
+            .collect();
+
         let sky = &tracer.sky;
         let (sky_size, mut sky_texels) = sky.panorama().map_or(([0; 2], Vec::new()), |p| {
             let texels = p.2.iter().map(|c| c.extend(0.0).to_array()).collect();
@@ -521,6 +572,9 @@ impl SceneData {
             copies,
             blocks,
             block_of,
+            volumes,
+            cells,
+            cell_blocks,
             sky_texels,
             sky_size,
             blurred_offset,
@@ -640,7 +694,7 @@ impl Device {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::include_wgsl!("trace.wgsl"));
         // Both take the same buffers, also those that one of them does not read.
-        let entries: Vec<_> = (0..20)
+        let entries: Vec<_> = (0..23)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -915,6 +969,13 @@ impl Device {
         entries.push(blocks.as_entire_binding());
         let copies = self.buffer(&data.copies, none);
         entries.push(copies.as_entire_binding());
+        let blocks: Vec<[f32; 2]> = data.cell_blocks.iter().map(Vec2::to_array).collect();
+        let smoke = [
+            self.buffer(&data.volumes, none),
+            self.buffer(&data.cells, none),
+            self.buffer(&blocks, none),
+        ];
+        entries.extend(smoke.iter().map(wgpu::Buffer::as_entire_binding));
         let entries: Vec<_> = (entries.into_iter().enumerate())
             .map(|(i, resource)| wgpu::BindGroupEntry {
                 binding: i as u32,
@@ -930,6 +991,7 @@ impl Device {
                 || !m.value_maps.is_empty()
         };
         let effects = (tracer.world.draws.iter()).any(|d| special(d.material))
+            || !data.volumes.is_empty()
             || !data.copies.is_empty()
             || !data.casters.is_empty()
             || tracer.fog.is_some()
@@ -1146,7 +1208,8 @@ fn uniform_values(
         air_density: air.density,
         air_max: air.bounds.max.to_array(),
         air_forward: air.forward.clamp(-0.99, 0.99),
-        air_color: air.color.0.extend(0.0).to_array(),
+        air_color: air.color.0.to_array(),
+        volumes: tracer.volumes.len() as u32,
         casters: data.casters.len() as u32,
         caster_area: (tracer.casters.as_ref()).map_or(0.0, |c| {
             c.choice.total * data.lights.len() as f32 / caustics::PHOTONS as f32

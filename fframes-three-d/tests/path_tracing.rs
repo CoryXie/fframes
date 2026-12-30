@@ -620,6 +620,73 @@ fn white_mist_vanishes_in_a_white_sky() {
     assert_close(middle(&scene, &above(), settings), Vec3::ONE, 0.01);
 }
 
+/// A ball of smoke that is thicker in the middle.
+fn puff(thick: f32) -> Smoke {
+    Smoke::new([32; 3], Vec3::splat(-1.0), Vec3::ONE, |p| {
+        thick * (1.0 - p.length()).max(0.0)
+    })
+}
+
+#[test]
+fn a_white_cloud_vanishes_in_a_white_sky() {
+    let mut scene = Scene::new()
+        .smoke(puff(12.0).forward(0.5))
+        .background(Background::Environment { blur: 0.0 });
+    scene.add(Node::light(Light::ambient(Rgb::WHITE, PI)));
+    let settings = PathTracing {
+        bounces: 64,
+        ..exact(256)
+    };
+    let camera = Camera::perspective(3.0)
+        .at(0.0, 0.0, 6.0)
+        .look_at(Vec3::ZERO);
+    assert_close(middle(&scene, &camera, settings), Vec3::ONE, 0.02);
+    // The dark smoke of a fire takes light away.
+    scene.smoke[0].color = Rgb::BLACK;
+    let depth = 12.0; // The integral of 12 (1 - |x|) from -1 to 1.
+    let found = middle(&scene, &camera, exact(1024));
+    assert!(found.x < 0.01 + (-depth * 0.8f32).exp(), "{found}");
+    scene.smoke[0].density = 0.1;
+    let found = middle(&scene, &camera, exact(1024));
+    assert!((found.x / (-1.2f32).exp() - 1.0).abs() < 0.06, "{found}");
+}
+
+#[test]
+fn smoke_throws_a_shadow_and_fire_lights_the_floor() {
+    let below = |smoke: Smoke, sun: f32| {
+        let mut smoke = smoke;
+        smoke.transform = Mat4::from_translation(vec3(0.0, 1.5, 0.0)) * smoke.transform;
+        let mut scene = Scene::new().smoke(smoke);
+        scene.add(Node::light(Light::sun(Rgb::WHITE, sun, Vec3::Y)));
+        scene.add(Node::mesh(Geometry::floor(4.0, 4.0), matte(0.5)));
+        // The camera is between the smoke and the floor.
+        let camera = Camera::perspective(8.0)
+            .at(0.0, 0.4, 0.4)
+            .look_at(Vec3::ZERO);
+        middle(&scene, &camera, exact(4096))
+    };
+    // Only what gets straight through, because black smoke scatters nothing.
+    let shadow = below(puff(1.5).color(Rgb::BLACK), PI).x / 0.5;
+    assert!((shadow / (-1.5f32).exp() - 1.0).abs() < 0.05, "{shadow}");
+    let box_of_fire = Smoke::with_heat([8; 3], Vec3::splat(-0.5), Vec3::splat(0.5), |_| (0.0, 1.0));
+    let mut fire = box_of_fire.burning(1900.0, 1.0);
+    fire.glow = vec![Rgb::BLACK, Rgb::linear(1.0, 0.4, 0.1)];
+    let found = below(fire, 0.0);
+    // A cube of 1 m that sends out 1 per meter, seen from 1.5 m below its middle.
+    let mut sum = 0.0;
+    for i in 0..8000 {
+        let at = |k: i32| ((i / k) % 20) as f32 / 20.0 + 0.025 - 0.5;
+        let to = vec3(at(1), at(20) + 1.5, at(400));
+        sum += to.y / to.length().powi(3) / 8000.0;
+    }
+    let expected = sum * 0.5 / PI;
+    assert!(
+        (found.x / expected - 1.0).abs() < 0.03,
+        "{found} {expected}"
+    );
+    assert!((found.y / found.x - 0.4).abs() < 0.01, "{found}");
+}
+
 #[test]
 fn a_sun_lights_thin_mist() {
     // So thin that light meets something once at most.

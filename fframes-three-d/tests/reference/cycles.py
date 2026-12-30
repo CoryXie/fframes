@@ -164,6 +164,65 @@ def air(spec):
     thing.data.materials.append(material)
 
 
+def smoke(name, spec):
+    """A grid with the density and the heat of each cell."""
+    import openvdb
+
+    cells = np.fromfile(os.path.join(folder, name), dtype=np.float32)
+    w, h, d = spec["size"]
+    cells = cells.reshape(d, h, w, 2).transpose(2, 1, 0, 3)
+    low, high = np.array(spec["min"]), np.array(spec["max"])
+    step = (high - low) / np.array([w, h, d])
+    grids = []
+    for i, title in enumerate(("density", "heat")):
+        grid = openvdb.FloatGrid()
+        grid.copyFromArray(cells[..., i].astype(np.float32).copy())
+        grid.name = title
+        # The cell 0 has its middle half a step from the corner.
+        matrix = np.diag([*step, 1.0])
+        matrix[3, :3] = low + step / 2
+        grid.transform = openvdb.createLinearTransform(matrix.tolist())
+        grids.append(grid)
+    path = os.path.join(folder, name + ".vdb")
+    openvdb.write(path, grids=grids)
+    volume = bpy.data.volumes.new(name)
+    volume.filepath = path
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+
+    def attribute(title, factor):
+        node = tree.nodes.new("ShaderNodeAttribute")
+        node.attribute_name = title
+        times = tree.nodes.new("ShaderNodeMath")
+        times.operation = "MULTIPLY"
+        tree.links.new(node.outputs["Fac"], times.inputs[0])
+        times.inputs[1].default_value = factor
+        return times.outputs[0]
+
+    scatter = tree.nodes.new("ShaderNodeVolumeScatter")
+    absorb = tree.nodes.new("ShaderNodeVolumeAbsorption")
+    scatter.inputs["Anisotropy"].default_value = spec["forward"]
+    for node in (scatter, absorb):
+        node.inputs["Color"].default_value = (*spec["color"], 1)
+        tree.links.new(attribute("density", spec["density"]), node.inputs["Density"])
+    shine = tree.nodes.new("ShaderNodeEmission")
+    shine.inputs["Color"].default_value = (*spec["glow"], 1)
+    tree.links.new(attribute("heat", 1.0), shine.inputs["Strength"])
+    nodes = [scatter, absorb] + ([shine] if any(spec["glow"]) else [])
+    last = nodes[0].outputs[0]
+    for node in nodes[1:]:
+        add = tree.nodes.new("ShaderNodeAddShader")
+        tree.links.new(last, add.inputs[0])
+        tree.links.new(node.outputs[0], add.inputs[1])
+        last = add.outputs[0]
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    tree.links.new(last, output.inputs["Volume"])
+    volume.materials.append(material)
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, volume))
+
+
 def load(spec):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -200,6 +259,8 @@ def load(spec):
         hair(scene, spec["strands"])
     if spec["air"]:
         air(spec["air"])
+    for i, item in enumerate(spec["smoke"]):
+        smoke(f"{spec['name']}.{i}.smoke", item)
     for i, item in enumerate(spec["particles"]):
         bpy.ops.mesh.primitive_uv_sphere_add(
             segments=96, ring_count=48, radius=item["size"], location=item["position"]
@@ -278,7 +339,8 @@ def render(scene, spec):
         c.denoising_prefilter = "ACCURATE"
     c.max_bounces = c.diffuse_bounces = c.glossy_bounces = c.transmission_bounces = 12
     c.transparent_max_bounces = 128
-    c.volume_bounces = 12
+    c.volume_bounces = 12 if not spec["smoke"] else 76
+    c.max_bounces = max(c.max_bounces, c.volume_bounces)
     c.sample_clamp_direct = c.sample_clamp_indirect = 0
     c.blur_glossy = 0
     c.pixel_filter_type = "BOX"

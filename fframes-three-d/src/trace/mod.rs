@@ -18,6 +18,7 @@ mod haze;
 mod lamp;
 mod sampler;
 mod sky;
+mod smoke;
 mod thin_film;
 mod turns;
 
@@ -42,6 +43,8 @@ use lamp::View;
 pub(crate) use sampler::hash;
 use sampler::{Distribution, Rng, basis, mis, triangle};
 use sky::Sky;
+pub(crate) use smoke::blackbody;
+use smoke::{Dice, Volume};
 
 /// The settings of [`Renderer::path_traced`](crate::Renderer::path_traced).
 ///
@@ -60,7 +63,7 @@ use sky::Sky;
 /// light what is near them. [`Renderer::render_motion_blur`](crate::Renderer::render_motion_blur)
 /// shares the samples between the moments, so 16 moments take about a tenth longer than one.
 ///
-/// [`Air`] shows beams of light.
+/// [`Air`] shows beams of light, and [`Smoke`](crate::Smoke) is smoke, clouds and fire.
 ///
 /// Not supported yet: the `Reflector` (reflections need none) and `ao_map` (corners darken by themselves).
 ///
@@ -185,6 +188,10 @@ pub(crate) fn render(
 ) -> Vec<Vec4> {
     trace(moments, size, settings, gpu).light
 }
+
+/// How many more bounces a path gets at most from meeting smoke. Clouds are bright because light
+/// goes on in them for long.
+const DRIFT: u32 = 64;
 
 /// Pixels that stop early have at least this number of samples.
 const LEAST: u32 = 32;
@@ -558,6 +565,7 @@ struct Tracer<'s> {
     haze: Haze,
     fog: Option<Fog>,
     air: Option<Air>,
+    volumes: Vec<Volume<'s>>,
     casters: Option<Casters>,
     /// What the camera is in.
     around: Medium,
@@ -594,6 +602,18 @@ struct Point {
 }
 
 impl Point {
+    /// A place without a surface.
+    fn in_air(position: Vec3) -> Self {
+        Self {
+            position,
+            face: Vec3::ZERO,
+            uv: Vec2::ZERO,
+            color: Vec4::ONE,
+            draw: 0,
+            strand: None,
+        }
+    }
+
     /// Where light goes on from here. Light that goes through a hair starts behind it.
     fn leave(&self, face: Vec3, direction: Vec3) -> Vec3 {
         match self.strand {
@@ -662,6 +682,7 @@ impl<'s> Tracer<'s> {
             haze: Haze::new(std::mem::take(&mut world.sprites)),
             fog: scene.fog,
             air: scene.air.filter(|air| air.density > 0.0),
+            volumes: scene.smoke.iter().filter_map(Volume::new).collect(),
             casters: None,
             around,
             eye: camera.position,
@@ -734,7 +755,7 @@ impl<'s> Tracer<'s> {
     }
 
     /// The light on the shadow catcher at `hit`, and what it is without anything in the way.
-    fn catch(&self, hit: &Hit, direction: Vec3, rng: &mut Rng) -> Vec2 {
+    fn catch(&self, hit: &Hit, direction: Vec3, rng: &mut Rng, dice: &Dice) -> Vec2 {
         let point = self.point_at(hit);
         let face = if point.face.dot(direction) > 0.0 {
             -point.face
@@ -743,7 +764,7 @@ impl<'s> Tracer<'s> {
         };
         // As white paper.
         let scatter = |wi: Vec3| (Vec3::splat(face.dot(wi).max(0.0) / PI), 0.0);
-        let [mut lit, mut open] = self.direct(&point, face, true, true, 1.0, scatter, rng);
+        let [mut lit, mut open] = self.direct(&point, face, true, true, 1.0, scatter, rng, dice);
         if !self.sky.is_sampled() {
             let (t, b) = basis(face);
             let d = sampler::cosine_hemisphere(rng.next2());
@@ -753,11 +774,14 @@ impl<'s> Tracer<'s> {
             if sky != Vec3::ZERO {
                 open += sky;
                 lit += sky
-                    * self.visibility(&Ray {
-                        origin: offset(point.position, face, direction),
-                        direction,
-                        max: f32::INFINITY,
-                    });
+                    * self.visibility(
+                        &Ray {
+                            origin: offset(point.position, face, direction),
+                            direction,
+                            max: f32::INFINITY,
+                        },
+                        dice,
+                    );
             }
         }
         Vec2::new(lit.element_sum(), open.element_sum())
@@ -771,6 +795,9 @@ impl<'s> Tracer<'s> {
         photons: Option<&Photons>,
         rng: &mut Rng,
     ) -> (Vec4, Guide, Option<Shadow>) {
+        let dice = rng.dice();
+        // How often the path met smoke. In a cloud it does so many times.
+        let mut drift = 0;
         let mut light = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
         let mut coverage = 0.0;
@@ -826,9 +853,23 @@ impl<'s> Tracer<'s> {
             } else {
                 None
             };
-            let end = catcher.map_or(end, |hit| hit.t);
-            // Light in the air before the surface, and where the path meets something there.
-            let mut met = None;
+            let mut end = catcher.map_or(end, |hit| hit.t);
+            // What the path meets before the surface: its color, how much of the light goes on
+            // ahead, and where.
+            let mut met: Option<(Vec3, f32, f32)> = None;
+            let mut in_smoke = false;
+            for volume in &self.volumes {
+                let u = rng.next();
+                if let Some(way) = volume.meet(ray.origin, ray.direction, end, u, &dice) {
+                    met = Some((volume.smoke.color.0, volume.smoke.forward, way));
+                    (end, in_smoke) = (way, true);
+                }
+            }
+            for volume in self.volumes.iter().filter(|v| v.burns()) {
+                let glow = volume.glow(ray.origin, ray.direction, end, &dice);
+                light += limit(throughput * glow);
+            }
+            // Light in the air before that.
             if let Some(air) = &self.air
                 && let Some(part) = air::inside(air, ray.origin, ray.direction, end)
             {
@@ -840,25 +881,21 @@ impl<'s> Tracer<'s> {
                     part,
                     rng.next2(),
                 );
-                let there = Point {
-                    position: ray.origin + ray.direction * t,
-                    face: Vec3::ZERO,
-                    uv: Vec2::ZERO,
-                    color: Vec4::ONE,
-                    draw: 0,
-                    strand: None,
-                };
+                let there = Point::in_air(ray.origin + ray.direction * t);
                 let scatter = |wi: Vec3| {
-                    let phase = air::phase(air, ray.direction.dot(wi));
+                    let phase = smoke::phase(air.forward, ray.direction.dot(wi));
                     (Vec3::splat(phase), phase)
                 };
-                let [direct, _] = self.direct(&there, Vec3::ZERO, true, true, 1.0, scatter, rng);
+                let [direct, _] =
+                    self.direct(&there, Vec3::ZERO, true, true, 1.0, scatter, rng, &dice);
                 let share = air.density * (-air.density * (t - part.0)).exp() / p;
                 light += limit(throughput * air.color.0 * direct * share);
                 let way = part.0 + air::free_way(air, rng.next());
-                met = (way < part.1).then_some((air, way));
+                if way < part.1 {
+                    met = Some((air.color.0, air.forward, way));
+                    (end, in_smoke) = (way, false);
+                }
             }
-            let end = met.map_or(end, |(_, way)| way);
             if !self.haze.items.is_empty() {
                 let (glow, clear) = self.haze.along(&ray, end, travelled, density);
                 light += limit(throughput * glow);
@@ -868,22 +905,34 @@ impl<'s> Tracer<'s> {
                     open *= clear;
                 }
             }
-            if let Some((air, way)) = met {
+            if let Some((medium, forward, way)) = met {
                 if finds_lamps {
                     light += limit(throughput * self.lamps(&ray, start, travelled, end, density));
                 }
                 if let Some(color) = mirrors.take() {
-                    guide.albedo = color * air.color.0.clamp(Vec3::ZERO, Vec3::ONE);
+                    guide.albedo = color * medium.clamp(Vec3::ZERO, Vec3::ONE);
                 }
                 if camera_ray {
                     coverage += open;
                 }
-                if bounce >= self.settings.bounces {
+                let place = ray.origin + ray.direction * way;
+                throughput *= medium;
+                if in_smoke {
+                    let there = Point::in_air(place);
+                    let scatter = |wi: Vec3| {
+                        let phase = smoke::phase(forward, ray.direction.dot(wi));
+                        (Vec3::splat(phase), phase)
+                    };
+                    let [direct, _] =
+                        self.direct(&there, Vec3::ZERO, true, true, 1.0, scatter, rng, &dice);
+                    light += limit(throughput * direct);
+                    drift = (drift + 1).min(DRIFT);
+                }
+                if bounce >= self.settings.bounces + drift {
                     break;
                 }
-                throughput *= air.color.0;
-                let direction = air::turn(air, ray.direction, rng.next2());
-                density = air::phase(air, ray.direction.dot(direction));
+                let direction = air::turn(forward, ray.direction, rng.next2());
+                density = smoke::phase(forward, ray.direction.dot(direction));
                 env_intensity = 1.0;
                 bounce += 1;
                 (quiet, through) = (false, false);
@@ -891,7 +940,7 @@ impl<'s> Tracer<'s> {
                     break;
                 }
                 ray = Ray {
-                    origin: ray.origin + ray.direction * way,
+                    origin: place,
                     direction,
                     max: f32::INFINITY,
                 };
@@ -904,7 +953,7 @@ impl<'s> Tracer<'s> {
                 let point = self.point_at(&hit);
                 let opacity = self.world.draws[point.draw].material.opacity;
                 shadow = Some(Shadow {
-                    light: self.catch(&hit, ray.direction, rng),
+                    light: self.catch(&hit, ray.direction, rng, &dice),
                     shade: Vec4::splat(opacity.clamp(0.0, 1.0)),
                 });
                 ray.origin = offset(point.position, point.face, ray.direction);
@@ -1027,11 +1076,12 @@ impl<'s> Tracer<'s> {
                 let shadows = self.world.draws[point.draw].receive_shadow;
                 let env = material.env_intensity;
                 let scatter = |wi: Vec3| hair.eval(wi);
-                let [direct, _] = self.direct(&point, face, shadows, true, env, scatter, rng);
+                let [direct, _] =
+                    self.direct(&point, face, shadows, true, env, scatter, rng, &dice);
                 light += limit(throughput * direct);
                 (quiet, through) = (false, false);
                 mirrors = None;
-                if bounce >= self.settings.bounces {
+                if bounce >= self.settings.bounces + drift {
                     break;
                 }
                 let direction = hair.sample(rng.next(), rng.next2(), rng.next());
@@ -1088,7 +1138,7 @@ impl<'s> Tracer<'s> {
             let casts = photons.is_some() && caustics::casts(material);
             let lamps = !(casts && quiet);
             let env = material.env_intensity;
-            let [direct, _] = self.direct(&point, face, shadows, lamps, env, scatter, rng);
+            let [direct, _] = self.direct(&point, face, shadows, lamps, env, scatter, rng, &dice);
             light += limit(throughput * direct);
             if casts {
                 through = true;
@@ -1104,7 +1154,7 @@ impl<'s> Tracer<'s> {
                 }
             }
 
-            if bounce >= self.settings.bounces {
+            if bounce >= self.settings.bounces + drift {
                 break;
             }
             let Some(sample) = bsdf.sample(local_wo, rng) else {
@@ -1162,17 +1212,21 @@ impl<'s> Tracer<'s> {
         env_intensity: f32,
         scatter: impl Fn(Vec3) -> (Vec3, f32),
         rng: &mut Rng,
+        dice: &Dice,
     ) -> [Vec3; 2] {
         let mut sum = [Vec3::ZERO; 2];
         let visible = |direction: Vec3, distance: f32| {
             if !shadows {
                 return Vec3::ONE;
             }
-            self.visibility(&Ray {
-                origin: point.leave(face, direction),
-                direction,
-                max: distance,
-            })
+            self.visibility(
+                &Ray {
+                    origin: point.leave(face, direction),
+                    direction,
+                    max: distance,
+                },
+                dice,
+            )
         };
         let mut add = |lit: Vec3, direction: Vec3, distance: f32| {
             let lit = lit * self.clearness(point.position, direction, distance);
@@ -1321,7 +1375,7 @@ impl<'s> Tracer<'s> {
     }
 
     /// The part of the light that gets through what lies on the ray.
-    fn visibility(&self, ray: &Ray) -> Vec3 {
+    fn visibility(&self, ray: &Ray, dice: &Dice) -> Vec3 {
         let clear = self.haze.clearness(ray, ray.max);
         let mut light = Vec3::splat(clear);
         self.bvh.traverse(ray, |hit| {
@@ -1347,7 +1401,16 @@ impl<'s> Tracer<'s> {
             light = Vec3::ZERO;
             Some(0.0)
         });
+        if light != Vec3::ZERO {
+            light *= self.through_smoke(ray, dice);
+        }
         light
+    }
+
+    /// The part of the light that gets through the smoke on a ray.
+    fn through_smoke(&self, ray: &Ray, dice: &Dice) -> f32 {
+        let clear = |v: &Volume| v.clearness(ray.origin, ray.direction, ray.max, dice);
+        self.volumes.iter().map(clear).product()
     }
 
     fn background(&self, direction: Vec3) -> (Vec3, f32) {

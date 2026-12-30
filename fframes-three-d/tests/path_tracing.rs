@@ -285,6 +285,34 @@ fn bumps_bend_the_normals() {
     }
 }
 
+/// Wrinkles are as deep as their shape is strong, and add up with the bump map.
+#[test]
+fn wrinkles_come_with_their_shape() {
+    let heights = |f: fn(f32) -> f32| Texture::from_values(512, 8, move |u, _| f(u));
+    let wave = heights(|u| 0.5 + 0.5 * (u * 8.0 * PI).sin());
+    let flat = heights(|_| 0.5);
+    let show = |material: Material, weights: Vec<f32>| {
+        let mut scene = Scene::new();
+        let mut node = Node::mesh(Geometry::floor(2.0, 2.0), material);
+        node.mesh_mut().unwrap().morph_weights = weights;
+        scene.add(node.at(-0.03, 0.0, 0.0));
+        let camera = Camera::orthographic(0.01)
+            .at(0.0, 1.0, 0.0)
+            .look_at(Vec3::ZERO);
+        middle(&scene, &camera, exact(16))
+    };
+    let lines = Material::normals()
+        .bump(flat, 0.03)
+        .wrinkle(wave.clone(), 0.03, 1);
+    let bump = |height: f32| Material::normals().bump(wave.clone(), height);
+    for weight in [0.0, 0.4, 1.0] {
+        let found = show(lines.clone(), vec![0.9, weight]);
+        assert_close(found, show(bump(0.03 * weight), vec![]), 1e-3);
+    }
+    let both = bump(0.01).wrinkle(wave.clone(), 0.02, 0);
+    assert_close(show(both, vec![1.0]), show(bump(0.03), vec![]), 1e-3);
+}
+
 #[test]
 fn the_same_settings_give_the_same_pixels() {
     let mut scene = Scene::new().environment(Environment::studio());

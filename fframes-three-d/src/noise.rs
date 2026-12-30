@@ -75,6 +75,18 @@ pub fn ridges(p: Vec3, octaves: u32) -> f32 {
     sum / most
 }
 
+/// The heights of skin, from 0 in a pore to 1: pores about 1 wide, and fine lines between them.
+/// Skin of a face has about 5 of them for each centimeter, so give it places in units of 2 mm.
+pub fn pores(p: Vec3) -> f32 {
+    let bent = p + 0.3 * noise(p * 0.7);
+    let cell = cells(bent);
+    // Not every cell has a pore, and they differ in size.
+    let size = 0.18 + 0.22 * cell.id;
+    let pit = (1.0 - (cell.distance / size).powi(2)).max(0.0).powi(2);
+    let line = (1.0 - cell.border / 0.12).max(0.0);
+    (0.85 + 0.15 * fbm(p * 1.7, 3) - 0.75 * pit - 0.3 * line).clamp(0.0, 1.0)
+}
+
 /// A place among cells, as in stones, scales, foam and cracked mud.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cell {

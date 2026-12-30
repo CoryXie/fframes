@@ -59,8 +59,8 @@ struct Material {
     sheen: vec3f, sheen_roughness: f32,
     // The marks of a brush and their direction, the thickness and the refractive index of a film.
     marks: vec4f,
-    // The first map of a number and how many there are, and the map of heights.
-    first_map: u32, map_count: u32, bump: u32, bump_height: f32,
+    // The first map of a number and how many there are, and the same for maps of heights.
+    first_map: u32, map_count: u32, first_bump: u32, bump_count: u32,
 };
 const BLENDED = 1u; const ADDITIVE = 2u; const FLAT = 4u; const HAS_UV = 8u;
 const HAS_COLOR = 16u; const CASTS = 32u; const RECEIVES = 64u; const THIN = 128u; const FOG = 256u; const LENS = 512u; const HAIR = 1024u;
@@ -681,14 +681,17 @@ fn point_at(hit: Hit) -> Point {
         let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
         p.along = ((b.position - a.position) * d2.y - (c.position - a.position) * d1.y) * sign(d1.x * d2.y - d1.y * d2.x);
     }
-    if EFFECTS && m.bump != NONE {
+    if EFFECTS && m.bump_count > 0u {
         let e1 = b.position - a.position; let e2 = c.position - a.position;
         let d1 = vec2f(b.u - a.u, b.v - a.v); let d2 = vec2f(c.u - a.u, c.v - a.v);
-        let step = 0.5 / abs(maps[m.bump].repeat * vec2f(f32(maps[m.bump].width), f32(maps[m.bump].height)));
-        let slope = vec2f(
-            height_at(m.bump, p.uv + vec2f(step.x, 0.0)) - height_at(m.bump, p.uv - vec2f(step.x, 0.0)),
-            height_at(m.bump, p.uv + vec2f(0.0, step.y)) - height_at(m.bump, p.uv - vec2f(0.0, step.y)))
-            * m.bump_height / (2.0 * step);
+        var slope = vec2f(0.0);
+        for (var i = m.first_bump; i < m.first_bump + m.bump_count; i++) {
+            let step = 0.5 / abs(maps[i].repeat * vec2f(f32(maps[i].width), f32(maps[i].height)));
+            slope += vec2f(
+                height_at(i, p.uv + vec2f(step.x, 0.0)) - height_at(i, p.uv - vec2f(step.x, 0.0)),
+                height_at(i, p.uv + vec2f(0.0, step.y)) - height_at(i, p.uv - vec2f(0.0, step.y)))
+                * maps[i].low / (2.0 * step);
+        }
         let det = d1.x * d2.y - d1.y * d2.x;
         let along_u = (e1 * d2.y - e2 * d1.y) / det; let along_v = (e2 * d1.x - e1 * d2.x) / det;
         let up = (cross(along_v, n) * slope.x + cross(n, along_u) * slope.y) / dot(cross(along_u, along_v), n);

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::scene::{Mesh, Object};
-use crate::{Blending, Camera, Geometry, Light, Material, Scene, Shading, Side};
+use crate::{Blending, Camera, Geometry, Light, Material, Scene, Shading, Side, Texture};
 
 /// A mesh instance of the frame.
 pub(crate) struct Draw<'s> {
@@ -17,6 +17,22 @@ pub(crate) struct Draw<'s> {
     pub receive_shadow: bool,
     pub has_uv: bool,
     pub has_color: bool,
+    /// The weights of the shapes, for wrinkles.
+    pub shapes: &'s [f32],
+}
+
+impl Draw<'_> {
+    /// The height maps that are there now, and how high they are.
+    pub fn bumps(&self) -> impl Iterator<Item = (&Texture, f32)> {
+        let m = self.material;
+        let first = m.bump_map.as_deref().map(|map| (map, m.bump_height));
+        let lines = m.wrinkles.iter().map(|w| {
+            let weight = |i: usize| self.shapes.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.5);
+            (&*w.map, w.height * w.shape.map_or(1.0, weight))
+        });
+        let all = first.into_iter().chain(lines);
+        all.filter(|(_, height)| self.has_uv && *height != 0.0)
+    }
 }
 
 /// The world space vertices of all visible meshes.
@@ -298,6 +314,7 @@ fn push_mesh<'s>(
         receive_shadow: mesh.receive_shadow,
         has_uv: !g.uvs.is_empty(),
         has_color: !g.colors.is_empty() || instances.is_some_and(|i| !i.colors.is_empty()),
+        shapes: &mesh.morph_weights,
     });
 
     let count = g.positions.len();

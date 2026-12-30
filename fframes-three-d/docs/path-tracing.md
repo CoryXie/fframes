@@ -250,6 +250,16 @@ Each part has its tests first, and where Blender has the same thing it is the re
 | `Geometry::subdivide` (Loop), `tessellate` and `displace` | Closed forms in `surface.rs`: the limit surface, volumes, heights and slopes, no holes | Done |
 | Smoke, clouds and fire: `Scene::smoke`, `Smoke::{new, with_heat, cloud, plume, fire}` | G1, `light_gets_through_as_beer_says`, `fire_shines_for_each_meter`, `a_white_cloud_vanishes_in_a_white_sky`, `smoke_throws_a_shadow_and_fire_lights_the_floor` | Done, see the scene smoke |
 
+### People and animals
+
+| Part | Check |
+| --- | --- |
+| `Groom`: hair and fur on the triangles of a body, so it follows skeletons and shapes; root and tip colors, painting, trimming, lag and wind | `hairs_follow_the_body`, `hairs_of_a_skeleton_bend_with_it`, `tips_stay_behind_and_keep_their_length` |
+| `Material::face`, `noise::pores`, `Material::wrinkles` that a shape makes deep | `wrinkles_come_with_their_shape` |
+| `Eye` with a cornea | By eye |
+| `LipSync` from a recording (linear prediction, the size of the throat is estimated) or from timed sounds, `Mouth::apply`, `blink` | `vowels_are_heard_for_all_voices` with artificial voices. Of three voices of macOS, the Japanese one gets 5 of 5 vowels right, the American one 4 and the British one 3 |
+| `Scene::reach`, `Scene::look_at`, `Feet` | `a_leg_reaches_its_target_and_keeps_its_foot_straight`, `feet_that_stand_do_not_slide` |
+
 ### Shots from Blender
 
 `blender/export.py` writes a folder, and `BlenderShot` plays it. glTF has the models, the skeletons,
@@ -260,14 +270,17 @@ and the numbers of the Principled BSDF that glTF has not. They read only the fra
 
 | Shot | Mean of the picture | 95 % of the blocks |
 | --- | --- | --- |
-| `tests/reference/blender` (skeleton, shape keys, modifier, geometry nodes, collections, fire from a file, baked nodes), 2 frames | 0.7 % | 2.9 % |
+| `tests/reference/blender` (skeleton, shape keys, modifier, geometry nodes, collections, fire from a file, baked nodes, hair), 2 frames | 0.7 % | 2.9 % |
 | cloth, liquid, smoke, rigid bodies, particles, text, glass, skin, velvet, world with nodes, 3 frames | 1.0 % | 4.1 % |
 
 The script bakes materials that are made of nodes into images, for each object on its own: color,
 light, gloss, metal, glass, opacity and bumps. Other inputs become the mean of their nodes. A scene
 with rust, bumps, glass bands and glowing coal is within 0.6 % in the mean.
 
-Left out, and printed by the script: shaders other than the Principled BSDF, nodes on liquids, hair, the spread of area lamps,
+Hair curves and particle hair come with the colors of the Principled Hair BSDF. Liquids know how
+fast they flow, so motion blur works on them too.
+
+Left out, and printed by the script: shaders other than the Principled BSDF, nodes on liquids, the spread of area lamps,
 looks and curves of the view, panorama cameras.
 
 Smoke is a grid of densities. Light goes as if each block of 8 x 8 x 8 cells were as thick as its

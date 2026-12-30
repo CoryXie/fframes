@@ -1038,6 +1038,12 @@ impl Geometry {
         self
     }
 
+    /// The index of the morph target with this name, for `Mesh::morph_weights`.
+    pub fn morph_index(&self, name: &str) -> Option<usize> {
+        let same = |t: &MorphTarget| t.name.as_deref() == Some(name);
+        self.morph_targets.iter().position(same)
+    }
+
     /// Joins geometries into one. When only some parts have UVs or vertex colors, the
     /// other parts get zero UVs and white vertex colors. The result has no skin and no
     /// morph targets.

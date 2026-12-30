@@ -246,6 +246,17 @@ impl Model {
         })
     }
 
+    /// A model from parts that were made in code.
+    #[cfg(test)]
+    pub(crate) fn from_scene(scene: Scene, animations: Vec<AnimationClip>) -> Self {
+        Self {
+            scene,
+            animations,
+            cameras: Vec::new(),
+            materials: HashMap::new(),
+        }
+    }
+
     /// The animation clip with this name.
     pub fn animation(&self, name: &str) -> Option<&AnimationClip> {
         self.animations.iter().find(|a| a.name == name)
@@ -307,12 +318,17 @@ impl<'g> Loader<'_, 'g> {
         let meshes: Vec<(Node, String)> = gltf_node.mesh().map_or_else(Vec::new, |mesh| {
             // the node overrides the default weights of the mesh
             let weights = gltf_node.weights().or(mesh.weights()).unwrap_or_default();
+            let names = shape_names(&mesh);
             mesh.primitives()
                 .filter(|p| p.mode() == gltf::mesh::Mode::Triangles)
                 .map(|primitive| {
                     let mut node = self.mesh_node(&primitive);
                     if let Some(mesh) = node.mesh_mut() {
                         mesh.morph_weights = weights.to_vec();
+                        let shapes = Arc::get_mut(&mut mesh.geometry).into_iter();
+                        for (shape, name) in shapes.flat_map(|g| &mut g.morph_targets).zip(&names) {
+                            shape.name = Some(name.clone());
+                        }
                     }
                     let material = primitive.material().name().unwrap_or_default();
                     (node, material.to_owned())
@@ -823,6 +839,18 @@ fn numbers(list: Option<&Value>, or: f32) -> [f32; 3] {
         let number = list.and_then(|l| l.get(i)).and_then(Value::as_f64);
         number.map_or(or, |v| v as f32)
     })
+}
+
+/// The names of the morph targets, which exporters write into the extras of a mesh.
+fn shape_names(mesh: &gltf::Mesh) -> Vec<String> {
+    let extras = mesh.extras().as_ref();
+    let extras = extras.and_then(|e| gltf::json::deserialize::from_str::<Value>(e.get()).ok());
+    let names = extras
+        .as_ref()
+        .and_then(|e| e.get("targetNames")?.as_array());
+    (names.into_iter().flatten())
+        .map(|n| n.as_str().unwrap_or_default().to_owned())
+        .collect()
 }
 
 /// Reads a glTF vector attribute. A missing attribute gives no values.

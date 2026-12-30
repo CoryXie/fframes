@@ -47,7 +47,8 @@ fn small_gltf() -> Vec<u8> {
                     {{ "attributes": {{ "POSITION": 0 }}, "targets": [{{ "POSITION": 1 }}] }},
                     {{ "attributes": {{ "POSITION": 0 }}, "targets": [{{ "POSITION": 1 }}] }}
                 ],
-                "weights": [0]
+                "weights": [0],
+                "extras": {{ "targetNames": ["jawOpen"] }}
             }}
         ],
         "nodes": [
@@ -95,7 +96,9 @@ fn loads_gltf_like_three_js() {
     instance.play(&mut scene, model.animation("Go").unwrap(), 0.5);
     assert!((scene[single].position - vec3(1.0, 0.0, 0.0)).length() < 1e-6);
     for &child in scene[double].children() {
-        let weights = &scene[child].as_mesh().unwrap().morph_weights;
+        let mesh = scene[child].as_mesh().unwrap();
+        assert_eq!(mesh.geometry.morph_index("jawOpen"), Some(0));
+        let weights = &mesh.morph_weights;
         assert_eq!(weights.len(), 1);
         assert!((weights[0] - 0.5).abs() < 1e-6, "{weights:?}");
     }

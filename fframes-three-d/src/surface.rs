@@ -239,6 +239,31 @@ impl Skin {
 const MOST: usize = 20_000_000;
 
 impl Geometry {
+    /// Gives vertices at the same place the same normal, so that a faceted model looks round. The
+    /// shape, the skeleton and the morph targets stay as they are, unlike with
+    /// [`Geometry::smooth`]. Turn [`Material::flat_shading`](crate::Material::flat_shading) off too:
+    /// models without normals have it on. A [`Groom`](crate::Groom) needs it for even fur.
+    pub fn round_normals(mut self) -> Self {
+        let (place_of, count) = places(&self.positions);
+        let mut sums = vec![Vec3::ZERO; count];
+        for t in self.indices.as_chunks::<3>().0 {
+            let v = t.map(|i| i as usize);
+            let at = v.map(|i| self.positions[i]);
+            let face = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
+            for k in 0..3 {
+                let (a, b) = (at[NEXT[k]] - at[k], at[NEXT[NEXT[k]]] - at[k]);
+                let angle = a.angle_between(b);
+                if angle.is_finite() {
+                    sums[place_of[v[k]] as usize] += face * angle;
+                }
+            }
+        }
+        self.normals = (place_of.iter())
+            .map(|i| sums[*i as usize].normalize_or(Vec3::Y))
+            .collect();
+        self
+    }
+
     /// Rounds a coarse mesh, like the `Subdivision Surface` of Blender: each of `levels` makes
     /// four triangles out of one and moves all of them towards a smooth surface (Loop 1987). Edges
     /// where the faces meet at more than `crease_degrees` stay sharp, so 180 rounds everything. 2
@@ -669,6 +694,21 @@ mod tests {
             .displace(|_, _, _| 0.1);
         assert_closed(&cube);
         assert!(cube.bounds().max.x > 0.55);
+    }
+
+    #[test]
+    fn faceted_models_get_round_normals() {
+        let mut ball = Geometry::sphere(1.0, 32, 16).flat();
+        ball.skin = Some(crate::SkinWeights {
+            joints: vec![[0; 4]; ball.positions.len()],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; ball.positions.len()],
+        });
+        let round = ball.clone().round_normals();
+        assert_eq!(round.positions, ball.positions);
+        assert!(round.skin.is_some());
+        for (p, n) in round.positions.iter().zip(&round.normals) {
+            assert!(p.normalize().dot(*n) > 0.999, "{p} {n}");
+        }
     }
 
     #[test]

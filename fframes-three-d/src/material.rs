@@ -92,6 +92,19 @@ pub struct ValueMap {
     pub low: f32,
 }
 
+/// Lines that an expression makes in a face: on the forehead with raised brows, beside the eyes with
+/// a smile. A height map that is as deep as the shape of the mesh is strong.
+#[derive(Debug, Clone)]
+pub struct Wrinkles {
+    /// Heights as in [`Material::bump_map`].
+    pub map: Arc<Texture>,
+    /// How much higher white is than black in meters, at the full shape. About 0.0005 for a face.
+    pub height: f32,
+    /// The index of the morph target whose weight makes the lines deep, see
+    /// [`Geometry::morph_index`](crate::Geometry::morph_index). `None` is always there, for pores.
+    pub shape: Option<usize>,
+}
+
 /// The look of a surface, after three.js `MeshStandardMaterial`.
 ///
 /// A material is a plain value, and each mesh owns its copy. To animate a property, set it
@@ -219,6 +232,8 @@ pub struct Material {
     pub bump_map: Option<Arc<Texture>>,
     /// How much higher white is than black in the bump map, in meters. Default 0.01.
     pub bump_height: f32,
+    /// More height maps, on top of `bump_map`. Only path tracing reads them.
+    pub wrinkles: Vec<Wrinkles>,
     /// Textures for single numbers of the material. Only path tracing reads them.
     pub value_maps: Vec<ValueMap>,
     /// The ambient occlusion map, three.js `aoMap`. Its red channel darkens the light from
@@ -271,6 +286,7 @@ impl Default for Material {
             normal_scale: 1.0,
             bump_map: None,
             bump_height: 0.01,
+            wrinkles: Vec::new(),
             value_maps: Vec::new(),
             ao_map: None,
             fog: true,
@@ -324,6 +340,17 @@ impl Material {
         let skin = Self::standard(color).roughness(0.45);
         let radius = skin.subsurface_radius * size;
         skin.subsurface(1.0, radius)
+    }
+
+    /// The skin of a face for path tracing: [`Material::skin`] below a thin layer of oil, so that
+    /// it has a wide soft shine and a small sharp one. Add pores with [`noise::pores`] and
+    /// [`Material::bump`], and [`Material::wrinkles`] for expressions.
+    ///
+    /// [`noise::pores`]: crate::noise::pores
+    pub fn face(color: impl Into<Rgb>, size: f32) -> Self {
+        let mut face = Self::skin(color, size).roughness(0.55).clearcoat(0.35);
+        face.clearcoat_roughness = 0.28;
+        face
     }
 
     /// Matte cloth with a soft shine at its edges for path tracing, see [`Material::sheen`].
@@ -552,6 +579,16 @@ impl Material {
     pub fn bump(mut self, texture: impl Into<Arc<Texture>>, height: f32) -> Self {
         self.bump_map = Some(texture.into());
         self.bump_height = height;
+        self
+    }
+
+    /// Adds lines that get deep with the morph target `shape`, see [`Wrinkles`].
+    pub fn wrinkle(mut self, texture: impl Into<Arc<Texture>>, height: f32, shape: usize) -> Self {
+        self.wrinkles.push(Wrinkles {
+            map: texture.into(),
+            height,
+            shape: Some(shape),
+        });
         self
     }
 

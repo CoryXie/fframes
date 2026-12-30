@@ -109,8 +109,9 @@ struct Material {
     /// The first map of a number and how many there are, and the map of heights.
     first_map: u32,
     map_count: u32,
-    bump: u32,
-    bump_height: f32,
+    /// The same for the maps of heights.
+    first_bump: u32,
+    bump_count: u32,
 }
 
 #[repr(C)]
@@ -122,7 +123,8 @@ struct Map {
     srgb: u32,
     repeat: [f32; 2],
     shift: [f32; 2],
-    /// The number of a material that the texture changes, and how.
+    /// The number of a material that the texture changes, and how. For a map of heights `low` is
+    /// how high it is.
     value: u32,
     channel: u32,
     low: f32,
@@ -364,7 +366,6 @@ impl SceneData {
                     index(&m.metal_rough_map),
                     index(&m.normal_map),
                 ];
-                let bump = index(&m.bump_map);
                 let first_map = images.maps.len() as u32;
                 for map in m.value_maps.iter().filter(|_| draw.has_uv) {
                     let at = images.add(&map.texture) as usize;
@@ -374,6 +375,12 @@ impl SceneData {
                     entry.low = map.low;
                 }
                 let map_count = images.maps.len() as u32 - first_map;
+                let first_bump = images.maps.len() as u32;
+                for (map, height) in draw.bumps() {
+                    let at = images.add(map) as usize;
+                    images.maps[at].low = height;
+                }
+                let bump_count = images.maps.len() as u32 - first_bump;
                 culls |= m.side != Side::Double;
                 let pane = m.thin && m.transmission > 0.0;
                 blends |= m.is_blended() || !draw.cast_shadow || pane;
@@ -427,8 +434,8 @@ impl SceneData {
                     ],
                     first_map,
                     map_count,
-                    bump,
-                    bump_height: m.bump_height,
+                    first_bump,
+                    bump_count,
                 }
             })
             .collect();
@@ -988,6 +995,7 @@ impl Device {
                 || m.film_thickness > 0.0
                 || m.dispersion > 0.0
                 || m.bump_map.is_some()
+                || !m.wrinkles.is_empty()
                 || !m.value_maps.is_empty()
         };
         let effects = (tracer.world.draws.iter()).any(|d| special(d.material))

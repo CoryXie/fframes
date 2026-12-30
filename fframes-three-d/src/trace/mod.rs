@@ -1537,19 +1537,20 @@ impl<'s> Tracer<'s> {
             let w = Vec3::new(1.0 - hit.uv.x - hit.uv.y, hit.uv.x, hit.uv.y);
             (s.nrm[a] * w.x + s.nrm[b] * w.y + s.nrm[c] * w.z).normalize_or(point.face)
         };
-        if draw.has_uv
-            && let Some(map) = &material.bump_map
-        {
-            let edges = (s.pos[b] - s.pos[a], s.pos[c] - s.pos[a]);
-            let sides = (s.uv[b] - s.uv[a], s.uv[c] - s.uv[a]);
+        let mut slope = Vec2::ZERO;
+        for (map, most) in draw.bumps() {
             // Half a texel to each side.
             let step = 0.5 / (map.repeat * Vec2::new(map.width as f32, map.height as f32)).abs();
-            let height = |d: Vec2| map.height(point.uv + d) * material.bump_height;
+            let height = |d: Vec2| map.height(point.uv + d) * most;
             let (u, v) = (Vec2::new(step.x, 0.0), Vec2::new(0.0, step.y));
-            let slope = Vec2::new(
+            slope += Vec2::new(
                 (height(u) - height(-u)) / (2.0 * step.x),
                 (height(v) - height(-v)) / (2.0 * step.y),
             );
+        }
+        if slope != Vec2::ZERO {
+            let edges = (s.pos[b] - s.pos[a], s.pos[c] - s.pos[a]);
+            let sides = (s.uv[b] - s.uv[a], s.uv[c] - s.uv[a]);
             normal = bump(normal, edges, sides, slope);
         }
         if draw.has_uv

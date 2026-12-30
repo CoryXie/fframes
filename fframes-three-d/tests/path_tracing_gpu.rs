@@ -212,6 +212,7 @@ fn shiny() -> (Scene, Camera) {
         Material::bubble(450.0),
         Material::standard(0xc0a080)
             .bump(Texture::from_values(16, 16, |u, v| u * v), 0.02)
+            .wrinkle(Texture::from_values(16, 16, |u, v| u * (1.0 - v)), 0.02, 0)
             .value_map(MaterialValue::Roughness, shades.clone())
             .value_map(MaterialValue::Clearcoat, shades.clone())
             .clearcoat(1.0),
@@ -220,7 +221,9 @@ fn shiny() -> (Scene, Camera) {
     for (i, material) in materials.into_iter().enumerate() {
         let ball = Geometry::sphere(0.25, 24, 12);
         let at = vec3(i as f32 * 0.55 - 1.9, 0.3, 1.9);
-        scene.add(Node::mesh(ball, material).with_position(at));
+        let mut node = Node::mesh(ball, material).with_position(at);
+        node.mesh_mut().unwrap().morph_weights = vec![0.7];
+        scene.add(node);
     }
     (scene, camera)
 }

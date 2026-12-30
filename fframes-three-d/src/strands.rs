@@ -3,6 +3,7 @@
 use std::f32::consts::{PI, TAU};
 
 use glam::{Quat, Vec3};
+use rayon::prelude::*;
 
 use crate::Geometry;
 use crate::trace::hash;
@@ -59,17 +60,41 @@ const SIDES: usize = 3;
 impl Geometry {
     /// Strands as one mesh, for [`Material::hair`](crate::Material::hair).
     pub fn strands(strands: &[Strand]) -> Self {
-        let mut g = Geometry::default();
+        Self::strands_with(strands, std::iter::empty())
+    }
+
+    /// [`Geometry::strands`] with the colors at the root and the tip of each one, if any.
+    pub(crate) fn strands_with(
+        strands: &[Strand],
+        colors: impl Iterator<Item = [Vec3; 2]>,
+    ) -> Self {
         // A three sided tube that looks as wide as a round one on average.
         let wide = TAU / (SIDES as f32 * 2.0 * (PI / SIDES as f32).sin());
+        let colors: Vec<_> = colors.collect();
+        let mut firsts = Vec::with_capacity(strands.len());
+        let mut count = 0;
         for strand in strands {
+            firsts.push(count as u32);
+            count += if strand.points.len() < 2 {
+                0
+            } else {
+                strand.points.len() * SIDES
+            };
+        }
+        let one = |(i, strand): (usize, &Strand)| {
             let points = &strand.points;
+            let mut part_of = Self::default();
             if points.len() < 2 {
-                continue;
+                return part_of;
             }
-            let last = points.len() - 1;
-            let first = g.positions.len() as u32;
-            let mut side = Vec3::ZERO;
+            let g = &mut part_of;
+            let (last, first) = (points.len() - 1, firsts[i]);
+            // Each strand is turned by chance. Otherwise all hairs of a head would show a side or an
+            // edge at the same time, and look thicker from one direction.
+            let ahead = (points[1] - points[0]).normalize_or(Vec3::Y);
+            let chance = (hash(i as u32 ^ 0x2545_f491) >> 8) as f32 / 16_777_216.0;
+            let mut side =
+                Quat::from_axis_angle(ahead, chance * TAU) * ahead.any_orthonormal_vector();
             for (i, p) in points.iter().enumerate() {
                 let along =
                     (points[(i + 1).min(last)] - points[i.saturating_sub(1)]).normalize_or(Vec3::Y);
@@ -95,13 +120,43 @@ impl Geometry {
                     }
                 }
             }
-        }
+            if let Some(ends) = colors.get(i) {
+                let part = |uv: &glam::Vec2| crate::groom::hair_color(*ends, uv.y);
+                g.colors = g.uvs.iter().map(part).collect();
+            }
+            part_of
+        };
+        // Many threads for the hair of a head, in pieces that are worth it.
+        let pieces: Vec<Self> = (strands.par_iter().enumerate())
+            .with_min_len(256)
+            .fold(Self::default, |mut all, item| {
+                all.extend(one(item));
+                all
+            })
+            .collect();
+        let mut g = pieces.into_iter().fold(Self::default(), |mut all, piece| {
+            all.extend(piece);
+            all
+        });
         g.update_bounds();
         g
     }
 
+    /// Adds the vertices of `other`, whose indices already count from the first of all.
+    fn extend(&mut self, other: Self) {
+        if self.positions.is_empty() {
+            *self = other;
+            return;
+        }
+        self.positions.extend(other.positions);
+        self.normals.extend(other.normals);
+        self.uvs.extend(other.uvs);
+        self.colors.extend(other.colors);
+        self.indices.extend(other.indices);
+    }
+
     /// Hairs that grow out of this mesh, spread evenly over its area. Put them into the scene
-    /// next to the mesh.
+    /// next to the mesh. For a body that moves, use a [`Groom`](crate::Groom).
     ///
     /// ```rust
     /// use fframes::three_d::*;
@@ -139,7 +194,9 @@ impl Geometry {
             let root = mix(&self.positions);
             let out = mix(&self.normals).normalize_or(Vec3::Y);
             let any = Vec3::new(random(3), random(4), random(5)) * 2.0 - 1.0;
-            let mut direction = (out + any * fur.mess + fur.lean).normalize_or(out);
+            // A comb goes along the skin and not into it.
+            let lean = fur.lean - out * out.dot(fur.lean).min(0.0);
+            let mut direction = (out + any * fur.mess + lean).normalize_or(out);
             let length = fur.length * (1.0 - 0.5 * fur.mess * random(6));
             let segments = fur.segments.max(1);
             let step = length / segments as f32;
@@ -148,7 +205,7 @@ impl Geometry {
             for _ in 0..segments {
                 p += direction * step;
                 points.push(p);
-                let pull = (Vec3::NEG_Y * fur.droop + fur.lean * 0.5) * 2.0 / segments as f32;
+                let pull = (Vec3::NEG_Y * fur.droop + lean * 0.5) * 2.0 / segments as f32;
                 direction = (direction + pull).normalize_or(direction);
             }
             Strand {
@@ -213,6 +270,22 @@ mod tests {
         let mesh = plate.fur(&fur);
         assert_eq!(mesh.indices.len(), 4000 * 6 * SIDES * 6);
         assert!(mesh.normals.iter().all(|n| (n.length() - 1.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn a_comb_goes_along_the_skin() {
+        let ball = Geometry::sphere(1.0, 32, 16);
+        let fur = Fur {
+            mess: 0.0,
+            droop: 0.0,
+            lean: Vec3::new(0.0, 0.0, -2.0),
+            ..Fur::new(500, 0.2, 0.001)
+        };
+        for hair in ball.fur_strands(&fur) {
+            let (root, tip) = (hair.points[0], hair.points[6]);
+            assert!(tip.length() > 1.0, "{root}");
+            assert!(tip.z < root.z + 0.05 || root.z > 0.9, "{root} {tip}");
+        }
     }
 
     #[test]

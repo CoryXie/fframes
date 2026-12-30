@@ -97,14 +97,17 @@
 
 mod animation;
 mod blender;
+mod body;
 mod camera;
 mod color;
 mod daylight;
 mod environment;
+mod face;
 mod geometry;
 mod gltf;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 mod gpu;
+mod groom;
 mod light;
 mod material;
 pub mod math;
@@ -120,16 +123,21 @@ mod waves;
 
 pub use animation::{AnimationClip, Channel, Interpolation, Keyframes};
 pub use blender::{BlenderError, BlenderShot};
+pub use body::Feet;
 pub use camera::{Camera, Focus};
 pub use color::Rgb;
 pub use daylight::Daylight;
 pub use environment::{Environment, EnvironmentMap, SoftBox, Studio};
+pub use face::{Eye, LipSync, Mouth, blink};
 pub use geometry::{
     Geometry, Glyph, GlyphShapes, MorphTarget, Shape, SkinWeights, StlError, TextError,
 };
 pub use gltf::{Model, ModelCamera, ModelError, ModelInstance};
+pub use groom::Groom;
 pub use light::{DirectionalLight, Light, PointLight, Shadow, SpotLight};
-pub use material::{Blending, Material, MaterialValue, Shading, Side, TextureChannel, ValueMap};
+pub use material::{
+    Blending, Material, MaterialValue, Shading, Side, TextureChannel, ValueMap, Wrinkles,
+};
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
 pub use render::{Bloom, LinearPixels, Pixels, Renderer, ToneMapping};
 pub use scene::{

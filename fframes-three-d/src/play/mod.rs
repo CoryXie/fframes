@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 
-use crate::{Aabb, Camera, Model, ModelInstance, Motion, NodeId, Scene, Swing};
+use crate::{Aabb, Body, Camera, Falling, Model, ModelInstance, Motion, NodeId, Scene, Swing};
 use actor::{Actor, Goal, Posture, Reach, World};
 use gait::{Spot, ease, turned, yaw_of};
 pub use review::{Flaw, FlawKind};
@@ -48,6 +48,8 @@ pub enum Look {
     /// Into the eyes of someone.
     Role(Role),
     Camera,
+    /// At a thing of the set, wherever it is carried, rolls or falls to.
+    Node(NodeId),
 }
 
 /// Small moves on top of all others, see [`Play::gesture`].
@@ -103,6 +105,8 @@ struct Prop {
     bounds: Aabb,
     /// From when on it is where
     states: Vec<(f32, Held)>,
+    /// How far it was away from its new place at each change. It goes there softly.
+    gaps: Vec<Vec3>,
 }
 
 /// The script of a scene. Each call says who does what from when on, in seconds, and returns when it
@@ -134,6 +138,7 @@ pub struct Play {
     props: Vec<Prop>,
     cuts: Vec<(f32, Shot)>,
     lines: Vec<Said>,
+    bodies: Vec<Body>,
     /// The last cut that `direct` made
     directed: Option<f32>,
     front: Vec3,
@@ -149,6 +154,7 @@ impl Play {
             props: Vec::new(),
             cuts: Vec::new(),
             lines: Vec::new(),
+            bodies: Vec::new(),
             directed: None,
             front: Vec3::Z,
             aspect: 16.0 / 9.0,
@@ -367,6 +373,7 @@ impl Play {
             world,
             bounds,
             states: vec![(f32::NEG_INFINITY, Held::Lies(bounds.center(), 0.0))],
+            gaps: Vec::new(),
         });
         self.props.len() - 1
     }
@@ -413,6 +420,13 @@ impl Play {
         self.reach(role, side, down + 0.12, 0.7, Goal::Rest, false)
     }
 
+    /// Lets a thing of the set fall, roll or fly, see [`Falling`]: `Body::new(ball).from(12.0)
+    /// .speed(2.0, 0.0, 0.0)`. Before [`Body::from`] it is where the set has it. It hits the set and other
+    /// things that fall, but not the actors. Let someone look at it with [`Look::Node`].
+    pub fn fall(&mut self, body: Body) {
+        self.bodies.push(body);
+    }
+
     /// Shows this shot from now on. The first one begins at 0.
     pub fn cut(&mut self, time: f32, shot: Shot) {
         let i = self.cuts.partition_point(|(t, _)| *t <= time);
@@ -448,6 +462,7 @@ pub struct Film {
     eyes: Vec<Vec<Vec3>>,
     shots: Vec<shot::Framed>,
     swings: Vec<Swing>,
+    falling: Falling,
 }
 
 impl World for Film {
@@ -456,6 +471,23 @@ impl World for Film {
         let at = (time * EYES).clamp(0.0, (list.len() - 1) as f32);
         let i = at as usize;
         list[i].lerp(list[(i + 1).min(list.len() - 1)], at.fract())
+    }
+
+    fn node(&self, node: NodeId, time: f32) -> Vec3 {
+        // Who holds it is not known here, so it is where the hand took it.
+        if let Some(prop) = self.play.props.iter().find(|p| p.node == node) {
+            let i = prop.states.partition_point(|(t, _)| *t <= time).max(1) - 1;
+            return match prop.states[i].1 {
+                Held::Lies(at, _) => at,
+                Held::By(role, _) => {
+                    let front = self.play.actors[role.0].way.middle(time).spot.front();
+                    self.eyes_of(role, time) + front * 0.25 - Vec3::Y * 0.3
+                }
+            };
+        }
+        self.falling
+            .place(node, time)
+            .unwrap_or_else(|| self.play.set.world_position(node))
     }
 
     fn camera(&self, time: f32) -> Vec3 {
@@ -469,8 +501,10 @@ impl World for Film {
 impl Film {
     fn new(play: Play, seconds: f32) -> Self {
         let seconds = seconds.max(0.0);
+        let falling = Falling::new(&play.set, seconds, play.bodies.iter().cloned());
         let mut film = Self {
             play,
+            falling,
             seconds,
             eyes: Vec::new(),
             shots: Vec::new(),
@@ -497,7 +531,49 @@ impl Film {
                 })
             })
             .collect();
+        film.close_gaps();
         film
+    }
+
+    /// Measures how far each thing is from its new place when it changes hands.
+    fn close_gaps(&mut self) {
+        for i in 0..self.play.props.len() {
+            for k in 0..self.play.props[i].states.len() {
+                let gap = if k == 0 {
+                    Vec3::ZERO
+                } else {
+                    let prop = &self.play.props[i];
+                    let time = prop.states[k].0;
+                    let (scene, places) = self.staged(time);
+                    let middle = |k: usize| self.middle(&scene, &places, prop, k, time);
+                    middle(k - 1) - middle(k)
+                };
+                self.play.props[i].gaps.push(gap);
+            }
+        }
+    }
+
+    /// The middle of a thing at a time, by its state `i`.
+    fn middle(
+        &self,
+        scene: &Scene,
+        places: &[ModelInstance],
+        prop: &Prop,
+        i: usize,
+        time: f32,
+    ) -> Vec3 {
+        let (since, state) = prop.states[i];
+        let at = match state {
+            Held::Lies(at, _) => at,
+            Held::By(role, side) => self.play.actors[role.0].palm(scene, &places[role.0], side),
+        };
+        let gap = prop.gaps.get(i).copied().unwrap_or(Vec3::ZERO);
+        at + gap * (1.0 - ease((time - since) / 0.35))
+    }
+
+    /// What falls, for its [`Falling::hits`] and [`Falling::landings`].
+    pub fn falling(&self) -> &Falling {
+        &self.falling
     }
 
     /// The length in seconds.
@@ -540,6 +616,7 @@ impl Film {
             actor.model.set_time(&mut scene, &at, time);
             places.push(at);
         }
+        self.falling.apply(&mut scene, time);
         for prop in &self.play.props {
             self.carry(&mut scene, &places, prop, time);
         }
@@ -560,18 +637,18 @@ impl Film {
                 yaw += turn;
             }
         }
+        let place = self.middle(scene, places, prop, i, time);
         let (middle, tip) = match state {
-            Held::Lies(at, turn) => (at, Quat::from_rotation_y(yaw + turn)),
+            Held::Lies(_, turn) => (place, Quat::from_rotation_y(yaw + turn)),
             Held::By(role, side) => {
                 let actor = &self.play.actors[role.0];
                 let spot = |t: f32| actor.way.middle(t).spot;
                 yaw += turned(spot(since).yaw, spot(time).yaw);
-                let palm = actor.palm(scene, &places[role.0], side);
                 // A cup at the mouth is tilted toward it.
-                let tilt = actor.drinks(side, time) * 0.6;
+                let tilt = actor.drinks(side, time) * 0.8;
                 let across = spot(time).turn() * Vec3::NEG_X;
                 let tip = Quat::from_axis_angle(across, tilt) * Quat::from_rotation_y(yaw);
-                (palm, tip)
+                (place, tip)
             }
         };
         let center = prop.bounds.center();

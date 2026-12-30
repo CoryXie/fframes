@@ -31,6 +31,8 @@ pub enum FlawKind {
     Together { a: String, b: String },
     /// A hand does not get to what it takes or puts down.
     TooFar { name: String, by: f32 },
+    /// Someone sits down, waves or takes something, or a thing falls, where the camera does not look.
+    Unseen { name: String, what: String },
     /// A line goes on after the end of the film.
     CutOff { name: String, by: f32 },
     /// Two people speak at the same time.
@@ -77,6 +79,10 @@ impl fmt::Display for Flaw {
                 "a hand of {name} is {:.0} cm too far away. Go nearer first",
                 by * 100.0
             ),
+            FlawKind::Unseen { name, what } => write!(
+                f,
+                "{name} {what} outside of the picture. Cut to a wider shot, if it matters"
+            ),
             FlawKind::CutOff { name, by } => {
                 write!(f, "{name} still speaks for {by:.1} s when the film ends")
             }
@@ -109,8 +115,8 @@ impl Film {
     /// Goes through the whole film and says what is wrong: faces that are not in the picture or
     /// hidden, people in walls and in each other, hands that do not reach, lines that are cut off,
     /// shots and subtitles that are too short, moments in which nothing happens, and mistakes in the
-    /// set. Without pictures, so it takes a moment only. No flaws does not mean that the film is good:
-    /// look at it.
+    /// set. It makes no pictures, so it takes seconds only. It does not see whether a hand goes through
+    /// a body, whether a shot is dull, or whether colors fit. Look at each shot and each move.
     ///
     /// ```rust,ignore
     /// for flaw in film.review() {
@@ -147,6 +153,7 @@ impl Film {
         for flaw in &mut flaws {
             flaw.end = flaw.end.min(self.seconds);
         }
+        flaws.extend(self.unseen_flaws());
         flaws.extend(self.sound_flaws());
         flaws.extend(self.hand_flaws());
         flaws.extend(self.still_flaws());
@@ -180,19 +187,19 @@ impl Film {
             Shot::Medium(a) | Shot::Close(a) | Shot::Over(_, a) => vec![*a],
             Shot::Fixed(_) => speaker.into_iter().collect(),
         };
-        let aspect = self.play.aspect;
+        let crowds = [self.crowd(time)];
+        let things = super::shot::Things {
+            walls,
+            crowds: &crowds,
+        };
         for role in about {
             let actor = &self.play.actors[role.0];
             let eyes = self.eyes_of(role, time);
             let (_, down) = actor.face();
-            let is_in = |p: Vec3| {
-                let p = camera.project(p, aspect, 1.0);
-                p.is_some_and(|p| (0.0..=aspect).contains(&p.x) && (0.0..=1.0).contains(&p.y))
-            };
-            if !is_in(eyes) || !is_in(eyes - Vec3::Y * down) {
+            if !self.shows(time, eyes) || !self.shows(time, eyes - Vec3::Y * down) {
                 let name = self.name(role);
                 found.push(FlawKind::OutOfPicture { name });
-            } else if self.hidden(walls, camera.position, &[(role, &[time])]) > 0.6 {
+            } else if self.hidden(&things, camera.position, &[(role, &[time])]) > 0.6 {
                 let name = self.name(role);
                 found.push(FlawKind::Hidden { name });
             } else if speaker == Some(role) && !matches!(shot, Shot::Wide) {
@@ -239,6 +246,68 @@ impl Film {
             }
         }
         found
+    }
+
+    /// Whether a place is in the picture at a time.
+    fn shows(&self, time: f32, place: Vec3) -> bool {
+        let aspect = self.play.aspect;
+        let p = self.camera_at(time).project(place, aspect, 1.0);
+        p.is_some_and(|p| (0.0..=aspect).contains(&p.x) && (0.0..=1.0).contains(&p.y))
+    }
+
+    /// Things that happen where the camera does not look.
+    fn unseen_flaws(&self) -> Vec<Flaw> {
+        let mut flaws = Vec::new();
+        let mut add = |start: f32, end: f32, who: &str, what: &str| {
+            let kind = FlawKind::Unseen {
+                name: who.to_owned(),
+                what: what.to_owned(),
+            };
+            flaws.push(Flaw { start, end, kind });
+        };
+        for (i, actor) in self.play.actors.iter().enumerate() {
+            for (start, end, posture) in &actor.postures {
+                let time = f32::midpoint(*start, *end);
+                let breast = self.eyes_of(Role(i), time) - Vec3::Y * 0.3 * actor.scale();
+                if time < self.seconds && !self.shows(time, breast) {
+                    let up = *posture == super::actor::Posture::Stand;
+                    let what = if up { "stands up" } else { "sits down" };
+                    add(*start, *end, &actor.name, what);
+                }
+            }
+            for (side, reach) in
+                (actor.hands.iter().enumerate()).flat_map(|(s, h)| h.iter().map(move |r| (s, r)))
+            {
+                let what = match reach.goal {
+                    Goal::At(_) => "takes or puts something",
+                    Goal::Wave => "waves",
+                    Goal::Point(_) => "points",
+                    _ => continue,
+                };
+                let time = reach.end + 0.05;
+                if time < self.seconds {
+                    let mut stage = crate::Scene::new();
+                    let at = actor.model.add_to(&mut stage, None);
+                    actor.pose(&mut stage, &at, time, Some(self));
+                    if !self.shows(time, actor.palm(&stage, &at, side)) {
+                        add(reach.start, reach.end, &actor.name, what);
+                    }
+                }
+            }
+        }
+        for (node, from) in self.falling.things() {
+            let count = ((self.seconds - from) * LOOKS).max(0.0) as usize;
+            let mut times = (0..=count).map(|i| from + i as f32 / LOOKS);
+            let is_seen = times.any(|t| {
+                self.falling
+                    .place(node, t)
+                    .is_some_and(|p| self.shows(t, p))
+            });
+            if !is_seen && from < self.seconds {
+                add(from, self.seconds, &self.play.set.title(node), "falls");
+            }
+        }
+        flaws
     }
 
     fn sound_flaws(&self) -> Vec<Flaw> {

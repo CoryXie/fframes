@@ -44,9 +44,14 @@ pub struct Line {
 const LOOKS: f32 = 50.0;
 
 impl Line {
-    /// A line from the samples of one channel.
+    /// A line from the samples of one channel. Silence at its end is cut off.
     pub fn new(text: &str, samples: &[f32], rate: u32) -> Self {
         let rate = rate.max(1);
+        // Many voices end with silence, which would hold the subtitle and the next one up.
+        let top = samples.iter().fold(0f32, |t, v| t.max(v.abs()));
+        let end = samples.iter().rposition(|v| v.abs() > top * 0.01);
+        let end = end.map_or(samples.len(), |i| i + 1 + rate as usize / 20);
+        let samples = &samples[..end.min(samples.len())];
         let (beats, pauses) = melody(samples, rate);
         Self {
             text: text.to_owned(),
@@ -307,8 +312,9 @@ impl Play {
     }
 
     /// Cuts the film by who speaks: a wide shot first, then the speakers, sometimes the listener, and
-    /// both again at the end. While someone walks or sits down, it shows all of them. Shots that are set already stay, and no shot is shorter than 1.5 s. Call
-    /// it last.
+    /// both again at the end. While someone walks or sits down, it shows all of them.
+    /// No shot is shorter than 1.5 s. Your own cuts stay, and hold for at least 3 s: use them for what
+    /// this does not know, such as a wave, a cup or a ball. Call it last.
     pub fn direct(&mut self) {
         const SHORT: f32 = 1.5;
         let mut plan: Vec<(f32, Shot)> = vec![(0.0, Shot::Wide)];
@@ -367,7 +373,8 @@ impl Play {
         let mut last = f32::NEG_INFINITY;
         for (time, shot) in plan {
             let is_near = |t: f32| (t - time).abs() < SHORT;
-            if time - last < SHORT || fixed.iter().any(|c| is_near(c.0)) {
+            let holds = |t: f32| (0.0..3.0).contains(&(time - t));
+            if time - last < SHORT || fixed.iter().any(|c| is_near(c.0) || holds(c.0)) {
                 continue;
             }
             last = time;

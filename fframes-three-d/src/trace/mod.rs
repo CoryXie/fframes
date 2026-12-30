@@ -1530,8 +1530,8 @@ impl<'s> Tracer<'s> {
         (self.air.as_ref()).map_or(1.0, |air| air::clearness(air, origin, direction, distance))
     }
 
-    /// The part of the light that gets through what lies on the ray. Drawings do not count for a
-    /// `ghost`.
+    /// The part of the light that gets through what lies on the ray. Drawings, with the unlit things
+    /// in them, do not count for a `ghost`.
     fn visibility(&self, ray: &Ray, dice: &Dice, ghost: bool) -> Vec3 {
         let clear = self.haze.clearness(ray, ray.max);
         let mut light = Vec3::splat(clear);
@@ -1540,7 +1540,7 @@ impl<'s> Tracer<'s> {
             let material = draw.material;
             if !draw.cast_shadow
                 || material.blending == Blending::Additive
-                || (ghost && material.drawn().is_some())
+                || (ghost && (material.drawn().is_some() || material.shading == Shading::Unlit))
             {
                 return None;
             }

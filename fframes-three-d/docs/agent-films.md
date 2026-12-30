@@ -27,7 +27,7 @@ voices.
 | 6 ✓ | **Staging.** Actors walk to marks, turn to each other, sit, hold things. Shots by their names: wide, two people, close | No foot slides, no face is cut off |
 | 7 ✓ | **Talking.** Lines with their sound become mouths, looks, nods, pauses, cuts and subtitles | Mouths are within a frame of the sound |
 | 8 ✓ | **Review.** One command reports on the whole film: faces that are hidden or out of the picture, things in each other, sound that is cut off, still frames | It finds planted mistakes, and a good film passes |
-| 9 | **Guide.** The skill leads from a story to a film, and another agent makes one with it alone | The film of that agent passes the review |
+| 9 ✓ | **Guide.** The skill leads from a story to a film, and another agent makes one with it alone | The film of that agent passes the review |
 
 The test film is one scene in a tea room with two people, tea and a wave goodbye. It grows with each
 step.

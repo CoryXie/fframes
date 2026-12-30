@@ -446,7 +446,7 @@ fn lines_follow_each_other_with_subtitles_and_sound() {
     // The voice is where the line is, in a file that can be read again.
     let wav = film.wav();
     let track = Line::from_wav("", &wav).unwrap();
-    assert!((track.seconds() - film.seconds()).abs() < 0.001);
+    assert!((track.seconds() - end).abs() < 0.1 && (wav.len() - 44) as f32 / 96_000.0 > end + 1.4);
     let loud = |from: f32, to: f32| {
         let at = |t: f32| 44 + (t * 48_000.0) as usize * 2;
         wav[at(from)..at(to)]
@@ -622,7 +622,7 @@ fn planted_mistakes_are_found() {
         }),
         "{found:?}"
     );
-    assert!(found.iter().any(|f| matches!(f, FlawKind::CutOff { name, by } if name == "Aoi" && (*by - 1.0).abs() < 0.01)), "{found:?}");
+    assert!(found.iter().any(|f| matches!(f, FlawKind::CutOff { name, by } if name == "Aoi" && (*by - 0.95).abs() < 0.01)), "{found:?}");
 
     // A cup that is too far away, a wait, a short shot, and someone in the way
     let (mut play, a, b) = scene_with_two();
@@ -704,4 +704,86 @@ fn planted_mistakes_are_found() {
             .any(|f| matches!(f, FlawKind::Set(Finding::Loose { .. }))),
         "{found:?}"
     );
+}
+
+#[test]
+fn falling_things_are_part_of_a_play() {
+    let mut scene = set().0;
+    let ball = scene.add(
+        Node::mesh(Geometry::sphere(0.1, 24, 12), Material::default())
+            .at(-2.5, 0.1, 1.5)
+            .named("ball"),
+    );
+    let build = |shot: fn(Role) -> Shot| {
+        let mut play = Play::new(scene.clone());
+        let a = play
+            .cast(
+                "Aoi",
+                person(false),
+                vec3(0.0, 0.0, 0.8),
+                vec3(0.0, 0.0, 3.0),
+            )
+            .unwrap();
+        play.fall(Body::new(ball).from(1.0).speed(2.0, 0.0, 0.0));
+        play.look(a, 0.8, Look::Node(ball));
+        play.cut(0.0, shot(a));
+        play.ready(3.0)
+    };
+    let film = build(|_| {
+        Shot::Fixed(
+            Camera::perspective(50.0)
+                .at(0.0, 1.2, 6.0)
+                .look_at(vec3(0.0, 0.8, 0.0)),
+        )
+    });
+    let place = |t: f32| film.scene(t).world_position(ball);
+    assert!(place(0.9).distance(vec3(-2.5, 0.1, 1.5)) < 1e-4);
+    assert!(place(2.0).x > -1.1, "{}", place(2.0));
+    // The head follows it from the right to the left of the picture.
+    let front = |t: f32| {
+        let scene = film.scene(t);
+        let root = scene.find("Aoi").unwrap();
+        let is = |id: &NodeId| scene[*id].name.as_deref() == Some("head");
+        let id = scene.descendants(root).into_iter().find(is).unwrap();
+        scene
+            .world_matrix(id)
+            .transform_vector3(Vec3::Z)
+            .normalize()
+            .x
+    };
+    assert!(
+        front(1.4) < -0.5 && front(3.0) > front(1.4) + 0.5,
+        "{} {}",
+        front(1.4),
+        front(3.0)
+    );
+    let unseen = |film: &Film| {
+        kinds(film)
+            .iter()
+            .any(|k| matches!(k, FlawKind::Unseen { name, .. } if name == "ball"))
+    };
+    assert!(!unseen(&film) && unseen(&build(Shot::Close)));
+}
+
+#[test]
+fn moves_outside_of_the_picture_are_said() {
+    let (mut play, a, b) = scene_with_two();
+    play.gesture(a, 1.0, Gesture::Wave);
+    play.kneel(b, 0.5, vec3(1.2, 0.0, 0.3), Vec3::ZERO);
+    play.cut(0.0, Shot::Close(a));
+    let found = kinds(&play.ready(8.0));
+    let has = |who: &str, does: &str| {
+        found.contains(&FlawKind::Unseen {
+            name: who.into(),
+            what: does.into(),
+        })
+    };
+    assert!(has("Aoi", "waves") && has("Ren", "sits down"), "{found:?}");
+}
+
+#[test]
+fn silence_at_the_end_of_a_voice_is_cut() {
+    let line = Line::new("あ", &voice(3.0, &[(0.0, 1.0)]), 24_000);
+    assert!((line.seconds() - 1.05).abs() < 0.02, "{}", line.seconds());
+    assert!(Line::new("", &vec![0.0; 24_000], 24_000).seconds() > 0.9);
 }

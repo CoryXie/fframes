@@ -352,3 +352,27 @@ fn differing(a: &Pixels, b: &Pixels) -> usize {
         .filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 40))
         .count()
 }
+
+#[test]
+fn unlit_letters_do_not_darken_the_shadow_of_their_board() {
+    let mut scene = Scene::new();
+    scene.add(Node::mesh(
+        Geometry::floor(4.0, 4.0),
+        Material::toon(Rgb(LIT), Rgb(SHADE)),
+    ));
+    let board = Geometry::cuboid(1.0, 0.02, 1.0);
+    scene.add(Node::mesh(board, Material::toon(Rgb(LIT), Rgb(SHADE))).at(0.0, 1.0, 0.0));
+    let letter = Geometry::cuboid(0.5, 0.01, 0.5);
+    scene.add(Node::mesh(letter, Material::unlit(0x222222)).at(0.0, 1.03, 0.0));
+    sun(&mut scene, vec3(1.0, 1.0, 0.0));
+    // The middle of the shadow, seen past the board
+    let camera = Camera::perspective(5.0)
+        .at(-3.0, 3.0, 0.0)
+        .look_at(vec3(-1.0, 0.0, 0.0));
+    for (name, renderer) in renderers(32, 32, 64) {
+        if name.starts_with("traced") {
+            let got = light(&renderer.render_pixels(&scene, &camera), 0.5, 0.5);
+            assert_close(name, got, SHADE, 0.02);
+        }
+    }
+}

@@ -915,7 +915,7 @@ fn through_surfaces(origin: vec3f, direction: vec3f, end: f32) -> vec3f {
         let p = point_at(hit);
         let m = materials[p.material];
         let bits = m.bits;
-        if (bits & CASTS) != 0u && (bits & ADDITIVE) == 0u && !(EFFECTS && ghost && (bits & TOON) != 0u) {
+        if (bits & CASTS) != 0u && (bits & ADDITIVE) == 0u && !(EFFECTS && ghost && ((bits & TOON) != 0u || m.shading == 1u)) {
             let base = base_color(p);
             if (bits & BLENDED) != 0u { light *= 1.0 - base.w; }
             if (bits & THIN) != 0u { light *= base.xyz * pane(material_at(p), dot(p.face, direction)); }

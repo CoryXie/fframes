@@ -260,6 +260,20 @@ impl Falling {
         }
     }
 
+    /// The place of a thing that falls at `time`, `None` for others.
+    pub fn place(&self, node: NodeId, time: f32) -> Option<Vec3> {
+        let count = self.bodies.len();
+        let i = self.bodies.iter().position(|b| b.node == node)?;
+        let step = ((time * RATE) as usize).min(self.places.len() / count - 1);
+        let (at, turn) = self.places[step * count + i];
+        Some(at + turn * self.bodies[i].shape.w_axis.truncate())
+    }
+
+    /// The things that fall, and from when on.
+    pub(crate) fn things(&self) -> impl Iterator<Item = (NodeId, f32)> {
+        self.bodies.iter().map(|b| (b.node, b.from))
+    }
+
     /// All hits, in the order of time. Things that lie down or slide do not hit.
     pub fn hits(&self) -> &[Hit] {
         &self.hits

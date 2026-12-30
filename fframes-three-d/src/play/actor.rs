@@ -77,6 +77,7 @@ pub(super) struct Actor {
 pub(super) trait World {
     fn eyes_of(&self, role: Role, time: f32) -> Vec3;
     fn camera(&self, time: f32) -> Vec3;
+    fn node(&self, node: NodeId, time: f32) -> Vec3;
 }
 
 /// The names of the bones that every actor has to have.
@@ -670,7 +671,13 @@ impl Actor {
         let turn = a.1.slerp(b.1, part);
         let bend = a.2 + (b.2 - a.2) * part;
         let shoulder = scene.world_position(upper);
+        // An arm that is raised has its elbow outside, and one that drinks has it below.
+        let drinks = [(before.goal, 1.0 - part), (now.goal, part)];
+        let drinks: f32 = (drinks.iter())
+            .map(|(g, w)| if matches!(g, Goal::Own(_)) { *w } else { 0.0 })
+            .sum();
         let raised = ((wrist.y - shoulder.y) / (0.3 * self.build.scale)).clamp(0.0, 1.0);
+        let raised = raised * (1.0 - drinks);
         let elbow = vec3(sign * (0.3 + 0.3 * raised), -0.6, -0.12) * self.build.scale;
         if let Some(lower) = self.model.bone(at, &format!("{name}LowerArm")) {
             let bend = shoulder + spot.turn() * elbow;
@@ -721,6 +728,7 @@ impl Actor {
             Look::At(place) => Some(place),
             Look::Role(role) => world.map(|w| w.eyes_of(role, time)),
             Look::Camera => world.map(|w| w.camera(time)),
+            Look::Node(node) => world.map(|w| w.node(node, time)),
         }
     }
 

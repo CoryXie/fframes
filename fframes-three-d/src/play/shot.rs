@@ -70,6 +70,18 @@ impl Wall {
     }
 }
 
+/// The actors at a time.
+pub(super) struct Crowd {
+    time: f32,
+    people: Vec<Vec<Wall>>,
+}
+
+/// What can be before a face.
+pub(super) struct Things<'a> {
+    pub walls: &'a [Wall],
+    pub crowds: &'a [Crowd],
+}
+
 /// Whether a line goes through a triangle (Möller and Trumbore 1997).
 fn crosses([a, b, c]: &[Vec3; 3], from: Vec3, way: Vec3) -> bool {
     let (e, f) = (*b - *a, *c - *a);
@@ -84,13 +96,6 @@ fn crosses([a, b, c]: &[Vec3; 3], from: Vec3, way: Vec3) -> bool {
     let v = way.dot(q) / det;
     let t = f.dot(q) / det;
     u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t)
-}
-
-/// The distance of a place from a line with ends.
-fn off_line(p: Vec3, a: Vec3, b: Vec3) -> f32 {
-    let way = b - a;
-    let t = ((p - a).dot(way) / way.length_squared().max(1e-9)).clamp(0.0, 1.0);
-    p.distance(a + way * t)
 }
 
 impl Film {
@@ -137,6 +142,30 @@ impl Film {
             .collect()
     }
 
+    /// The meshes of all actors as they are at a time.
+    pub(super) fn crowd(&self, time: f32) -> Crowd {
+        let (scene, places) = self.staged(time);
+        let people = (places.iter())
+            .map(|at| {
+                let ids = scene.descendants(at.root).into_iter();
+                ids.filter(|id| scene[*id].visible)
+                    .filter_map(|id| {
+                        let g = scene.pose(id)?;
+                        let all = g.indices.as_chunks::<3>().0.iter();
+                        Some(Wall {
+                            name: String::new(),
+                            is_closed: false,
+                            low: g.bounds().min,
+                            high: g.bounds().max,
+                            triangles: all.map(|t| t.map(|i| g.positions[i as usize])).collect(),
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        Crowd { time, people }
+    }
+
     /// Finds the cameras of all shots.
     pub(super) fn frame_all(&self) -> Vec<Framed> {
         let mut cuts = self.play.cuts.clone();
@@ -162,6 +191,15 @@ impl Film {
         let times: Vec<f32> = (0..=6)
             .map(|i| start + (end - start) * i as f32 / 6.0)
             .collect();
+        let crowds: Vec<Crowd> = if matches!(shot, Shot::Fixed(_)) {
+            Vec::new()
+        } else {
+            times.par_iter().map(|t| self.crowd(*t)).collect()
+        };
+        let walls = &Things {
+            walls,
+            crowds: &crowds,
+        };
         let actor = |role: Role| &self.play.actors[role.0];
         let front = self.play.front;
         let middle = f32::midpoint(start, end);
@@ -205,11 +243,29 @@ impl Film {
                 let way = (b - a).with_y(0.0).normalize_or(Vec3::Z);
                 let side = way.cross(Vec3::Y).normalize_or(Vec3::X);
                 let side = if side.dot(front) < 0.0 { -side } else { side };
-                let from = a - way * 0.62 * scale + side * 0.36 * scale + Vec3::Y * 0.1 * scale;
                 let (_, down) = actor(*far).face();
                 let target = b.lerp(a, 0.12) - Vec3::Y * down * 0.7;
-                let camera = Camera::perspective(32.0).position(from).look_at(target);
-                (camera, None)
+                // Further out when there is much hair or a load on the back
+                let mut best: Option<(f32, Camera)> = None;
+                for (back, out, up) in [
+                    (0.62, 0.36, 0.1),
+                    (0.62, 0.5, 0.1),
+                    (0.8, 0.5, 0.25),
+                    (0.4, 0.6, 0.1),
+                    (0.2, 0.7, 0.05),
+                    (0.0, 0.75, 0.0),
+                ] {
+                    let from = a + (side * out - way * back + Vec3::Y * up) * scale;
+                    let hidden = self.hidden(walls, from, &[(*far, times.as_slice())]);
+                    if best.as_ref().is_none_or(|b| hidden < b.0 - 0.05) {
+                        let camera = Camera::perspective(32.0).position(from).look_at(target);
+                        best = Some((hidden, camera));
+                    }
+                }
+                (
+                    best.map_or_else(|| Camera::perspective(32.0), |b| b.1),
+                    None,
+                )
             }
             Shot::Two(..) | Shot::Wide => {
                 let roles: Vec<Role> = match &shot {
@@ -231,7 +287,7 @@ impl Film {
     /// Several people, from the audience.
     fn group(
         &self,
-        walls: &[Wall],
+        walls: &Things<'_>,
         roles: &[Role],
         times: &[f32],
         whole: bool,
@@ -290,7 +346,7 @@ impl Film {
     #[allow(clippy::too_many_arguments)]
     fn place(
         &self,
-        walls: &[Wall],
+        walls: &Things<'_>,
         shown: &[(Role, &[f32])],
         target: Vec3,
         front: Vec3,
@@ -319,12 +375,14 @@ impl Film {
     }
 
     /// The part of the faces that a camera at `from` does not see, `0..1`.
-    pub(super) fn hidden(&self, walls: &[Wall], from: Vec3, shown: &[(Role, &[f32])]) -> f32 {
+    pub(super) fn hidden(&self, things: &Things<'_>, from: Vec3, shown: &[(Role, &[f32])]) -> f32 {
         let (mut all, mut no) = (0.0f32, 0.0f32);
         for (role, times) in shown {
             let actor = &self.play.actors[role.0];
             let (up, down) = actor.face();
             for t in *times {
+                let off = |c: &&Crowd| (c.time - *t).abs();
+                let crowd = (things.crowds.iter()).min_by(|a, b| off(a).total_cmp(&off(b)));
                 let eyes = self.head(*role, *t);
                 let spot = actor.way.middle(*t).spot;
                 // Before the face, so that its own hair does not count
@@ -332,16 +390,12 @@ impl Film {
                 for y in [up * 0.5, 0.0, -down] {
                     all += 1.0;
                     let to = ahead + Vec3::Y * y;
-                    let by_people = (0..self.play.actors.len()).any(|i| {
-                        if i == role.0 {
-                            return false;
-                        }
-                        let head = self.head(Role(i), *t) - Vec3::Y * 0.02;
-                        let body = head.with_y(self.play.actors[i].way.middle(*t).spot.at.y + 0.5);
-                        off_line(head, from, to) < 0.17
-                            || off_line(body.lerp(head, 0.6), from, to) < 0.2
+                    let by_people = crowd.is_some_and(|c| {
+                        let others = c.people.iter().enumerate().filter(|(i, _)| *i != role.0);
+                        let mut meshes = others.flat_map(|(_, meshes)| meshes);
+                        meshes.any(|m| m.hides(from, to))
                     });
-                    if by_people || walls.iter().any(|w| w.hides(from, to)) {
+                    if by_people || things.walls.iter().any(|w| w.hides(from, to)) {
                         no += 1.0;
                     }
                 }

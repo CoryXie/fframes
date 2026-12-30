@@ -300,9 +300,10 @@ impl Texture {
         ))
     }
 
-    /// The height at a place. Green has the low byte, see [`fine`]. In a gray image it is the
-    /// same as red, and the height is that of red.
-    pub(crate) fn height(&self, uv: Vec2) -> f32 {
+    /// The number from 0 to 1 at a place of a gray image, or of a texture from
+    /// [`Self::from_values`], [`Self::bake_values`] or [`Self::decode_heights`]. Those keep 16
+    /// bits: green has the low byte.
+    pub fn height(&self, uv: Vec2) -> f32 {
         let texel = self.sample(uv);
         (texel.x * 256.0 + texel.y) / 257.0
     }

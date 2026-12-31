@@ -145,10 +145,13 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | --- | --- |
 | `cast(name, model, mark, toward)` | an actor on its first mark |
 | `walk(who, t, &[place, ..])`, `walk_at(.., speed)` | over these places, around tables. It stands up first |
+| `run(who, t, &[place, ..])`, `run_at(.., speed)` | about 3 m/s, for 2 m or more. On stairs it walks fast |
 | `turn(who, t, toward)` | on the spot |
 | `sit(who, t, seat, toward)` | goes to a chair. `seat` is the middle of its upper side |
 | `kneel(who, t, cushion, toward)` | goes to a cushion or a place on the floor |
-| `stand(who, t)` | up again |
+| `sit_on_ground(who, t, place, toward)` | with the legs to the front |
+| `lie(who, t, middle, pillow)`, `sleep(who, t, until)` | on a bed or a futon: places on its upper side. `sleep` closes the eyes |
+| `stand(who, t)` | up again, from all of these |
 | `look(who, t, Look::Role(other))` | also `At(place)`, `Node(ball)`, `Ahead`, `Camera` |
 | `gesture(who, t, Gesture::Nod)` | `Shake`, `Tilt`, `Bow`, `Wave`, `Point(place)`, `Think` |
 | `take(who, t, hand, node)`, `put(who, t, hand, place)` | within an arm's length. `place` is where it stands |
@@ -156,8 +159,12 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | `sip(who, t, hand)`, `bring(who, t, hand, Place::Mouth)` | with the thing in the hand |
 | `hug(a, b, t, 2.0)`, `shake_hands(a, b, t)` | a goes to b |
 | `hold_hands(a, b, t, until)` | also while both walk side by side, 0.5 m apart |
-| `dance(who, t, 8.0, Dance::Groove, 118.0)` | or `Cheer`, with the beats per minute of the music |
+| `dance(who, t, 8.0, Dance::Groove, 118.0)` | `Cheer`, `Idol` (120), `Bon` (100), with the beats per minute of the music |
+| `choreography(who, t, 120.0, &counts)` | your own dance, see below |
 | `waltz(a, b, t, 12.0, 90.0)` | a leads |
+| `guard(who, t, other)`, `strike(a, b, t, Blow::Punch, Reply::Dodge)` | a stage fight: `Kick`, `Hit`, `Block`. Nobody is touched |
+| `knock_down(who, t)`, `at_ease(who, t)` | on the back, and arms down after a fight |
+| `music(t, &music, 1.0)`, `noises(1.0)` | see below |
 | `feel(who, t, "happy", 0.4)` | the mood from then on: `sad`, `angry`, `surprised`, `relaxed` |
 | `fall(Body::new(ball).from(12.0).speed(2.0, 0.0, 0.0))` | a thing falls, rolls or flies from then on |
 | `perform(who, t, &motion)` | a `.vrma` motion on top |
@@ -165,6 +172,36 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 
 `Line::from_wav(text, bytes)?` hears the vowels. `.sounds([("ko", 0.0, 0.1), ..])` with known times is
 more exact.
+
+### Dances
+
+A dance is a list of counts. All that a count has is reached on its last beat, and what it does not have
+stays (arms, feet) or goes back to the middle (knees, back, head).
+
+```rust
+let phrase = [
+    Count::new(1.0).step(Foot::Right, -0.3, 0.0).arms(Arm::Side).down(0.06),
+    Count::new(1.0).step(Foot::Left, -0.3, 0.0).arms(Arm::Clap),
+    Count::new(1.0).step(Foot::Left, 0.0, 0.0).right(Arm::Up).left(Arm::Hip).sway(8.0),
+    Count::new(1.0).step(Foot::Right, 0.0, 0.0).arms(Arm::Down),
+];
+let end = play.choreography(aoi, t, 120.0, &phrase.repeat(4));
+play.choreography(ren, t, 120.0, &phrase.map(|c| c.mirrored()).repeat(4));
+```
+
+`step(foot, left, front)` is where that foot is when the dancer stands there, in meters from the first mark:
+move both feet to move the dancer. Do not let one foot go through the other: the foot on the side of the
+move goes first. Arms: `Down`, `Low`, `Side`, `High`, `Up`, `Front`, `Hip`, `Chest`, `Head`, `Clap`, `Cross`,
+`Guard`, and `To(vec3(out, up, front))` in lengths of the arm. There are also `turn(degrees)` with steps of
+both feet, `kick(foot, meters)`, `lean`, `twist` and `tilt`. Write 8 or 16 counts, repeat them, and change the
+last two.
+
+### Music and small sounds
+
+`Music::new(Tune::Festival, 100.0, 20.0)` makes 20 s of simple music with 100 beats in a minute: also `Pop`,
+`Waltz` and `Calm`. It needs no license. `Music::from_wav(&bytes)?` takes yours. `play.music(t, &music, 1.0)`
+puts it under the voices, and softer while someone speaks. Begin a dance and its music at the same time with
+the same beats. `play.noises(1.0)` adds steps, things that are put down, claps and hits. All is in `film.wav()`.
 
 Hands are `Hand::Left`, `Right`, and `Both` for boxes, trays and bowls. Knees bend for what lies low.
 
@@ -178,7 +215,7 @@ b, and `Fixed(camera)`. They find a free line to the faces, stay on the side of 
 It does not know what matters else: cut yourself for a wave, a cup or a ball, before you call it. Your cuts
 hold for at least 3 s.
 
-How long it takes: sit 1.2 s, kneel 1.9 s, stand up 1.1 to 1.8 s, bow 2.0 s, wave 2.2 s, nod 0.9 s, take or
+How long it takes: sit 1.2 s, kneel 1.9 s, stand up 1.1 to 1.8 s, bow 2.0 s, wave 2.2 s, nod 0.9 s, lie down 3.6 s and up again 2.8 to 3.5 s, take or
 put 1.4 s, sip 2.5 s, a step 0.5 s. To sit down people walk to the seat and turn around first: a mark half a
 meter in front of it saves 3 s.
 
@@ -206,8 +243,6 @@ meter in front of it saves 3 s.
 
 ## Limits
 
-- Lying down, running, climbing and fighting need `.vrma` motions, and so does a real choreography: the
-  dances here are simple steps that repeat.
-- Hands hold things from the side, upright. A hug does not press clothes, and hands go into very large bags on
-  a back: the review says so.
+- Climbing, swimming, crawling, and rolling on the ground need `.vrma` motions. People lie on the back only.
+- Hands hold things from the side, upright. A hug does not press clothes.
 - Close faces are those of the model: it needs expressions and vowels. Without them, no mouth moves.

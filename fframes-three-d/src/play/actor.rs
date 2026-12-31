@@ -1,5 +1,6 @@
 //! The pose of an actor at each moment, from what it has to do.
 
+use super::dance::Arm;
 use super::gait::{Sizes, Spot, Way, ease, turned, yaw_of};
 use super::ground::Ground;
 use super::touch::{Danced, Join, Moves, Part, Torso, parts};
@@ -36,6 +37,10 @@ pub(super) enum Goal {
     Blade(Role),
     /// On the upper arm of someone
     Shoulder(Role),
+    /// As a dance has it
+    Pose(Arm),
+    /// A fist before the face of someone
+    Strike(Role),
 }
 
 /// What a hand or two hands hold.
@@ -105,6 +110,10 @@ pub(super) enum Posture {
     Sit(f32),
     /// The height of the cushion above the feet
     Kneel(f32),
+    /// On the ground with the legs to the front, at this height above the feet
+    Floor(f32),
+    /// On the back, with the hips over this spot
+    Lie(Spot),
 }
 
 /// The sizes that the pose needs besides those of the legs.
@@ -119,6 +128,8 @@ struct Build {
     arm: f32,
     /// The left shoulder from the hips
     shoulder: Vec3,
+    /// The bone of the head above the hips
+    head: f32,
     /// The breast in front of its bone
     breast: f32,
     /// How deep the back is behind it, with bags, for squares of 5 cm
@@ -144,6 +155,10 @@ pub(super) struct Actor {
     /// Small nods: when, how far in radians, and half of their length
     pub beats: Vec<(f32, f32, f32)>,
     pub dances: Vec<Danced>,
+    /// When it is hit: from where in its own axes, and how hard
+    pub jolts: Vec<(f32, f32, f32)>,
+    /// When it sleeps
+    pub sleeps: Vec<(f32, f32)>,
     /// When it holds someone in its arms
     pub hugs: Vec<(f32, f32)>,
     /// When it is very near to someone, as it should be
@@ -158,7 +173,7 @@ pub(super) trait World {
     fn node(&self, node: NodeId, time: f32) -> Vec3;
     fn torso(&self, role: Role, time: f32) -> Torso;
     /// How deep the back of someone is at a place of the torso.
-    fn back(&self, role: Role, x: f32, y: f32) -> f32;
+    fn back(&self, role: Role, x: f32, y: f32, reach: f32) -> f32;
 }
 
 /// The squares of the back
@@ -280,6 +295,7 @@ impl Actor {
             arm: get("leftUpperArm").distance(get("leftLowerArm"))
                 + get("leftLowerArm").distance(get("leftHand")),
             shoulder: get("leftUpperArm") - hips,
+            head: head.y - hips.y,
             breast,
             back,
             thumbs,
@@ -299,6 +315,8 @@ impl Actor {
             lips: Vec::new(),
             beats: Vec::new(),
             dances: Vec::new(),
+            jolts: Vec::new(),
+            sleeps: Vec::new(),
             hugs: Vec::new(),
             touches: Vec::new(),
             seed,
@@ -314,6 +332,10 @@ impl Actor {
             Posture::Sit(height) => {
                 vec3(0.0, height + 0.1 * self.build.scale, -0.9 * l.thigh) - joint
             }
+            Posture::Floor(high) => {
+                vec3(0.0, high + 0.1 * self.build.scale, -0.5 * l.leg()) - joint
+            }
+            Posture::Lie(_) => vec3(0.0, 0.1 * self.build.scale, 0.0) - joint,
             Posture::Kneel(cushion) => {
                 let knee = 0.06 * self.build.scale;
                 let high = 0.24 * l.leg();
@@ -370,6 +392,19 @@ impl Actor {
         self.build.scale
     }
 
+    /// From the hips to the middle of the head.
+    pub fn trunk(&self) -> f32 {
+        self.build.head + 0.08 * self.build.scale
+    }
+
+    pub fn leg(&self) -> f32 {
+        self.build.legs.leg()
+    }
+
+    pub fn arm(&self) -> f32 {
+        self.build.arm
+    }
+
     /// How far the breast is in front of the middle of the body.
     pub fn breast(&self) -> f32 {
         self.build.breast
@@ -404,12 +439,12 @@ impl Actor {
     }
 
     /// How deep the back is behind the bone of the breast, under a hand. Its wrist is at this place
-    /// from the bone, and its fingers point to the spine and up.
-    pub fn back(&self, x: f32, y: f32) -> f32 {
+    /// from the bone, and its fingers reach so far to the spine.
+    pub fn back(&self, x: f32, y: f32, reach: f32) -> f32 {
         let part = |v: f32, count: usize| {
             ((v / SQUARE + count as f32 / 2.0).max(0.0) as usize).min(count - 1)
         };
-        let tip = x - x.signum() * 0.17 * self.build.scale;
+        let tip = x - x.signum() * reach * self.build.scale;
         let (left, right) = (x.min(tip) - 0.02, x.max(tip) + 0.02);
         let rows = &self.build.back[part(y - 0.05, HIGH)..=part(y + 0.1, HIGH)];
         let near = rows
@@ -422,6 +457,30 @@ impl Actor {
     fn moves(&self, time: f32) -> Moves {
         let now = |d: &&Danced| (d.start..=d.end).contains(&time);
         (self.dances.iter().find(now)).map_or_else(Moves::default, |d| d.at(time))
+    }
+
+    /// How the body goes back from a hit: the lean, and the turn of the head.
+    fn jolt(&self, time: f32) -> (f32, f32) {
+        let one = |(start, side, hard): &(f32, f32, f32)| {
+            let x = (time - start) / 0.7;
+            if !(0.0..1.0).contains(&x) {
+                return (0.0, 0.0);
+            }
+            let far = if x < 0.15 {
+                ease(x / 0.15)
+            } else {
+                1.0 - ease((x - 0.15) / 0.85)
+            };
+            (-0.38 * hard * far, 0.5 * side * hard * far)
+        };
+        let all = self.jolts.iter().map(one);
+        all.fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
+    /// Whether it lies at a time, or is on the way.
+    pub fn lies(&self, time: f32) -> bool {
+        let (from, to, part) = self.posture(time);
+        matches!(to, Posture::Lie(_)) || (matches!(from, Posture::Lie(_)) && part < 1.0)
     }
 
     /// How much it has someone in its arms, `0..1`.
@@ -441,13 +500,29 @@ impl Actor {
     ) {
         let (l, scale) = (&self.build.legs, self.build.scale);
         let middle = self.way.middle(time);
-        let spot = middle.spot;
+        let (from, to, part) = self.posture(time);
+        let share = |is: fn(Posture) -> bool| {
+            let is = |p: Posture| f32::from(u8::from(is(p)));
+            is(from) + (is(to) - is(from)) * ease(part)
+        };
+        let lies = share(|p| matches!(p, Posture::Lie(_)));
+        let flat = share(|p| matches!(p, Posture::Lie(_) | Posture::Floor(_)));
+        let mut spot = middle.spot;
+        for posture in [from, to] {
+            if let Posture::Lie(there) = posture
+                && lies > 0.0
+            {
+                spot.at = spot.at.lerp(there.at, lies);
+                spot.yaw += turned(spot.yaw, there.yaw) * lies;
+            }
+        }
         let root = &mut scene[at.root];
         root.position = spot.at;
         root.rotation = spot.turn() * axes(&self.model);
 
         // The hips: over the feet, or on the way to a seat.
-        let (from, to, part) = self.posture(time);
+        let dance = self.moves(time);
+        let roll = dance.roll * dance.part;
         let sits = {
             let is = |p: Posture| f32::from(u8::from(p != Posture::Stand));
             is(from) + (is(to) - is(from)) * ease(part)
@@ -486,10 +561,35 @@ impl Actor {
                 (foot.pitch, foot.yaw) = (pitch, spot.yaw);
                 foot.tilt = Quat::IDENTITY;
             }
+            if flat > 0.0 {
+                // Heels on the ground, as far as the legs are long
+                let sign = if side == 0 { 1.0 } else { -1.0 };
+                let seat = |p: Posture| match p {
+                    Posture::Lie(_) => vec3(0.0, 0.0, 0.0),
+                    Posture::Floor(high) => vec3(0.0, high, self.seat(p).z),
+                    other => self.seat(other).with_y(0.0),
+                };
+                let seat = seat(from).lerp(seat(to), ease(part));
+                let bent = 0.99 - 0.06 * (1.0 - lies);
+                let there = seat
+                    + vec3(
+                        sign * l.ankle.x.abs() * 1.1,
+                        0.06 * scale,
+                        l.joint.z + l.leg() * bent,
+                    );
+                let there = spot.at + spot.turn() * there;
+                let lift = Vec3::Y * (flat * PI).sin() * 0.08 * scale;
+                foot.ankle = foot.ankle.lerp(there, flat) + lift;
+                foot.pitch += (-1.15 - foot.pitch) * flat;
+                foot.yaw = foot.yaw + turned(foot.yaw, spot.yaw + sign * 0.2) * flat;
+                foot.tilt = foot.tilt.slerp(Quat::IDENTITY, flat);
+            }
             foot
         });
+        let (runs, phase) = self.way.runs(time);
         let mut hips = self.seat(from).lerp(self.seat(to), ease(part));
-        let dance = self.moves(time);
+        // On the ball of a foot, and up between two of them
+        hips.y -= runs * (0.03 + 0.035 * (phase * TAU - 0.9).cos()) * scale;
         let hugs = self.hugs(time);
         hips.y -= dance.down * dance.part * scale;
         hips.y -= calm * (self.crouch(0, time, spot)).max(self.crouch(1, time, spot));
@@ -502,22 +602,34 @@ impl Actor {
             hips.x += sway;
             hips.y -= l.leg() * 0.012 * calm;
             let mut low = self.limit(hips, spot, &feet);
-            let steep = self.steep(time);
-            if steep > 0.0 {
-                // On a stair the longest leg changes at once. The body knows it before.
+            // On a stair and in a run the longest leg changes at once. The body knows it before.
+            let ahead = |dt: f32, is_run: bool| {
                 let near: Vec<f32> = (-6..=6)
                     .map(|i| {
-                        let time = time + i as f32 * 0.03;
+                        let time = time + i as f32 * dt;
                         let there = self.way.middle(time).spot;
-                        let feet = [0, 1].map(|side| self.way.foot(side, time));
+                        let mut feet = [0, 1].map(|side| self.way.foot(side, time));
+                        if is_run && feet[0].stands.max(feet[1].stands) > 0.0 {
+                            // A foot in the air does not hold the body.
+                            let down = usize::from(feet[1].stands > feet[0].stands);
+                            feet[1 - down] = feet[down];
+                        } else if is_run {
+                            return there.at.y + hips.y;
+                        }
                         there.at.y + self.limit(hips, there, &feet)
                     })
                     .collect();
                 let least = near
                     .windows(7)
                     .map(|w| w.iter().copied().fold(f32::MAX, f32::min));
-                let calm = least.sum::<f32>() / 7.0 - spot.at.y;
-                low += (calm - low) * steep;
+                least.sum::<f32>() / 7.0 - spot.at.y
+            };
+            let steep = self.steep(time);
+            if steep > 0.0 {
+                low += (ahead(0.03, false) - low) * steep;
+            }
+            if runs > 0.0 {
+                low += (ahead(0.015, true) - low) * runs;
             }
             hips.y += (low - hips.y) * calm;
         }
@@ -525,11 +637,24 @@ impl Actor {
         // The back, as rotations in the space of the actor
         let stride = self.way.stride(time) * calm;
         let brisk = (middle.speed / 1.1).min(1.4);
-        let deep = if kneels > 0.0 { 0.3 } else { 0.6 };
+        let deep = if lies > 0.0 {
+            0.15
+        } else if kneels > 0.0 {
+            0.3
+        } else {
+            0.6
+        };
+        let jolt = self.jolt(time);
         // Uphill the body leans to the front, and downhill a bit to the back.
         let climb = (middle.climb * 0.3).clamp(-0.06, 0.16) * calm;
-        let mut lean =
-            climb + hugs * 0.09 + 0.035 * brisk + moves * deep + drift(0.11, 5.0) * 0.012;
+        let mut lean = climb
+            + runs * 0.16
+            + jolt.0
+            + dance.lean * dance.part
+            + hugs * 0.09
+            + 0.035 * brisk
+            + moves * deep
+            + drift(0.11, 5.0) * 0.012;
         let (mut nod, mut shake, mut tilt) = (0.0, 0.0, drift(0.17, 9.0) * 0.025);
         for (start, end, gesture) in &self.gestures {
             let x = (time - start) / (end - start);
@@ -555,6 +680,7 @@ impl Actor {
                 nod += deep * (x * FRAC_PI_2).cos().powi(2);
             }
         }
+        shake += jolt.1;
         // Past the head of the other one
         shake -= hugs * 0.25;
         tilt += hugs * 0.16 + dance.tilt * dance.part;
@@ -570,14 +696,17 @@ impl Actor {
             reach_turn += turn;
             nod -= more * 0.5;
         }
-        let hips_turn = Quat::from_rotation_y(twist)
-            * Quat::from_rotation_z(-sway * 1.2)
+        // Someone who lies has all of this in the axes of the bed.
+        let bed = Quat::from_rotation_x(-FRAC_PI_2 * lies - 0.12 * (flat - lies));
+        let hips_turn = bed
+            * Quat::from_rotation_y(twist)
+            * Quat::from_rotation_z(-sway * 1.2 - roll * 0.35)
             * Quat::from_rotation_x(lean * 0.35);
         // Bending from the hips moves them back, so that the actor does not fall over.
         hips.z -= (lean - 0.035 * brisk).max(0.0) * 0.16 * scale * calm;
         let back = |part: f32| {
-            Quat::from_rotation_y(twist * (1.0 - 2.0 * part) + reach_turn * part)
-                * Quat::from_rotation_z(sway * 0.6 * part)
+            bed * Quat::from_rotation_y(twist * (1.0 - 2.0 * part) + reach_turn * part)
+                * Quat::from_rotation_z(sway * 0.6 * part - roll * part)
                 * Quat::from_rotation_x(lean * (0.35 + 0.65 * part) + breath * 0.008 * part)
         };
         let (spine, chest) = (back(0.5), back(1.0));
@@ -591,8 +720,11 @@ impl Actor {
         }
 
         // The head
-        let (yaw, pitch) = self.gaze(scene, at, spot, time, world);
-        let head = Quat::from_rotation_y(yaw * 0.8 + shake)
+        let (yaw, pitch) = self.gaze(scene, at, spot, bed, time, world);
+        // The pillow
+        let head = bed
+            * Quat::from_rotation_x(0.22 * lies)
+            * Quat::from_rotation_y(yaw * 0.8 + shake)
             * Quat::from_rotation_x(pitch * 0.65 + nod)
             * Quat::from_rotation_z(tilt);
         turn(scene, "neck", chest.slerp(head, 0.45));
@@ -604,6 +736,7 @@ impl Actor {
             let swing = -sign * stride * 0.42 * brisk.min(1.0) + drift(0.2, 3.0 + sign) * 0.02;
             let (up, front, elbow) = dance.arms[side];
             let hangs = 1.27 + 0.01 * breath - up * dance.part * 2.2;
+            let swing = swing * (1.0 + 0.7 * runs) + 0.1 * runs;
             let swing = swing + (front - swing) * dance.part;
             let upper =
                 chest * Quat::from_rotation_x(-swing - 0.03) * Quat::from_rotation_z(-sign * hangs);
@@ -612,6 +745,7 @@ impl Actor {
                 speaks * (0.3 + 0.35 * drift(0.6, 31.0 + 5.0 * sign)) * (1.0 - brisk.min(1.0));
             let bend = 0.22 + 0.25 * swing.max(0.0) + 0.1 * brisk + talk.max(0.0) * calm;
             let bend = bend + (elbow - bend) * dance.part;
+            let bend = bend + (1.5 + 0.25 * swing - bend) * runs;
             let lower = upper * Quat::from_rotation_y(-sign * bend);
             turn(scene, &format!("{name}UpperArm"), upper);
             turn(scene, &format!("{name}LowerArm"), lower);
@@ -639,7 +773,8 @@ impl Actor {
             };
             let sign = if side == 0 { 1.0 } else { -1.0 };
             // Knees point where the feet do, a little to the outside.
-            let to = Quat::from_rotation_y(foot.yaw) * vec3(sign * 0.12, 0.0, 3.0);
+            let to =
+                Quat::from_rotation_y(foot.yaw) * vec3(sign * 0.12, 3.0 * flat, 3.0 * (1.0 - flat));
             let hip = foot.ankle.lerp(spot.at + spot.turn() * hips, 0.5);
             let above = ["Upper", "Lower"].map(|p| self.model.bone(at, &format!("{name}{p}Leg")));
             if let [Some(upper), Some(lower)] = above {
@@ -663,7 +798,7 @@ impl Actor {
                 at,
                 side,
                 time,
-                sits * calm_hands(part, from, to),
+                sits * calm_hands(part, from, to) * (1.0 - lies),
                 chest,
                 spot,
                 world,
@@ -783,11 +918,20 @@ impl Actor {
         // The thumb goes around from the other side.
         let closed = ((bend - 0.3) / 0.25).clamp(0.0, 1.0);
         let rest = self.build.thumbs[side];
-        let ways = [
-            vec3(0.45, -0.62, 0.64),
-            vec3(0.4, -0.9, 0.15),
-            vec3(0.8, -0.6, -0.05),
-        ];
+        let ways = if bend > 0.95 {
+            // Over the fingers of a fist
+            [
+                vec3(0.62, -0.5, 0.6),
+                vec3(0.55, -0.75, -0.35),
+                vec3(0.2, -0.5, -0.85),
+            ]
+        } else {
+            [
+                vec3(0.45, -0.62, 0.64),
+                vec3(0.4, -0.9, 0.15),
+                vec3(0.8, -0.6, -0.05),
+            ]
+        };
         for (i, part) in ["Metacarpal", "Proximal", "Distal"].into_iter().enumerate() {
             let to = (ways[i] * vec3(sign, 1.0, 1.0)).normalize();
             let arc = Quat::from_rotation_arc(rest[i.min(1)], to);
@@ -865,6 +1009,25 @@ impl Actor {
                 let hand = Quat::from_rotation_z(sign * 0.5) * hand;
                 (head + world * to, hand, 1.0)
             }
+            Goal::Pose(arm) => {
+                let (to, way, back, bend) = arm.pose(self.build.shoulder.x / self.build.arm);
+                let out = vec3(sign, 1.0, 1.0);
+                let (way, back) = (way.normalize() * out, back * out);
+                let back = (back - way * back.dot(way)).normalize_or(Vec3::Y);
+                let hand = chest * axes(way * sign, back);
+                let to = chest * (to * out * self.build.arm);
+                (shoulder + world * to, hand, bend)
+            }
+            Goal::Strike(role) => {
+                let Some(others) = others else { return resting };
+                let to = others.eyes_of(role, time) - Vec3::Y * 0.05 * scale;
+                let way = (to - shoulder).normalize_or(spot.front());
+                let front = Quat::from_rotation_y(-sign * FRAC_PI_2);
+                let hand = Quat::from_rotation_arc(Vec3::Z, world.inverse() * way) * front;
+                // It stops a hand before the skin.
+                let far = ((to - shoulder).length() - 0.2 * scale).min(self.build.arm * 0.985);
+                (shoulder + way * far, hand, 1.25)
+            }
             Goal::Open => {
                 let to = vec3(sign * 0.2, -0.1, 0.36) * scale;
                 let hand = Quat::from_rotation_y(sign * 0.25) * holds;
@@ -881,18 +1044,34 @@ impl Actor {
                     _ if side == 1 => (0.11, 0.08),
                     _ => (0.12, -0.13),
                 };
-                // Next to a bag, not over it
-                let deep = |x: f32| {
-                    let to = vec3(-sign * x, y, 0.0) * they.scale;
-                    (to, others.map_or(0.1, |w| w.back(role, to.x, to.y)))
+                // Next to a bag, not over it: with the fingers to the spine, or up along the side
+                let ways = [(0.35, 0.17), (1.35, 0.05)];
+                let places = [0.0, 0.05, 0.1]
+                    .into_iter()
+                    .flat_map(|dx| [0.0, -0.07, 0.07, -0.14, 0.14].map(|dy| (dx, dy)));
+                let all = ways
+                    .iter()
+                    .flat_map(|way| places.clone().map(move |p| (*way, p)));
+                let look = |((up, reach), (dx, dy)): ((f32, f32), (f32, f32))| {
+                    let to = vec3(-sign * (x + dx), y + dy, 0.0) * they.scale;
+                    let back = others.map_or(0.1, |w| w.back(role, to.x, to.y, reach));
+                    (to, back, up)
                 };
-                let own = [x, x + 0.05, x + 0.1].map(deep);
-                let flat = own.iter().find(|(_, back)| *back < 0.17 * they.scale);
-                let (to, back) = *flat.unwrap_or(&own[0]);
+                let mut best = look(((0.35, 0.17), (0.0, 0.0)));
+                for one in all {
+                    if best.1 < 0.16 * they.scale {
+                        break;
+                    }
+                    let next = look(one);
+                    if next.1 < best.1 - 0.01 {
+                        best = next;
+                    }
+                }
+                let (to, back, up) = best;
                 let to = to - Vec3::Z * (back + 0.03 * scale);
-                // The palm is on the back, and the fingers point to the spine and up.
+                // The palm is on the back.
                 let hand = axes(Vec3::NEG_X, Vec3::Z);
-                let hand = Quat::from_rotation_z(-sign * 0.35) * hand;
+                let hand = Quat::from_rotation_z(-sign * up) * hand;
                 (they.at + they.turn * to, hand, 0.2)
             }
             Goal::Shoulder(role) => {
@@ -1057,7 +1236,12 @@ impl Actor {
             let back = vec3(sign * 0.08, 0.0, 0.0) * self.build.scale;
             (palm - spot.turn() * (hand * back), hand)
         };
-        let rest = (hangs.0.lerp(on_lap.0, lap), hangs.1.slerp(on_lap.1, lap));
+        // Around the thigh, not through it
+        let out = spot.turn() * Vec3::X * sign * lap * (1.0 - lap) * 1.0 * self.build.scale;
+        let rest = (
+            hangs.0.lerp(on_lap.0, lap) + out,
+            hangs.1.slerp(on_lap.1, lap),
+        );
         let [a, b] = [before, now].map(|r| {
             let what = (r.goal, r.grip);
             self.aim(scene, at, side, what, time, rest, chest, spot, others)
@@ -1106,6 +1290,7 @@ impl Actor {
         scene: &Scene,
         at: &ModelInstance,
         spot: Spot,
+        bed: Quat,
         time: f32,
         world: Option<&dyn World>,
     ) -> (f32, f32) {
@@ -1119,7 +1304,7 @@ impl Actor {
             let id = self.model.bone(at, "head");
             let from =
                 id.map_or(spot.at, |id| scene.world_position(id)) + Vec3::Y * self.build.eyes.y;
-            let way = spot.turn().inverse() * (target - from);
+            let way = (spot.turn() * bed).inverse() * (target - from);
             let flat = way.with_y(0.0).length().max(1e-3);
             let yaw = yaw_of(way).clamp(-1.35, 1.35);
             (yaw, (-way.y / flat).atan().clamp(-0.7, 0.9))
@@ -1150,6 +1335,12 @@ impl Actor {
             if i > 1 {
                 let (_, name, weight) = &self.moods[i - 2];
                 face = face.with(name, weight * (1.0 - part));
+            }
+        }
+        for (start, end) in &self.sleeps {
+            let part = ease((time - start) / 0.9) * ease((end - time) / 0.6);
+            if part > 0.0 {
+                face = face.with("blink", part.max(blink(time, self.seed)));
             }
         }
         for (start, _, lips) in &self.lips {

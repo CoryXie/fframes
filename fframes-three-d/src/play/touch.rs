@@ -1,6 +1,7 @@
 //! What two people do together with their hands and bodies, and dances.
 
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 use super::actor::{Goal, Grip, Reach};
 use super::gait::{Spot, ease, yaw_of};
@@ -14,6 +15,10 @@ pub enum Dance {
     Groove,
     /// The same steps with arms that go up on the beat.
     Cheer,
+    /// The slow dance of Japanese summer festivals, about 100 beats in a minute.
+    Bon,
+    /// Poses on each beat, as pop groups dance.
+    Idol,
 }
 
 /// The breast of someone, for the hands of others.
@@ -39,26 +44,36 @@ pub(super) enum Join {
 }
 
 /// What the body does in a dance at a time.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct Moves {
     /// How much of it there is, `0..1`
     pub part: f32,
     pub down: f32,
     pub twist: f32,
     pub tilt: f32,
+    pub lean: f32,
+    /// To the left side
+    pub roll: f32,
     /// For each arm: 0 hangs and 1 is up, how far it is in front, and the bend of the elbow
     pub arms: [(f32, f32, f32); 2],
 }
 
 /// A dance of an actor.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Danced {
     pub start: f32,
     pub end: f32,
     /// The length of a beat
     pub beat: f32,
-    /// `None` for a waltz
-    pub dance: Option<Dance>,
+    pub steps: Steps,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Steps {
+    Dance(Dance),
+    Waltz,
+    /// What the body does at the end of each count
+    Counts(Arc<[(f32, Moves)]>),
 }
 
 impl Danced {
@@ -71,14 +86,38 @@ impl Danced {
         // The knees give on each beat.
         let bounce = (0.5 + 0.5 * (beat * TAU).cos()).powi(2);
         let side = (beat * PI * 0.5).sin();
-        let Some(dance) = self.dance else {
-            let first = (0.5 + 0.5 * (beat * TAU / 3.0).cos()).powi(2);
-            return Moves {
-                part,
-                down: 0.028 * first,
-                tilt: 0.05 * (beat * TAU / 6.0).sin(),
-                ..Moves::default()
-            };
+        let dance = match &self.steps {
+            Steps::Dance(dance) => *dance,
+            Steps::Waltz => {
+                let first = (0.5 + 0.5 * (beat * TAU / 3.0).cos()).powi(2);
+                return Moves {
+                    part,
+                    down: 0.028 * first,
+                    tilt: 0.05 * (beat * TAU / 6.0).sin(),
+                    ..Moves::default()
+                };
+            }
+            Steps::Counts(counts) => {
+                let i = counts.partition_point(|c| c.0 <= time);
+                let rest = (self.start, Moves::default());
+                let before = i.checked_sub(1).map_or(rest, |i| counts[i]);
+                let next = counts
+                    .get(i)
+                    .copied()
+                    .unwrap_or((self.end, Moves::default()));
+                let quick = (next.0 - before.0).clamp(0.01, 0.4);
+                let x = ease((time - next.0 + quick) / quick);
+                let mix = |f: fn(&Moves) -> f32| f(&before.1) + (f(&next.1) - f(&before.1)) * x;
+                return Moves {
+                    part: ease((time - self.start) / 0.2) * ease((self.end - time) / 0.3),
+                    down: mix(|m| m.down),
+                    twist: mix(|m| m.twist),
+                    tilt: mix(|m| m.tilt),
+                    lean: mix(|m| m.lean),
+                    roll: mix(|m| m.roll),
+                    arms: [(0.0, 0.05, 0.25); 2],
+                };
+            }
         };
         let arm = |sign: f32| {
             let swing = (beat * PI).sin() * sign;
@@ -93,6 +132,7 @@ impl Danced {
                     let up = both + (single - both) * turns;
                     (up, 0.25, 0.9 - 0.6 * up)
                 }
+                Dance::Bon | Dance::Idol => (0.0, 0.05, 0.25),
             }
         };
         Moves {
@@ -101,6 +141,7 @@ impl Danced {
             twist: 0.16 * side,
             tilt: 0.09 * side,
             arms: [arm(1.0), arm(-1.0)],
+            ..Moves::default()
         }
     }
 }
@@ -171,18 +212,18 @@ impl Play {
         self.add_reach(role, side, time, long, goal, true, grip);
     }
 
-    fn release(&mut self, role: Role, side: usize, time: f32) -> f32 {
+    pub(super) fn release(&mut self, role: Role, side: usize, time: f32) -> f32 {
         self.add_reach(role, side, time, 0.6, Goal::Rest, false, Grip::default())
     }
 
     /// Where someone stands at the end of all that is planned.
-    fn mark(&self, role: Role) -> Spot {
+    pub(super) fn mark(&self, role: Role) -> Spot {
         self.actors[role.0].way.end().1
     }
 
     /// Brings two people together, `apart` meters from middle to middle, and lets them look at each
     /// other. `a` goes to `b`. Returns when both stand, and the direction from `b` to `a`.
-    fn meet(&mut self, a: Role, b: Role, time: f32, apart: f32) -> (f32, Vec3) {
+    pub(super) fn meet(&mut self, a: Role, b: Role, time: f32, apart: f32) -> (f32, Vec3) {
         let time = self.stand(a, time).max(self.stand(b, time));
         let (from, to) = (self.mark(a), self.mark(b));
         let way = (from.at - to.at).with_y(0.0);
@@ -304,8 +345,14 @@ impl Play {
     }
 
     /// Dances on the spot for some seconds, with `bpm` beats in a minute: 90 is slow and 125 is a party.
-    /// It needs half a meter of room on each side. For a choreography use [`Play::perform`].
+    /// It needs half a meter of room on each side. For your own dances there is
+    /// [`Play::choreography`].
     pub fn dance(&mut self, role: Role, time: f32, seconds: f32, dance: Dance, bpm: f32) -> f32 {
+        if let Some(counts) = dance.counts() {
+            let long = counts.len() as f32 * 60.0 / bpm.clamp(40.0, 220.0);
+            let times = (seconds / long).round().max(1.0) as usize;
+            return self.choreography(role, time, bpm, &counts.repeat(times));
+        }
         let time = self.stand(role, time);
         let beat = 60.0 / bpm.clamp(50.0, 180.0);
         let place = self.mark(role);
@@ -324,7 +371,7 @@ impl Play {
             start: time,
             end: now,
             beat,
-            dance: Some(dance),
+            steps: Steps::Dance(dance),
         });
         now
     }
@@ -371,7 +418,7 @@ impl Play {
                 start,
                 end,
                 beat,
-                dance: None,
+                steps: Steps::Waltz,
             });
         }
         for (one, other) in [(a, b), (b, a)] {
@@ -384,7 +431,7 @@ impl Play {
     }
 
     /// When the hands have done all that is planned for them.
-    fn hands_free(&self, role: Role, hand: Hand) -> f32 {
+    pub(super) fn hands_free(&self, role: Role, hand: Hand) -> f32 {
         let hands = &self.actors[role.0].hands;
         let ends = hand.sides().filter_map(|s| hands[s].last());
         ends.map(|r: &Reach| r.end).fold(0.0, f32::max)

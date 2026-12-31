@@ -1226,3 +1226,222 @@ fn knees_bend_for_what_lies_low() {
         "{found:?}"
     );
 }
+
+#[test]
+fn people_run_with_both_feet_in_the_air() {
+    for old in [false, true] {
+        let mut play = Play::new(set().0);
+        let a = play.cast("A", person(old), vec3(-3.5, 0.0, 2.0), vec3(3.0, 0.0, 2.0));
+        let end = play.run(a.unwrap(), 0.2, &[vec3(3.5, 0.0, 2.0)]);
+        assert!((2.4..4.2).contains(&end), "{end}");
+        let film = play.ready(end + 0.5);
+        let hips = bone(&film, "A", "hips", 0.0, end + 0.5);
+        assert!((hips.last().unwrap().x - 3.5).abs() < 0.03);
+        let top = fastest(&film, "A", "hips");
+        assert!((2.6..4.2).contains(&top), "{top} m/s");
+        for p in &hips {
+            assert!((0.6..0.95).contains(&p.y), "{p}");
+        }
+        let feet = ["leftToes", "rightToes"].map(|n| bone(&film, "A", n, 0.0, end + 0.5));
+        let mut flies = 0;
+        for i in 1..feet[0].len() {
+            let speeds =
+                [0, 1].map(|s: usize| (feet[s][i] - feet[s][i - 1]).with_y(0.0).length() * 60.0);
+            flies += usize::from(speeds.iter().all(|v| *v > 0.5));
+            for f in &feet {
+                assert!(f[i].y > -0.01, "a foot is in the ground: {}", f[i]);
+            }
+            // What is down stays.
+            for (s, v) in speeds.iter().enumerate() {
+                assert!(
+                    feet[s][i].y > 0.024 || *v < 0.9,
+                    "it slides at {}: {v}",
+                    feet[s][i]
+                );
+            }
+        }
+        assert!(flies > 15, "{flies}");
+    }
+}
+
+#[test]
+fn people_lie_down_and_get_up() {
+    for (high, old) in [(0.0, false), (0.45, false), (0.45, true)] {
+        let mut set = set().0;
+        if high > 0.0 {
+            let bed = Node::mesh(Geometry::cuboid(1.0, high, 2.0), Material::default());
+            set.add(bed.at(2.2, high / 2.0, 0.0).named("bed"));
+        }
+        let mut play = Play::new(set);
+        let a = play.cast("A", person(old), vec3(0.9, 0.0, 1.5), vec3(2.0, 0.0, 1.5));
+        let (a, pillow) = (a.unwrap(), vec3(2.2, high, -0.8));
+        let lies = play.lie(a, 0.0, vec3(2.2, high, 0.0), pillow);
+        play.sleep(a, lies, lies + 1.5);
+        let up = play.stand(a, lies + 2.0);
+        let film = play.ready(up + 0.5);
+        let at = |name: &str, t: f32| bone(&film, "A", name, t, t + 0.02)[0];
+        let t = lies + 1.0;
+        let (head, hips, foot) = (at("head", t), at("hips", t), at("leftFoot", t));
+        assert!((head - pillow).with_y(0.0).length() < 0.15, "{head}");
+        assert!((0.02..0.25).contains(&(head.y - high)), "{head}");
+        assert!((0.05..0.2).contains(&(hips.y - high)), "{hips}");
+        assert!(foot.z - hips.z > 0.6 && foot.y - high < 0.2, "{foot}");
+        assert!(at("hips", up).y > 0.8);
+        for name in ["hips", "head", "leftHand", "rightFoot"] {
+            assert!(fastest(&film, "A", name) < 5.2, "{name} jumps");
+        }
+        let is_bad = |k: &&FlawKind| matches!(k, FlawKind::Inside { .. } | FlawKind::Floats { .. });
+        assert_eq!(kinds(&film).iter().find(is_bad), None);
+    }
+}
+
+#[test]
+fn a_dance_is_written_count_by_count() {
+    let (mut play, a, b) = pair(set().0, 2.4);
+    let phrase = [
+        Count::new(1.0)
+            .step(Foot::Right, -0.3, 0.0)
+            .arms(Arm::Side)
+            .down(0.08),
+        Count::new(1.0)
+            .step(Foot::Left, -0.3, 0.0)
+            .left(Arm::Up)
+            .right(Arm::Hip),
+        Count::new(2.0).kick(Foot::Left, 0.5).arms(Arm::Clap),
+        Count::new(1.0)
+            .step(Foot::Left, 0.0, 0.0)
+            .step(Foot::Right, 0.0, 0.0),
+        Count::new(1.0)
+            .turn(80.0)
+            .step(Foot::Left, 0.0, 0.0)
+            .step(Foot::Right, 0.0, 0.0),
+        Count::new(2.0).arms(Arm::To(vec3(0.0, 0.0, 0.9))),
+    ];
+    let end = play.choreography(a, 1.0, 120.0, &phrase);
+    let mirrored = phrase.map(|c| c.mirrored());
+    play.choreography(b, 1.0, 120.0, &mirrored);
+    assert!((end - 5.0).abs() < 1e-3, "{end}");
+    let film = play.ready(end + 1.0);
+    let at = |who: &str, name: &str, beat: f32| {
+        let t = 1.0 + beat * 0.5;
+        bone(&film, who, name, t, t + 0.02)[0]
+    };
+    // A looks to +X, so its left is at -Z.
+    let mark = vec3(-1.2, 0.0, 1.0);
+    let hand = at("A", "leftHand", 1.0) - at("A", "leftUpperArm", 1.0);
+    assert!(hand.z < -0.4 && hand.y.abs() < 0.1, "{hand}");
+    let up = at("A", "leftHand", 2.0) - at("A", "leftUpperArm", 2.0);
+    assert!(up.y > 0.4, "{up}");
+    assert!(
+        (at("A", "hips", 2.0).z - 1.3).abs() < 0.05,
+        "{}",
+        at("A", "hips", 2.0)
+    );
+    let kick = at("A", "leftFoot", 2.99);
+    assert!(kick.y > 0.42 && kick.x > mark.x + 0.4, "{kick}");
+    assert!(at("A", "leftHand", 4.0).distance(at("A", "rightHand", 4.0)) < 0.14);
+    assert!((at("A", "hips", 5.0) - mark).with_y(0.0).length() < 0.05);
+    // After the turn the arms point to -Z, and those of the mirrored one, who looks to -X, too.
+    for who in ["A", "B"] {
+        let front = at(who, "leftHand", 8.0) - at(who, "leftUpperArm", 8.0);
+        assert!(front.z < -0.35, "{who} {front}");
+    }
+    for name in ["hips", "leftHand", "rightFoot"] {
+        assert!(fastest(&film, "A", name) < 7.0, "{name}");
+    }
+}
+
+#[test]
+fn a_fight_touches_nobody() {
+    let (mut play, a, b) = pair(set().0, 2.4);
+    play.guard(a, 0.0, b);
+    let t = play.guard(b, 0.0, a);
+    let hit = play.strike(a, b, t, Blow::Punch, Reply::Hit);
+    let block = play.strike(b, a, hit, Blow::Punch, Reply::Block);
+    let dodge = play.strike(a, b, block, Blow::Punch, Reply::Dodge);
+    let kick = play.strike(a, b, dodge, Blow::Kick, Reply::Hit);
+    let down = play.knock_down(b, kick);
+    let up = play.stand(b, down + 0.5);
+    let film = play.ready(up + 0.3);
+    let near = |from: f32, to: f32, who: &str, what: &str, other: &str, goal: &str| {
+        let [p, q] = [(who, what), (other, goal)].map(|(n, j)| bone(&film, n, j, from, to));
+        p.iter()
+            .zip(&q)
+            .map(|(p, q)| p.distance(*q))
+            .fold(9.0, f32::min)
+    };
+    // The head bone is 10 cm under the eyes and behind them, and a hand is 15 cm long.
+    for (from, to, who, other) in [(t, hit, "A", "B"), (hit, block, "B", "A")] {
+        let near = near(from, to, who, "rightHand", other, "head");
+        assert!((0.12..0.42).contains(&near), "{who}: {near}");
+    }
+    let near = near(dodge, kick, "A", "rightFoot", "B", "chest");
+    assert!((0.1..0.45).contains(&near), "{near}");
+    let head = bone(&film, "B", "head", 0.0, up);
+    let at = |t: f32| head[(t * 60.0) as usize];
+    let low = (block * 60.0) as usize..(dodge * 60.0) as usize;
+    let low = head[low].iter().fold(9.0f32, |a, p| a.min(p.y));
+    assert!(low < at(t).y - 0.12, "{low}");
+    assert!(at(down).y < 0.3 && head.last().unwrap().y > 1.2);
+}
+
+/// The loudness of a part of a WAV file with 48000 samples of 16 bits.
+fn loudness(wav: &[u8], from: f32, to: f32) -> f32 {
+    let all = wav[44..].as_chunks::<2>().0;
+    let part = &all[(from * 48_000.0) as usize..(to * 48_000.0) as usize];
+    let sum: f32 = part
+        .iter()
+        .map(|b| (f32::from(i16::from_le_bytes(*b)) / 32768.0).powi(2))
+        .sum();
+    (sum / part.len() as f32).sqrt()
+}
+
+#[test]
+fn music_is_on_the_beat_and_gives_way_to_voices() {
+    for tune in [Tune::Festival, Tune::Pop, Tune::Waltz, Tune::Calm] {
+        let music = Music::new(tune, 120.0, 12.0);
+        let (samples, rate) = music.samples();
+        assert_eq!((samples.len(), rate), (576_000, 48_000));
+        assert!(samples.iter().all(|v| v.abs() <= 0.9001));
+        assert_eq!(samples, Music::new(tune, 120.0, 12.0).samples().0);
+        if matches!(tune, Tune::Festival | Tune::Pop) {
+            // The drum is louder than the moment before it.
+            let sum = |t: f32| -> f32 {
+                let i = (t * 48_000.0) as usize;
+                samples[i..i + 1400].iter().map(|v| v * v).sum()
+            };
+            let on = (4..20).filter(|i| sum(*i as f32 * 0.5) > 1.5 * sum(*i as f32 * 0.5 - 0.04));
+            assert!(on.count() > 12, "{tune:?}");
+        }
+    }
+    let quiet = Line::new("あ", &vec![1e-4; 48_000], 24_000);
+    let build = |level: f32, line: bool| {
+        let mut play = Play::new(set().0);
+        play.music(1.0, &Music::new(Tune::Calm, 80.0, 9.0), level);
+        if line {
+            play.narrate(4.0, &quiet);
+        }
+        play.ready(10.0).wav()
+    };
+    let (plain, talk) = (build(1.0, false), build(1.0, true));
+    assert_eq!(loudness(&plain, 0.0, 0.95), 0.0);
+    assert!(loudness(&plain, 4.3, 5.8) > 0.02);
+    assert!(loudness(&talk, 4.3, 5.8) < 0.5 * loudness(&plain, 4.3, 5.8));
+    assert!((loudness(&talk, 7.5, 8.5) - loudness(&plain, 7.5, 8.5)).abs() < 1e-3);
+    // Steps are heard, and only when they are asked for.
+    let steps = |level: f32| {
+        let mut play = Play::new(set().0);
+        let a = play.cast(
+            "A",
+            person(false),
+            vec3(-2.0, 0.0, 2.0),
+            vec3(3.0, 0.0, 2.0),
+        );
+        play.walk(a.unwrap(), 1.0, &[vec3(1.0, 0.0, 2.0)]);
+        play.noises(level);
+        play.ready(6.0).wav()
+    };
+    assert_eq!(loudness(&steps(0.0), 0.0, 5.9), 0.0);
+    let loud = steps(1.0);
+    assert!(loudness(&loud, 0.0, 0.9) < 1e-6 && loudness(&loud, 1.0, 4.0) > 0.002);
+}

@@ -162,7 +162,7 @@ fn melody(samples: &[f32], rate: u32) -> (Vec<(f32, f32)>, Vec<f32>) {
     (beats, pauses)
 }
 
-fn read_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32), SoundError> {
+pub(super) fn read_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32), SoundError> {
     if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
         return Err(SoundError::NoWav);
     }
@@ -445,8 +445,8 @@ impl Film {
         text
     }
 
-    /// All voices of the film as a WAV file of one channel with 16 bits. Write it into a folder that
-    /// fframes reads the sounds from, and put music and more beside it.
+    /// All voices of the film with its [`Play::music`] and [`Play::noises`], as a WAV file of one channel
+    /// with 16 bits. Write it into a folder that fframes reads the sounds from.
     pub fn wav(&self) -> Vec<u8> {
         const RATE: u32 = 48_000;
         let mut mix = vec![0f32; (self.seconds * RATE as f32).ceil() as usize];
@@ -463,6 +463,7 @@ impl Film {
                 *out += a + (b - a) * at.fract() as f32;
             }
         }
+        self.mix(&mut mix);
         let top = mix.iter().fold(0f32, |t, v| t.max(v.abs())).max(1.0);
         let size = mix.len() as u32 * 2;
         let mut wav = Vec::with_capacity(44 + size as usize);

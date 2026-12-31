@@ -77,6 +77,9 @@ struct Step {
     to: Sole,
     /// How far it is raised on its way, in meters.
     lift: f32,
+    is_run: bool,
+    /// Where the ankle is in the middle of a kick
+    apex: Option<Vec3>,
 }
 
 /// Where the body goes with a step.
@@ -118,6 +121,8 @@ pub(super) struct Way {
     keys: Vec<(f32, Spot)>,
     /// Where the feet are after all steps.
     last: [Sole; 2],
+    /// When it runs, and the time of a step
+    runs: Vec<(f32, f32, f32)>,
     ground: Arc<Ground>,
 }
 
@@ -133,6 +138,7 @@ impl Way {
             steps: Vec::new(),
             keys: vec![(0.0, Spot { at, ..start })],
             last,
+            runs: Vec::new(),
             ground,
         }
     }
@@ -173,19 +179,146 @@ impl Way {
                 from,
                 to,
                 lift: 0.0,
+                is_run: false,
+                apex: None,
             };
             step.lift = self.lift(&step);
             self.steps.push(step);
             self.last[side] = to;
             now += spot.seconds;
-            let [a, b] = self.last.map(|s| s.spot);
-            let before = self.end().1.yaw;
-            let yaw = before + turned(before, a.yaw + 0.5 * turned(a.yaw, b.yaw));
-            let at = (a.at + b.at) * 0.5;
-            self.keys.push((now, Spot { at, yaw }));
+            self.push_middle(now);
             side = 1 - side;
         }
         now
+    }
+
+    /// One step of one foot, for dances. The body goes to the middle between the feet.
+    pub fn one(&mut self, time: f32, side: usize, spot: Spot, seconds: f32) -> f32 {
+        let now = self.wait(time);
+        let to = self.ground.sole(spot, side, &self.sizes);
+        self.put(now, side, to, seconds, None)
+    }
+
+    /// Kicks with a foot, whose ankle gets to `apex`, and puts it back.
+    pub fn kick(&mut self, time: f32, side: usize, apex: Vec3, seconds: f32) -> f32 {
+        let now = self.wait(time);
+        self.put(now, side, self.last[side], seconds, Some(apex))
+    }
+
+    fn put(&mut self, now: f32, side: usize, to: Sole, long: f32, apex: Option<Vec3>) -> f32 {
+        let mut step = Step {
+            side,
+            start: now,
+            end: now + long,
+            from: self.last[side],
+            to,
+            lift: 0.0,
+            is_run: false,
+            apex,
+        };
+        step.lift = self.lift(&step);
+        self.steps.push(step);
+        self.last[side] = to;
+        self.push_middle(now + long);
+        now + long
+    }
+
+    fn push_middle(&mut self, time: f32) {
+        let [a, b] = self.last.map(|s| s.spot);
+        let before = self.end().1.yaw;
+        let yaw = before + turned(before, a.yaw + 0.5 * turned(a.yaw, b.yaw));
+        let at = (a.at + b.at) * 0.5;
+        self.keys.push((time, Spot { at, yaw }));
+    }
+
+    /// Runs over `points` with round corners. There are moments in which no foot is on the ground.
+    /// `speed` is 1 for about 3 m/s. On stairs it walks fast instead.
+    pub fn run(&mut self, time: f32, points: &[Vec3], speed: f32) -> f32 {
+        let start = self.end().1;
+        let line = rounded(start.at, points);
+        let lengths: Vec<f32> = line.windows(2).map(|w| w[0].distance(w[1])).collect();
+        let length: f32 = lengths.iter().sum();
+        let at = |s: f32| along(&line, &lengths, s);
+        let speed = speed.clamp(0.6, 1.8);
+        let stride = self.sizes.leg() * 1.2 * speed.sqrt();
+        let ground = Profile::new(&self.ground, start.at.y, length, |s| at(s).0);
+        if length < stride * 2.0 || !ground.risers.is_empty() {
+            return self.walk(time, points, 1.7);
+        }
+        let ahead = at(0.4).1;
+        let time = if turned(start.yaw, ahead).abs() > 0.8 {
+            self.turn(time, ahead)
+        } else {
+            time
+        };
+        let now = self.wait(time);
+        let count = (length / stride).round().max(2.0);
+        let beat = 0.33 / speed.sqrt();
+        let (air, before) = (1.36 * beat, 0.36 * beat);
+        let mut side = usize::from(turned(self.end().1.yaw, ahead) < 0.0);
+        let mut lands = now;
+        for i in 1..=count as usize {
+            let i = i as f32;
+            // It starts with a slower step.
+            lands += if i < 2.0 { beat * 1.5 } else { beat };
+            let s = length * i / count;
+            let (mut place, yaw) = at(s);
+            place.y = ground.height(s);
+            let to = self.ground.sole(Spot { at: place, yaw }, side, &self.sizes);
+            let mut step = Step {
+                side,
+                start: (lands - air - before).max(now),
+                end: lands,
+                from: self.last[side],
+                to,
+                lift: 0.0,
+                is_run: true,
+                apex: None,
+            };
+            step.lift = self.lift(&step) + 0.2 * self.sizes.leg();
+            self.steps.push(step);
+            self.last[side] = to;
+            // A foot lands in front of the body, not far.
+            let front = 0.27 * self.sizes.leg() * speed.sqrt();
+            let own = (s - if i < count { front } else { 0.5 * front }).max(0.0);
+            let (mut body, _) = at(own);
+            body.y = ground.height(own);
+            let before = self.end().1.yaw;
+            let yaw = before + turned(before, yaw);
+            self.keys.push((lands, Spot { at: body, yaw }));
+            side = 1 - side;
+        }
+        self.runs.push((now, lands, beat));
+        // The other foot comes along.
+        let (mut place, yaw) = at(length);
+        place.y = ground.height(length);
+        let to = self.ground.sole(Spot { at: place, yaw }, side, &self.sizes);
+        let end = lands + 0.3;
+        // It has left the ground before the last foot lands.
+        let mut step = Step {
+            side,
+            start: lands - 0.3 * beat - before,
+            end,
+            from: self.last[side],
+            to,
+            lift: 0.0,
+            is_run: false,
+            apex: None,
+        };
+        step.lift = self.lift(&step) + 0.1 * self.sizes.leg();
+        self.steps.push(step);
+        self.last[side] = to;
+        self.push_middle(end);
+        end
+    }
+
+    /// How much it runs at a time, `0..1`, and where in its step it is: 0 when a foot lands.
+    pub fn runs(&self, time: f32) -> (f32, f32) {
+        let now = self.runs.iter().find(|r| (r.0..r.1 + 0.3).contains(&time));
+        now.map_or((0.0, 0.0), |(start, end, beat)| {
+            let part = ease((time - start) / 0.35) * ease((end + 0.3 - time) / 0.45);
+            (part, ((time - end) / beat).rem_euclid(1.0))
+        })
     }
 
     /// Turns on the spot.
@@ -251,17 +384,7 @@ impl Way {
         if length < 0.02 {
             return self.wait(time);
         }
-        let at = |mut s: f32| {
-            for (w, l) in line.windows(2).zip(&lengths) {
-                if s <= *l {
-                    let way = w[1] - w[0];
-                    return (w[0] + way * (s / l.max(1e-6)), yaw_of(way));
-                }
-                s -= l;
-            }
-            let [a, b] = [line[line.len() - 2], line[line.len() - 1]];
-            (b, yaw_of(b - a))
-        };
+        let at = |s: f32| along(&line, &lengths, s);
         let time = {
             // Away from something, it turns first. Otherwise it turns while it walks.
             let ahead = at((length * 0.5).min(0.3)).1;
@@ -395,6 +518,9 @@ impl Way {
 
     /// How far the foot is rolled when it leaves and when it lands.
     fn pitches(&self, s: &Step) -> (f32, f32) {
+        if s.is_run {
+            return (0.95, -0.12);
+        }
         let (far, rise) = (self.reach(s), s.to.spot.at.y - s.from.spot.at.y);
         // Down a stair the toes come first, and up a stair the whole foot.
         let lands = if s.to.up == Vec3::Y && rise < -0.08 {
@@ -409,6 +535,23 @@ impl Way {
 
     /// A foot on its way, `x` from 0 to 1.
     fn flies(&self, s: &Step, x: f32) -> Foot {
+        if let Some(apex) = s.apex {
+            let from = self.rolled(s.side, s.from, 0.1);
+            // Fast to the front, and calm back
+            let far = if x < 0.4 {
+                ease(x / 0.4)
+            } else {
+                1.0 - ease((x - 0.4) / 0.6)
+            };
+            let bent = Vec3::Y * 0.18 * self.sizes.leg() * (far * PI).sin();
+            return Foot {
+                ankle: from.lerp(apex, far) + bent,
+                yaw: s.from.spot.yaw,
+                tilt: Quat::IDENTITY,
+                pitch: 0.1 - 0.55 * far,
+                stands: 0.0,
+            };
+        }
         let (up, down) = self.pitches(s);
         let from = self.rolled(s.side, s.from, up);
         let to = self.rolled(s.side, s.to, down);
@@ -422,7 +565,13 @@ impl Way {
         } else {
             (ease(x / late), 1.0 - ease((1.0 - x) * fast))
         };
-        let height = from.y + rise * high + (x * PI).sin().powi(2) * s.lift;
+        // A runner pulls the heel up behind, early.
+        let raised = if s.is_run {
+            (x.powf(0.75) * PI).sin().powi(2)
+        } else {
+            (x * PI).sin().powi(2)
+        };
+        let height = from.y + rise * high + raised * s.lift;
         let tilt = |sole: Sole| Quat::from_rotation_arc(Vec3::Y, sole.up);
         Foot {
             ankle: from.lerp(to, way).with_y(height),
@@ -529,6 +678,19 @@ impl Way {
         let way = self.foot(0, time).ankle - self.foot(1, time).ankle;
         (way.dot(front) / self.sizes.step()).clamp(-1.3, 1.3)
     }
+}
+
+/// A place on a line at a distance from its start, and the angle there.
+fn along(line: &[Vec3], lengths: &[f32], mut s: f32) -> (Vec3, f32) {
+    for (w, l) in line.windows(2).zip(lengths) {
+        if s <= *l {
+            let way = w[1] - w[0];
+            return (w[0] + way * (s / l.max(1e-6)), yaw_of(way));
+        }
+        s -= l;
+    }
+    let [a, b] = [line[line.len() - 2], line[line.len() - 1]];
+    (b, yaw_of(b - a))
 }
 
 /// The ground along a way.

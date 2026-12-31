@@ -2,8 +2,10 @@
 //! cameras show them by the names of the shots.
 
 mod actor;
+mod dance;
 mod gait;
 mod ground;
+mod music;
 mod review;
 mod shot;
 mod talk;
@@ -17,8 +19,10 @@ use glam::{Mat4, Quat, Vec3};
 
 use crate::{Aabb, Body, Camera, Falling, Model, ModelInstance, Motion, NodeId, Scene, Swing};
 use actor::{Actor, Goal, Grip, Posture, Reach, World};
+pub use dance::{Arm, Blow, Count, Foot, Reply};
 use gait::{Spot, ease, turned, yaw_of};
 use ground::Ground;
+pub use music::{Music, Tune};
 pub use review::{Flaw, FlawKind};
 pub use shot::Shot;
 use talk::Said;
@@ -151,6 +155,11 @@ pub struct Play {
     cuts: Vec<(f32, Shot)>,
     lines: Vec<Said>,
     bodies: Vec<Body>,
+    songs: Vec<music::Played>,
+    /// How loud steps and hits are
+    noises: f32,
+    /// Hits that are heard: when and how hard
+    bangs: Vec<(f32, f32)>,
     /// The last cut that `direct` made
     directed: Option<f32>,
     front: Vec3,
@@ -168,6 +177,9 @@ impl Play {
             cuts: Vec::new(),
             lines: Vec::new(),
             bodies: Vec::new(),
+            songs: Vec::new(),
+            noises: 0.0,
+            bangs: Vec::new(),
             directed: None,
             front: Vec3::Z,
             aspect: 16.0 / 9.0,
@@ -228,6 +240,18 @@ impl Play {
         self.actor(role).way.walk(time, places, speed)
     }
 
+    /// Runs over these places, about 3 m/s, and stops at the last one. On stairs and for less than 2 m it
+    /// walks fast.
+    pub fn run(&mut self, role: Role, time: f32, places: &[Vec3]) -> f32 {
+        self.run_at(role, time, places, 1.0)
+    }
+
+    /// [`Play::run`] with a speed: 0.7 for a jog, and 1.6 for a sprint.
+    pub fn run_at(&mut self, role: Role, time: f32, places: &[Vec3], speed: f32) -> f32 {
+        let time = self.stand(role, time);
+        self.actor(role).way.run(time, places, speed)
+    }
+
     /// Turns on the spot until it looks toward a place.
     pub fn turn(&mut self, role: Role, time: f32, toward: Vec3) -> f32 {
         let time = self.stand(role, time);
@@ -250,6 +274,59 @@ impl Play {
     /// the middle of its upper side.
     pub fn kneel(&mut self, role: Role, time: f32, place: Vec3, toward: Vec3) -> f32 {
         self.settle(role, time, place, toward, Posture::Kneel(0.0), 1.9)
+    }
+
+    /// Goes to a place on the ground and sits down there with the legs to the front.
+    pub fn sit_on_ground(&mut self, role: Role, time: f32, place: Vec3, toward: Vec3) -> f32 {
+        self.settle(role, time, place, toward, Posture::Floor(0.0), 1.7)
+    }
+
+    /// Goes to a bed or a futon and lies down on the back. `place` is the middle of its upper side, and
+    /// `pillow` where the head goes. At a bed it sits down on the nearer side first.
+    pub fn lie(&mut self, role: Role, time: f32, place: Vec3, pillow: Vec3) -> f32 {
+        let along = (place - pillow).with_y(0.0).normalize_or(Vec3::Z);
+        // The head is on the pillow, however tall someone is.
+        let place = (pillow + along * self.actors[role.0].trunk()).with_y(place.y);
+        let there = Spot {
+            at: place,
+            yaw: yaw_of(along),
+        };
+        let time = self.stand(role, time);
+        let from = self.actors[role.0].way.end().1.at;
+        let low = self
+            .ground
+            .between(from, f32::MIN, from.y + 0.2)
+            .unwrap_or(from.y);
+        let sits = if place.y - low < 0.22 {
+            self.sit_on_ground(role, time, place, place + along)
+        } else {
+            // The side of the bed from which it comes
+            let side = Vec3::Y.cross(along);
+            let side = side * (from - place).dot(side).signum();
+            let is_bed = |far: f32| {
+                let at = place + side * far;
+                self.ground
+                    .between(at, place.y - 0.12, place.y + 0.12)
+                    .is_some()
+            };
+            let mut edge = 0.0;
+            while edge < 1.5 && is_bed(edge + 0.02) {
+                edge += 0.02;
+            }
+            let seat = place + side * (edge - 0.1).max(0.0);
+            self.sit(role, time, seat, seat + side)
+        };
+        let end = sits + 1.9;
+        self.actor(role)
+            .postures
+            .push((sits, end, Posture::Lie(there)));
+        end
+    }
+
+    /// Closes the eyes until a time.
+    pub fn sleep(&mut self, role: Role, time: f32, until: f32) -> f32 {
+        self.actor(role).sleeps.push((time, until.max(time)));
+        until
     }
 
     fn settle(
@@ -277,6 +354,7 @@ impl Play {
         let high = place.y - actor.way.end().1.at.y;
         let posture = match posture {
             Posture::Kneel(_) => Posture::Kneel(high),
+            Posture::Floor(_) => Posture::Floor(high),
             other => other,
         };
         actor.postures.push((time, time + long, posture));
@@ -291,7 +369,14 @@ impl Play {
         if actor.last_posture() == Posture::Stand {
             return time;
         }
-        let long = if matches!(actor.last_posture(), Posture::Kneel(_)) {
+        let mut time = time;
+        if let (Posture::Lie(_), [.., before, _]) = (actor.last_posture(), &actor.postures[..]) {
+            // Up to where it sat before it lay down
+            let before = before.2;
+            actor.postures.push((time, time + 1.7, before));
+            time += 1.7;
+        }
+        let long = if matches!(actor.last_posture(), Posture::Kneel(_) | Posture::Floor(_)) {
             1.8
         } else {
             1.1
@@ -522,8 +607,8 @@ impl World for Film {
             .unwrap_or_else(|| self.play.set.world_position(node))
     }
 
-    fn back(&self, role: Role, x: f32, y: f32) -> f32 {
-        self.play.actors[role.0].back(x, y)
+    fn back(&self, role: Role, x: f32, y: f32, reach: f32) -> f32 {
+        self.play.actors[role.0].back(x, y, reach)
     }
 
     fn torso(&self, role: Role, time: f32) -> Torso {

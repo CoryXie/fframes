@@ -1445,3 +1445,145 @@ fn music_is_on_the_beat_and_gives_way_to_voices() {
     let loud = steps(1.0);
     assert!(loudness(&loud, 0.0, 0.9) < 1e-6 && loudness(&loud, 1.0, 4.0) > 0.002);
 }
+
+#[test]
+fn a_run_goes_over_steps_without_a_stop() {
+    let mut play = Play::new(stair());
+    let a = play.cast(
+        "A",
+        person(false),
+        vec3(-3.5, 0.0, 0.0),
+        vec3(7.5, 0.0, 0.0),
+    );
+    let end = play.run(a.unwrap(), 0.2, &[vec3(9.0, 0.0, 0.0)]);
+    let film = play.ready(end + 0.5);
+    let hips = bone(&film, "A", "hips", 0.0, end + 0.5);
+    assert!((hips.last().unwrap().x - 9.0).abs() < 0.03);
+    // The speed over the ground, over half a second each
+    let speeds: Vec<(f32, f32)> = (hips.windows(31))
+        .map(|w| (w[15].x, (w[30].x - w[0].x) * 2.0))
+        .collect();
+    let on = |from: f32, to: f32| {
+        let on = speeds.iter().filter(|(x, _)| (from..to).contains(x));
+        on.fold((f32::MAX, 0.0f32), |a, (_, v)| (a.0.min(*v), a.1.max(*v)))
+    };
+    assert!(
+        on(-3.0, -0.3).1 > 2.2,
+        "no run before: {:?}",
+        on(-3.0, -0.3)
+    );
+    assert!(on(4.0, 8.0).1 > 2.2, "no run behind: {:?}", on(4.0, 8.0));
+    assert!(on(-2.5, 7.5).0 > 0.6, "a stop: {:?}", on(-2.5, 7.5));
+    let ground = |x: f32| match x {
+        x if x < 1.4 => (0.17 * ((x / 0.28).floor() + 1.0)).max(0.0),
+        x if x < 3.0 => 0.85,
+        x => (0.85 - (x - 3.0) * 15f32.to_radians().tan()).max(0.0),
+    };
+    for p in &hips {
+        let high = p.y - ground(p.x);
+        assert!((0.55..1.1).contains(&high), "{high} over the ground at {p}");
+    }
+    for w in hips.windows(2) {
+        assert!(w[0].distance(w[1]) * 60.0 < 4.4, "it jumps at {}", w[0]);
+    }
+}
+
+#[test]
+fn a_film_can_begin_in_the_middle() {
+    let make = |skip: f32| {
+        let (mut play, a, b) = scene_with_two();
+        let line = Line::new("お茶をどうぞ。", &voice(1.5, &[(0.0, 1.5)]), 24_000);
+        play.walk(a, 0.0, &[vec3(-0.6, 0.0, 1.4)]);
+        play.say(b, 3.0, &line);
+        play.cut(0.0, Shot::Two(a, b));
+        play.cut(4.0, Shot::Close(b));
+        play.begin(skip);
+        play.ready(6.0)
+    };
+    let (whole, part) = (make(0.0), make(2.0));
+    assert!((part.seconds() - 4.0).abs() < 1e-4, "{}", part.seconds());
+    for t in [0.0, 1.3, 3.9] {
+        for name in ["hips", "head", "leftHand"] {
+            let [p, q] =
+                [(&part, t), (&whole, t + 2.0)].map(|(f, t)| bone(f, "Aoi", name, t, t + 0.02)[0]);
+            assert!(p.distance(q) < 1e-3, "{name} at {t}: {p} {q}");
+        }
+        let (p, q) = (part.at(t).1.position, whole.at(t + 2.0).1.position);
+        assert!(p.distance(q) < 1e-3, "the camera at {t}: {p} {q}");
+    }
+    assert!(part.subtitle(0.9).is_none());
+    assert_eq!(part.subtitle(1.2).unwrap().text, "お茶をどうぞ。");
+    assert!(part.vtt().contains("00:00:01.000 -->"), "{}", part.vtt());
+    let starts: Vec<f32> = part.shots().map(|s| s.0).collect();
+    assert_eq!(starts, [0.0, 2.0]);
+    let wav = part.wav();
+    assert!((loudness(&wav, 0.0, 0.95), loudness(&wav, 1.1, 2.0)).0 < 1e-4);
+    assert!(loudness(&wav, 1.1, 2.0) > 0.01);
+    assert!(((wav.len() - 44) as f32 / 96_000.0 - 4.0).abs() < 0.1);
+    for flaw in part.review() {
+        assert!(flaw.start >= 0.0 && flaw.end <= 4.01, "{flaw}");
+    }
+}
+
+#[test]
+fn a_hit_throws_someone_down_at_once() {
+    let (mut play, a, b) = pair(set().0, 2.4);
+    play.guard(a, 0.0, b);
+    let t = play.guard(b, 0.0, a);
+    let down = play.strike(a, b, t, Blow::Punch, Reply::Fall);
+    let up = play.stand(b, down + 0.5);
+    let film = play.ready(up + 0.3);
+    let hand = bone(&film, "A", "rightHand", t, down);
+    let far = |p: &Vec3| p.x;
+    let hit = (0..hand.len()).max_by(|i, j| far(&hand[*i]).total_cmp(&far(&hand[*j])));
+    let hit = t + hit.unwrap() as f32 / 60.0;
+    let head = bone(&film, "B", "head", 0.0, up + 0.2);
+    let at = |t: f32| head[(t * 60.0) as usize].y;
+    assert!(
+        at(hit + 0.5) < at(t) - 0.12,
+        "it waits: {} {}",
+        at(t),
+        at(hit + 0.5)
+    );
+    assert!(at(down) < 0.3 && at(up) > 1.2);
+    assert!(fastest(&film, "B", "hips") < 6.0);
+}
+
+#[test]
+fn over_a_shoulder_the_other_face_is_free() {
+    let (mut play, a, b) = pair(set().0, 1.3);
+    play.look(a, 0.0, Look::Role(b));
+    play.look(b, 0.0, Look::Role(a));
+    play.cut(0.0, Shot::Over(a, b));
+    play.cut(2.0, Shot::Over(b, a));
+    let film = play.ready(4.0);
+    for (t, near, far) in [(1.0, "A", "B"), (3.0, "B", "A")] {
+        let camera = film.at(t).1;
+        let [n, f] =
+            [near, far].map(|who| bone(&film, who, "head", t, t + 0.02)[0] + Vec3::Y * 0.09);
+        let on = |p: Vec3| camera.project(p, 1600.0, 900.0).unwrap();
+        let size = |p: Vec3| on(p + Vec3::Y * 0.11).distance(on(p - Vec3::Y * 0.11)) / 2.0;
+        assert!(on(n).distance(on(f)) > size(n), "{near} hides {far}");
+        // A frame at the side, not a wall
+        let part = std::f32::consts::PI * size(n).powi(2) / (1600.0 * 900.0);
+        assert!((0.02..0.4).contains(&part), "{part}");
+        assert!((60.0..1540.0).contains(&on(f).x) && (40.0..860.0).contains(&on(f).y));
+    }
+}
+
+#[test]
+fn who_lies_has_straight_legs_and_free_hands() {
+    let mut play = Play::new(set().0);
+    let a = play.cast("A", person(false), vec3(0.9, 0.0, 2.2), vec3(2.0, 0.0, 2.2));
+    let lies = play.lie(a.unwrap(), 0.0, vec3(2.2, 0.0, 2.0), vec3(2.2, 0.0, 1.2));
+    let film = play.ready(lies + 2.0);
+    let at = |name: &str| bone(&film, "A", name, lies + 1.5, lies + 1.52)[0];
+    for side in ["left", "right"] {
+        let [hip, knee, foot, hand] =
+            ["UpperLeg", "LowerLeg", "Foot", "Hand"].map(|n| at(&format!("{side}{n}")));
+        let bend = (knee - hip).angle_between(foot - knee).to_degrees();
+        assert!(bend < 14.0, "{side} knee: {bend}");
+        let out = (hand - at("hips")).x.abs();
+        assert!(out > 0.18, "{side} hand: {out}");
+    }
+}

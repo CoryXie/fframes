@@ -1,5 +1,6 @@
 //! Cameras by the names of the shots.
 
+use super::touch::{Part, parts};
 use super::{Film, Role};
 use crate::{Camera, ModelInstance, Object, Scene, Vec3, vec3};
 use rayon::prelude::*;
@@ -74,6 +75,8 @@ impl Wall {
 pub(super) struct Crowd {
     time: f32,
     people: Vec<Vec<Wall>>,
+    /// What everybody has besides the head: arms, clothes, bags
+    own: Vec<Vec<[Vec3; 3]>>,
 }
 
 /// What can be before a face.
@@ -145,10 +148,10 @@ impl Film {
     /// The meshes of all actors as they are at a time.
     pub(super) fn crowd(&self, time: f32) -> Crowd {
         let (scene, places) = self.staged(time);
-        Self::crowd_of(&scene, &places, time)
+        self.crowd_of(&scene, &places, time)
     }
 
-    pub(super) fn crowd_of(scene: &Scene, places: &[ModelInstance], time: f32) -> Crowd {
+    pub(super) fn crowd_of(&self, scene: &Scene, places: &[ModelInstance], time: f32) -> Crowd {
         let people = (places.iter())
             .map(|at| {
                 let ids = scene.descendants(at.root).into_iter();
@@ -167,7 +170,26 @@ impl Film {
                     .collect()
             })
             .collect();
-        Crowd { time, people }
+        let own = (self.play.actors.iter().zip(places).enumerate())
+            .map(|(i, (actor, at))| {
+                let eyes = self.head(Role(i), time);
+                let far = 0.17 * actor.scale();
+                let mut all = Vec::new();
+                for (id, parts) in parts(&actor.model, scene, at) {
+                    let Some(g) = scene.pose(id) else { continue };
+                    for t in g.indices.as_chunks::<3>().0 {
+                        let p = t.map(|i| g.positions[i as usize]);
+                        // Collars and shoulders are always near.
+                        let is_own = parts[t[0] as usize] != Part::Head;
+                        if is_own && p[0].distance(eyes) > far && p[0].y > eyes.y - 0.5 {
+                            all.push(p);
+                        }
+                    }
+                }
+                all
+            })
+            .collect();
+        Crowd { time, people, own }
     }
 
     /// Finds the cameras of all shots.
@@ -241,29 +263,38 @@ impl Film {
                 );
                 (camera, moves.then_some((*role, eyes)))
             }
-            Shot::Over(near, far) => {
-                let (a, b) = (self.head(*near, middle), self.head(*far, middle));
+            Shot::Over(near, far_role) => {
+                let (a, b) = (self.head(*near, middle), self.head(*far_role, middle));
                 let scale = actor(*near).scale();
                 let way = (b - a).with_y(0.0).normalize_or(Vec3::Z);
                 let side = way.cross(Vec3::Y).normalize_or(Vec3::X);
                 let side = if side.dot(front) < 0.0 { -side } else { side };
-                let (_, down) = actor(*far).face();
+                let (_, down) = actor(*far_role).face();
                 let target = b.lerp(a, 0.12) - Vec3::Y * down * 0.7;
-                // Further out when there is much hair or a load on the back
+                let aspect = self.play.aspect;
                 let mut best: Option<(f32, Camera)> = None;
-                for (back, out, up) in [
-                    (0.62, 0.36, 0.1),
-                    (0.62, 0.5, 0.1),
-                    (0.8, 0.5, 0.25),
-                    (0.4, 0.6, 0.1),
-                    (0.2, 0.7, 0.05),
-                    (0.0, 0.75, 0.0),
-                ] {
-                    let from = a + (side * out - way * back + Vec3::Y * up) * scale;
-                    let hidden = self.hidden(walls, from, &[(*far, times.as_slice())]);
-                    if best.as_ref().is_none_or(|b| hidden < b.0 - 0.05) {
-                        let camera = Camera::perspective(32.0).position(from).look_at(target);
-                        best = Some((hidden, camera));
+                for back in [0.5f32, 0.9, 1.3, 0.2] {
+                    for out in [0.32f32, 0.45, 0.6, 0.8, 1.0] {
+                        let up = Vec3::Y * (0.06 + 0.08 * back);
+                        let from = a + (side * out - way * back + up) * scale;
+                        // The far one from the breast up
+                        let far = from.distance(b);
+                        let fov = 2.0 * (0.46 * actor(*far_role).scale() / far).atan();
+                        let fov = fov.to_degrees().clamp(17.0, 34.0);
+                        let camera = Camera::perspective(fov).position(from).look_at(target);
+                        // How much of the picture the near head takes
+                        let right = camera.right() * 0.17 * scale;
+                        let edges = [a - right, a + right].map(|p| camera.project(p, aspect, 1.0));
+                        let cover = if let [Some(l), Some(r)] = edges {
+                            (r.x.clamp(0.0, aspect) - l.x.clamp(0.0, aspect)).abs() / aspect
+                        } else {
+                            0.0
+                        };
+                        let hidden = self.hidden(walls, from, &[(*far_role, times.as_slice())]);
+                        let worse = hidden * 100.0 + (cover - 0.17).abs() * 30.0 + back + out;
+                        if best.as_ref().is_none_or(|b| worse < b.0) {
+                            best = Some((worse, camera));
+                        }
                     }
                 }
                 (
@@ -399,7 +430,9 @@ impl Film {
                         let mut meshes = others.flat_map(|(_, meshes)| meshes);
                         meshes.any(|m| m.hides(from, to))
                     });
-                    if by_people || things.walls.iter().any(|w| w.hides(from, to)) {
+                    let by_own = crowd
+                        .is_some_and(|c| c.own[role.0].iter().any(|t| crosses(t, from, to - from)));
+                    if by_own || by_people || things.walls.iter().any(|w| w.hides(from, to)) {
                         no += 1.0;
                     }
                 }
@@ -414,6 +447,11 @@ impl Film {
 
     /// The camera at a time. Close cameras follow someone who moves, softly.
     pub fn camera_at(&self, time: f32) -> Camera {
+        self.view(time + self.play.skip)
+    }
+
+    /// The same with the times of the play.
+    pub(super) fn view(&self, time: f32) -> Camera {
         let shot = &self.shots[self.shot_index(time)];
         let mut camera = shot.camera;
         if let Some((role, was)) = shot.follows {
@@ -430,7 +468,9 @@ impl Film {
 
     /// The shots with their start and end in seconds.
     pub fn shots(&self) -> impl Iterator<Item = (f32, f32, &Shot)> {
-        self.shots.iter().map(|s| (s.start, s.end, &s.shot))
+        let skip = self.play.skip;
+        let seen = self.shots.iter().filter(move |s| s.end > skip);
+        seen.map(move |s| ((s.start - skip).max(0.0), s.end - skip, &s.shot))
     }
 }
 

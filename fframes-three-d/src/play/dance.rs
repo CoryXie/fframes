@@ -265,7 +265,7 @@ impl Dance {
 pub enum Blow {
     /// The right fist to the face. It stops before it.
     Punch,
-    /// The right foot to the chest.
+    /// The right foot to the belly.
     Kick,
 }
 
@@ -274,6 +274,8 @@ pub enum Blow {
 pub enum Reply {
     /// Flies back a step.
     Hit,
+    /// Is hit and falls on the back at once, see [`Play::knock_down`].
+    Fall,
     /// With both arms before the face.
     Block,
     /// Down and to the side.
@@ -391,7 +393,7 @@ impl Play {
             Blow::Punch => arm + 0.3 * self.actors[a.0].scale(),
             Blow::Kick => leg + 0.22 * self.actors[b.0].scale(),
         };
-        let (time, way) = self.meet(a, b, time, apart);
+        let (time, way) = self.meet(a, b, time, apart, 1.6);
         let time = time
             .max(self.hands_free(a, Hand::Both))
             .max(self.hands_free(b, Hand::Both));
@@ -408,7 +410,7 @@ impl Play {
             }
             Blow::Kick => {
                 let theirs = self.mark(b).at;
-                let high = Vec3::Y * 1.18 * self.actors[b.0].leg();
+                let high = Vec3::Y * 1.3 * self.actors[b.0].leg().min(leg);
                 let front = self.actors[b.0].breast() + 0.09;
                 let apex = theirs + high + way * front;
                 let ends = self.actor(a).way.kick(time + 0.1, 1, apex, 1.0);
@@ -426,9 +428,17 @@ impl Play {
                 done = done.max(self.actor(b).way.shift(hits + 0.02, back, place.yaw, 0.26));
                 self.bangs.push((hits, 1.0));
             }
+            Reply::Fall => {
+                self.actor(b).jolts.push((hits - 0.02, 1.0, 0.8));
+                self.bangs.push((hits, 1.0));
+                done = done.max(self.falls(b, hits + 0.06));
+            }
             Reply::Block => {
+                // Against a foot both hands go down before the belly.
+                let low = Arm::To(vec3(-0.16, -0.42, 0.62));
+                let arms = if blow == Blow::Kick { low } else { Arm::Cross };
                 for side in 0..2 {
-                    let up = Goal::Pose(Arm::Cross);
+                    let up = Goal::Pose(arms);
                     self.add_reach(b, side, hits - 0.24, 0.2, up, true, none);
                     done = done.max(self.add_reach(b, side, hits + 0.3, 0.3, guard, true, none));
                 }
@@ -462,9 +472,28 @@ impl Play {
     /// Falls on its back, for the end of a fight or a slip. [`Play::stand`] gets it up again.
     pub fn knock_down(&mut self, role: Role, time: f32) -> f32 {
         let time = self.stand(role, time);
+        self.falls(role, time)
+    }
+
+    fn falls(&mut self, role: Role, time: f32) -> f32 {
         let time = time.max(self.actors[role.0].way.end().0);
         for side in 0..2 {
-            self.release(role, side, time);
+            // The arms fly out, and stay beside the body.
+            let hands = &mut self.actor(role).hands[side];
+            hands.retain(|r| r.start < time);
+            if let Some(last) = hands.last_mut() {
+                last.end = last.end.min(time);
+            }
+            self.add_reach(
+                role,
+                side,
+                time,
+                0.3,
+                Goal::Pose(Arm::Low),
+                true,
+                Grip::default(),
+            );
+            self.release(role, side, time + 0.7);
         }
         let place = self.mark(role);
         let actor = self.actor(role);
@@ -479,7 +508,8 @@ impl Play {
         actor
             .postures
             .push((time + 0.62, time + 1.15, Posture::Lie(there)));
-        self.bangs.push((time + 0.55, 0.9));
+        self.bangs.push((time + 0.52, 1.0));
+        self.bangs.push((time + 1.02, 0.7));
         time + 1.15
     }
 }

@@ -160,6 +160,8 @@ pub struct Play {
     noises: f32,
     /// Hits that are heard: when and how hard
     bangs: Vec<(f32, f32)>,
+    /// Where the film begins
+    skip: f32,
     /// The last cut that `direct` made
     directed: Option<f32>,
     front: Vec3,
@@ -180,6 +182,7 @@ impl Play {
             songs: Vec::new(),
             noises: 0.0,
             bangs: Vec::new(),
+            skip: 0.0,
             directed: None,
             front: Vec3::Z,
             aspect: 16.0 / 9.0,
@@ -533,6 +536,13 @@ impl Play {
         self.bodies.push(body);
     }
 
+    /// Lets the film begin at this time of the play. All before is not seen and not heard, so that someone
+    /// is asleep, sits or walks already in the first picture. The times of the calls stay as they are.
+    /// The times of the [`Film`] count from here.
+    pub fn begin(&mut self, time: f32) {
+        self.skip = time.max(0.0);
+    }
+
     /// Shows this shot from now on. The first one begins at 0.
     pub fn cut(&mut self, time: f32, shot: Shot) {
         let i = self.cuts.partition_point(|(t, _)| *t <= time);
@@ -629,7 +639,7 @@ impl World for Film {
         if self.shots.is_empty() {
             return self.play.front * 3.0 + Vec3::Y * 1.3;
         }
-        self.camera_at(time).position
+        self.view(time).position
     }
 }
 
@@ -719,14 +729,14 @@ impl Film {
         at + gap * (1.0 - ease((time - since) / 0.35))
     }
 
-    /// What falls, for its [`Falling::hits`] and [`Falling::landings`].
+    /// What falls, for its [`Falling::hits`] and [`Falling::landings`]. Their times are those of the play.
     pub fn falling(&self) -> &Falling {
         &self.falling
     }
 
-    /// The length in seconds.
+    /// The length in seconds, without what is before [`Play::begin`].
     pub fn seconds(&self) -> f32 {
-        self.seconds
+        (self.seconds - self.play.skip).max(0.0)
     }
 
     /// The set with all actors at a time, and the camera.
@@ -736,6 +746,7 @@ impl Film {
 
     /// The mouth of an actor at a time, closed when it does not speak.
     pub fn mouth(&self, role: Role, time: f32) -> crate::Mouth {
+        let time = time + self.play.skip;
         let mut lips = self.play.actors[role.0].lips.iter().rev();
         lips.find(|(start, _, lips)| (0.0..=lips.length() + 0.3).contains(&(time - start)))
             .map_or_else(crate::Mouth::default, |(start, _, lips)| {
@@ -745,7 +756,7 @@ impl Film {
 
     /// The set with all actors at a time.
     pub fn scene(&self, time: f32) -> Scene {
-        self.staged(time).0
+        self.staged(time + self.play.skip).0
     }
 
     fn staged(&self, time: f32) -> (Scene, Vec<ModelInstance>) {

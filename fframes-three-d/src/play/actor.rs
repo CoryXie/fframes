@@ -335,7 +335,8 @@ impl Actor {
             Posture::Floor(high) => {
                 vec3(0.0, high + 0.1 * self.build.scale, -0.5 * l.leg()) - joint
             }
-            Posture::Lie(_) => vec3(0.0, 0.1 * self.build.scale, 0.0) - joint,
+            // The hip joints turn with the bones above them.
+            Posture::Lie(_) => vec3(0.0, 0.085 * self.build.scale - joint.z, joint.y),
             Posture::Kneel(cushion) => {
                 let knee = 0.06 * self.build.scale;
                 let high = 0.24 * l.leg();
@@ -570,12 +571,12 @@ impl Actor {
                     other => self.seat(other).with_y(0.0),
                 };
                 let seat = seat(from).lerp(seat(to), ease(part));
-                let bent = 0.99 - 0.06 * (1.0 - lies);
+                let bent = 0.997 - 0.067 * (1.0 - lies);
                 let there = seat
                     + vec3(
                         sign * l.ankle.x.abs() * 1.1,
                         0.06 * scale,
-                        l.joint.z + l.leg() * bent,
+                        l.joint.z * (1.0 - lies) + l.leg() * bent,
                     );
                 let there = spot.at + spot.turn() * there;
                 let lift = Vec3::Y * (flat * PI).sin() * 0.08 * scale;
@@ -735,7 +736,7 @@ impl Actor {
             let sign = if side == 0 { 1.0 } else { -1.0 };
             let swing = -sign * stride * 0.42 * brisk.min(1.0) + drift(0.2, 3.0 + sign) * 0.02;
             let (up, front, elbow) = dance.arms[side];
-            let hangs = 1.27 + 0.01 * breath - up * dance.part * 2.2;
+            let hangs = 1.27 - 0.2 * lies + 0.01 * breath - up * dance.part * 2.2;
             let swing = swing * (1.0 + 0.7 * runs) + 0.1 * runs;
             let swing = swing + (front - swing) * dance.part;
             let upper =
@@ -1228,7 +1229,12 @@ impl Actor {
             let way = b - a;
             let up = (Vec3::Y - way.normalize_or_zero() * way.normalize_or_zero().y)
                 .normalize_or(Vec3::Y);
-            let palm = a + way * 0.68 + up * 0.075 * self.build.scale;
+            // On stretched legs the clothes lie higher.
+            let (from, to, part) = self.posture(time);
+            let is = |p: Posture| f32::from(u8::from(matches!(p, Posture::Floor(_))));
+            let floor = is(from) + (is(to) - is(from)) * ease(part);
+            let high = 0.075 + 0.045 * floor;
+            let palm = a + way * 0.68 + up * high * self.build.scale;
             let palm = palm - spot.turn() * vec3(sign * 0.02 * self.build.scale, 0.0, 0.0);
             let flat = Quat::from_rotation_y(-sign * (FRAC_PI_2 + 0.35));
             let down = -(way.normalize_or_zero().y).asin();
@@ -1331,7 +1337,9 @@ impl Actor {
         if i > 0 {
             let (start, name, weight) = &self.moods[i - 1];
             let part = ease((time - start) / 0.4);
-            face = face.with(name, weight * part);
+            // A mouth that laughs or is astonished cannot speak as well.
+            let calm = 1.0 - 0.5 * self.speaks(time);
+            face = face.with(name, weight * part * calm);
             if i > 1 {
                 let (_, name, weight) = &self.moods[i - 2];
                 face = face.with(name, weight * (1.0 - part));

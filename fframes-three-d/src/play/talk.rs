@@ -388,6 +388,17 @@ impl Film {
     /// All subtitles in the order of time. Long lines come in parts of up to two rows, cut where
     /// sentences and phrases end.
     pub fn subtitles(&self) -> Vec<Subtitle> {
+        let skip = self.play.skip;
+        let mut all = self.spoken();
+        all.retain(|s| s.end > skip);
+        for s in &mut all {
+            (s.start, s.end) = ((s.start - skip).max(0.0), s.end - skip);
+        }
+        all
+    }
+
+    /// The same with the times of the play.
+    pub(super) fn spoken(&self) -> Vec<Subtitle> {
         let mut all: Vec<Subtitle> = Vec::new();
         for said in &self.play.lines {
             let name = (said.role).map_or(String::new(), |r| self.play.actors[r.0].name.clone());
@@ -464,6 +475,8 @@ impl Film {
             }
         }
         self.mix(&mut mix);
+        let first = (self.play.skip * RATE as f32) as usize;
+        mix.drain(..first.min(mix.len()));
         let top = mix.iter().fold(0f32, |t, v| t.max(v.abs())).max(1.0);
         let size = mix.len() as u32 * 2;
         let mut wav = Vec::with_capacity(44 + size as usize);

@@ -223,7 +223,14 @@ impl Play {
 
     /// Brings two people together, `apart` meters from middle to middle, and lets them look at each
     /// other. `a` goes to `b`. Returns when both stand, and the direction from `b` to `a`.
-    pub(super) fn meet(&mut self, a: Role, b: Role, time: f32, apart: f32) -> (f32, Vec3) {
+    pub(super) fn meet(
+        &mut self,
+        a: Role,
+        b: Role,
+        time: f32,
+        apart: f32,
+        speed: f32,
+    ) -> (f32, Vec3) {
         let time = self.stand(a, time).max(self.stand(b, time));
         let (from, to) = (self.mark(a), self.mark(b));
         let way = (from.at - to.at).with_y(0.0);
@@ -234,7 +241,7 @@ impl Play {
             time
         } else if far > apart {
             let mark = to.at + way * apart;
-            self.actor(a).way.walk(time, &[mark], 1.0)
+            self.actor(a).way.walk(time, &[mark], speed)
         } else {
             let mark = to.at + way * apart;
             self.actor(a).way.shift(time, mark, from.yaw, 0.5)
@@ -246,7 +253,7 @@ impl Play {
     /// `a` goes to `b`, and they shake hands.
     pub fn shake_hands(&mut self, a: Role, b: Role, time: f32) -> f32 {
         let size = self.actors[a.0].scale() + self.actors[b.0].scale();
-        let (time, _) = self.meet(a, b, time, 0.42 * size);
+        let (time, _) = self.meet(a, b, time, 0.42 * size, 1.0);
         let mut end = time;
         for (one, other) in [(a, b), (b, a)] {
             self.look(one, time - 0.3, super::Look::Role(other));
@@ -259,7 +266,7 @@ impl Play {
     /// `a` goes to `b`, and they hold each other for some seconds. Then `a` goes one step back.
     pub fn hug(&mut self, a: Role, b: Role, time: f32, seconds: f32) -> f32 {
         let deep: f32 = [a, b].map(|r| self.actors[r.0].breast()).iter().sum();
-        let (time, way) = self.meet(a, b, time, deep + 0.42);
+        let (time, way) = self.meet(a, b, time, deep + 0.42, 1.0);
         // Both are a bit to their right, so that the heads get past each other.
         let place = self.mark(b);
         let size = f32::midpoint(self.actors[a.0].scale(), self.actors[b.0].scale());
@@ -381,7 +388,7 @@ impl Play {
     pub fn waltz(&mut self, a: Role, b: Role, time: f32, seconds: f32, bpm: f32) -> f32 {
         let deep: f32 = [a, b].map(|r| self.actors[r.0].breast()).iter().sum();
         let apart = deep + 0.13;
-        let (time, way) = self.meet(a, b, time, apart);
+        let (time, way) = self.meet(a, b, time, apart, 1.0);
         let beat = 60.0 / bpm.clamp(50.0, 180.0);
         for (one, other, sides) in [(a, b, [0, 1]), (b, a, [1, 0])] {
             self.join(one, sides[0], other, Join::Waltz, time, 0.8);

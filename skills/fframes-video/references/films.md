@@ -5,7 +5,7 @@ subtitles. Everything is in `fframes::three_d` (features `3d` and `wgpu`). You w
 when on, and `Play` does the rest: steps, knees, hands, eyes, mouths, hair, cameras.
 
 Start with `cargo fframes new my-film --fframes-path <checkout>` when you work with a checkout of
-fframes: it writes the dependencies.
+fframes: it writes the dependencies. Add the features `3d` and `wgpu` to `fframes` in `Cargo.toml` yourself.
 
 ## What you need from the user
 
@@ -16,7 +16,7 @@ fframes: it writes the dependencies.
   may have no clothes.
 - **Voices**, see below: a free engine on this computer for Japanese, or one WAV file for each line from
   anywhere. Ask which voices to use.
-- A font with the letters of the subtitles, for Japanese a Japanese one.
+- A font with the letters of the subtitles, for Japanese a Japanese one. macOS has Hiragino Sans.
 
 ## The way
 
@@ -62,10 +62,7 @@ fn room() -> Result<Scene, SolidError> {
 }
 
 fn film(line: impl Fn(&str, &str) -> Line, girl: Model, boy: Model) -> Result<Film, Box<dyn std::error::Error>> {
-    let set = room()?;
-    for finding in set.findings() {
-        eprintln!("set: {finding}");
-    }
+    let set = room()?; // `film.review()` has the findings of the set, too
     let mut set = set.drawn(&Drawing::default());
     set.add(Node::light(Light::ambient(0xffeedd, 0.94)));
     // The box that shadows fall in. Without `with_shadow` there are none.
@@ -109,7 +106,7 @@ let renderer = Renderer::new(1920, 1080).tone_mapping(ToneMapping::Linear);
 // in render_frame
 let (scene, camera) = self.film.at(frame.seconds());
 let image = self.renderer.render(&scene, &camera);
-let subtitle = self.film.subtitle(frame.seconds()); // name and text
+let subtitle = self.film.subtitle(frame.seconds()); // an Option with name, text, start and end
 ```
 
 This is good enough for the finished anime film, and takes about 20 ms for a picture on a laptop.
@@ -117,7 +114,30 @@ This is good enough for the finished anime film, and takes about 20 ms for a pic
 
 The order in `main`: build the film, `std::fs::write("sound/voice.wav", film.wav())`, read the folder
 `sound` with `MediaDirectory::read_folder` (see `audio.md`), then make the video with both. Place `AudioTrack::new("voice.wav", Second(0.)..Eof).voice()`, with music below that has
-`.duck_under_voice()`. `film.seconds()` is the length, and `film.vtt()` the subtitle file for players.
+`.duck_under_voice()`. In `main`, `cli::parse::<cli::NoArgs>()` reads the arguments before all that.
+`film.seconds()` is the length, and `film.vtt()` the subtitle file for players.
+
+### More than one place
+
+Each place is a `Play` with its own set, and a `Film`. The video has them one after the other:
+
+```rust
+// The second place begins on a whole picture.
+let cut = (self.first.seconds() * 24.0).round() / 24.0;
+let (film, t) = if now < cut - 1e-3 { (&self.first, now) } else { (&self.second, now - cut) };
+// and in `audio`, a WAV file for each
+AudioTrack::new("first.wav", Second(0.)..Second(cut)).voice(),
+AudioTrack::new("second.wav", Second(cut)..Eof).voice(),
+```
+
+`play.begin(t)` lets a film begin at a later time of its play: someone sleeps, sits or walks already in the
+first picture. The calls keep their times, and those of the `Film` count from `t`.
+
+```rust
+let asleep = play.lie(aoi, 0.0, bed, pillow);
+play.sleep(aoi, asleep, asleep + 4.0);
+play.begin(asleep + 0.5);
+```
 
 ## Voices
 
@@ -145,7 +165,7 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | --- | --- |
 | `cast(name, model, mark, toward)` | an actor on its first mark |
 | `walk(who, t, &[place, ..])`, `walk_at(.., speed)` | over these places, around tables. It stands up first |
-| `run(who, t, &[place, ..])`, `run_at(.., speed)` | about 3 m/s, for 2 m or more. On stairs it walks fast |
+| `run(who, t, &[place, ..])`, `run_at(.., speed)` | about 3 m/s, for 2 m or more. It takes stairs on the way in fast steps, and runs on |
 | `turn(who, t, toward)` | on the spot |
 | `sit(who, t, seat, toward)` | goes to a chair. `seat` is the middle of its upper side |
 | `kneel(who, t, cushion, toward)` | goes to a cushion or a place on the floor |
@@ -162,8 +182,8 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | `dance(who, t, 8.0, Dance::Groove, 118.0)` | `Cheer`, `Idol` (120), `Bon` (100), with the beats per minute of the music |
 | `choreography(who, t, 120.0, &counts)` | your own dance, see below |
 | `waltz(a, b, t, 12.0, 90.0)` | a leads |
-| `guard(who, t, other)`, `strike(a, b, t, Blow::Punch, Reply::Dodge)` | a stage fight: `Kick`, `Hit`, `Block`. Nobody is touched |
-| `knock_down(who, t)`, `at_ease(who, t)` | on the back, and arms down after a fight |
+| `guard(who, t, other)`, `strike(a, b, t, Blow::Punch, Reply::Dodge)` | a stage fight: `Kick`, `Hit`, `Block`, and `Fall` for the last one. Nobody is touched |
+| `knock_down(who, t)`, `at_ease(who, t)` | on the back without a hit, and arms down after a fight |
 | `music(t, &music, 1.0)`, `noises(1.0)` | see below |
 | `feel(who, t, "happy", 0.4)` | the mood from then on: `sad`, `angry`, `surprised`, `relaxed` |
 | `fall(Body::new(ball).from(12.0).speed(2.0, 0.0, 0.0))` | a thing falls, rolls or flies from then on |
@@ -196,12 +216,23 @@ move goes first. Arms: `Down`, `Low`, `Side`, `High`, `Up`, `Front`, `Hip`, `Che
 both feet, `kick(foot, meters)`, `lean`, `twist` and `tilt`. Write 8 or 16 counts, repeat them, and change the
 last two.
 
+`turn(degrees)` is the direction from the start of the dance, not from the count before: a whole turn is 90,
+180, 270, 360, with not more than 90 in a count. Dancers go on looking at whom they looked at before. For a
+dance to the audience write `play.look(who, t, Look::Ahead)`.
+
+### Fights
+
+`guard` for both, then one `strike` after the other: each returns when both are ready again. The one who
+strikes walks up by itself and that takes time, so put the marks 1 to 1.5 m apart. A strike takes 1 to 2 s.
+End with `Reply::Fall`, `at_ease` for who stands, and `stand` for who lies. Show it from the side.
+
 ### Music and small sounds
 
 `Music::new(Tune::Festival, 100.0, 20.0)` makes 20 s of simple music with 100 beats in a minute: also `Pop`,
 `Waltz` and `Calm`. It needs no license. `Music::from_wav(&bytes)?` takes yours. `play.music(t, &music, 1.0)`
 puts it under the voices, and softer while someone speaks. Begin a dance and its music at the same time with
-the same beats. `play.noises(1.0)` adds steps, things that are put down, claps and hits. All is in `film.wav()`.
+the same beats. Each call of `music` adds a piece: one for each part of the story. Where nobody speaks the
+last number can be 2. `play.noises(1.0)` adds steps, things that are put down, claps and hits. All is in `film.wav()`.
 
 Hands are `Hand::Left`, `Right`, and `Both` for boxes, trays and bowls. Knees bend for what lies low.
 
@@ -214,6 +245,11 @@ b, and `Fixed(camera)`. They find a free line to the faces, stay on the side of 
 (`Play::front`), and follow someone who moves. `direct()` cuts by who speaks and who walks or sits down.
 It does not know what matters else: cut yourself for a wave, a cup or a ball, before you call it. Your cuts
 hold for at least 3 s.
+
+`Close` is the head, `Medium` from the waist up, and `Wide` everyone from head to foot, with the whole way
+that they go. `Two` shows people who look at each other from the side. When you want both faces, or for a
+dance, a fight and a laugh to the audience, put the camera yourself:
+`Shot::Fixed(Camera::perspective(36.0).at(0.0, 1.2, 5.0).look_at(vec3(0.0, 0.9, 0.0)))`.
 
 How long it takes: sit 1.2 s, kneel 1.9 s, stand up 1.1 to 1.8 s, bow 2.0 s, wave 2.2 s, nod 0.9 s, lie down 3.6 s and up again 2.8 to 3.5 s, take or
 put 1.4 s, sip 2.5 s, a step 0.5 s. To sit down people walk to the seat and turn around first: a mark half a
@@ -235,7 +271,8 @@ meter in front of it saves 3 s.
 - Begin a move before the last line ends: `t - 0.5`. Only waiting for each other looks like a machine.
 - Someone always does something small: a look away, a nod, a hand to the cup. The review says when
   nothing happens for 3 s.
-- Moods of 0.3 to 0.5. More is a mask.
+- Moods of 0.3 to 0.5. More is a mask. But each model has its own faces: look at each one that you use, some
+  need 0.9. While someone speaks, the mood is weaker, so that the mouth can move.
 - Close shots for what someone feels, wide ones for where they go. Not longer than 5 s without a reason.
 - Cups and books on the side of the hand that takes them, 25 to 45 cm before the body.
 - A thing that falls or rolls in begins outside of the picture. Let someone look at it: `Look::Node(ball)`.
@@ -244,5 +281,6 @@ meter in front of it saves 3 s.
 ## Limits
 
 - Climbing, swimming, crawling, and rolling on the ground need `.vrma` motions. People lie on the back only.
+- Large things on a back (bags, robot arms) sink into the bed or the ground when someone lies down.
 - Hands hold things from the side, upright. A hug does not press clothes.
 - Close faces are those of the model: it needs expressions and vowels. Without them, no mouth moves.

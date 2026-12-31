@@ -212,8 +212,9 @@ impl Film {
         flaws.extend(self.sound_flaws());
         flaws.extend(self.hand_flaws());
         flaws.extend(self.still_flaws());
-        for (start, end, shot) in self.shots() {
-            if end - start < 0.8 {
+        for own in &self.shots {
+            let (start, end, shot) = (own.start.max(self.play.skip), own.end, &own.shot);
+            if end > start && end - start < 0.8 {
                 let shot = shot_name(shot);
                 let kind = FlawKind::Short { shot };
                 flaws.push(Flaw { start, end, kind });
@@ -226,12 +227,22 @@ impl Film {
             kind: FlawKind::Set(finding),
         });
         flaws.extend(set);
+        self.seen(flaws)
+    }
+
+    /// Without what is before the begin, and with the times of the film.
+    fn seen(&self, mut flaws: Vec<Flaw>) -> Vec<Flaw> {
+        let skip = self.play.skip;
+        flaws.retain(|f| skip == 0.0 || f.end > skip);
+        for f in &mut flaws {
+            (f.start, f.end) = ((f.start - skip).max(0.0), f.end - skip);
+        }
         flaws
     }
 
     fn look_at_moment(&self, walls: &[super::shot::Wall], time: f32) -> Vec<FlawKind> {
         let mut found = Vec::new();
-        let camera = self.camera_at(time);
+        let camera = self.view(time);
         let shot = &self.shots[self.shot_index(time)].shot;
         let speaker = (self.play.lines.iter()).find(|s| (s.start..s.end()).contains(&time));
         let speaker = speaker.and_then(|s| s.role);
@@ -243,7 +254,7 @@ impl Film {
         };
         let (scene, places) = self.staged(time);
         found.extend(self.through(&scene, &places, time));
-        let crowds = [Self::crowd_of(&scene, &places, time)];
+        let crowds = [self.crowd_of(&scene, &places, time)];
         let things = super::shot::Things {
             walls,
             crowds: &crowds,
@@ -366,6 +377,22 @@ impl Film {
                 }
             }
         }
+        // Bags and other things that stand off from a body
+        for (i, body) in bodies.iter().enumerate() {
+            let trunk = places_of(actors, scene, places, i);
+            let off = |p: &&Vec3| (**p - trunk).with_y(0.0).length() > 0.34 * actors[i].scale();
+            let far: Vec<&Vec3> = body.triangles.iter().map(|t| &t[0]).filter(off).collect();
+            let step = (far.len() / 80).max(1);
+            for (k, other) in bodies.iter().enumerate().filter(|(k, _)| *k != i) {
+                let near = far.iter().step_by(step).filter(|p| other.holds(***p));
+                if near.count() >= 2 {
+                    found.push(FlawKind::Through {
+                        name: actors[k].name.clone(),
+                        what: format!("something that {} wears", actors[i].name),
+                    });
+                }
+            }
+        }
         for prop in &self.play.props {
             let i = prop.states.partition_point(|(t, _)| *t <= time).max(1) - 1;
             if !matches!(prop.states[i].1, Held::By(..)) {
@@ -388,7 +415,7 @@ impl Film {
     fn cut_flaws(&self) -> Vec<Flaw> {
         let mut flaws = Vec::new();
         for shot in &self.shots {
-            let (start, end) = (shot.start, shot.end);
+            let (start, end) = (shot.start.max(self.play.skip), shot.end);
             if end - start > 12.0 {
                 let kind = FlawKind::Long {
                     shot: shot_name(&shot.shot),
@@ -398,7 +425,7 @@ impl Film {
         }
         for pair in self.shots.windows(2) {
             let time = pair[1].start;
-            let [a, b] = [time - 0.02, time + 0.02].map(|t| self.camera_at(t));
+            let [a, b] = [time - 0.02, time + 0.02].map(|t| self.view(t));
             // Where the same faces are in both pictures
             let mut moved = 0.0f32;
             let mut seen = 0;
@@ -450,10 +477,14 @@ impl Film {
             let mut times: Vec<f32> = lines
                 .filter(|t| (shot.start..shot.end).contains(t))
                 .collect();
-            times.push(f32::midpoint(shot.start, shot.end));
+            times.push(f32::midpoint(shot.start.max(self.play.skip), shot.end));
+            times.retain(|t| *t >= self.play.skip);
+            if shot.end <= self.play.skip {
+                continue;
+            }
             let mut kinds: Vec<FlawKind> = Vec::new();
             for time in times {
-                let (scene, camera) = self.at(time);
+                let (scene, camera) = (self.staged(time).0, self.view(time));
                 let picture = renderer.render_pixels(&scene, &camera);
                 let (w, h) = (picture.width as usize, picture.height as usize);
                 let pixels: Vec<Vec3> = (picture.to_straight_rgba().as_chunks::<4>().0.iter())
@@ -512,13 +543,13 @@ impl Film {
                 }
             }
         }
-        flaws
+        self.seen(flaws)
     }
 
     /// Whether a place is in the picture at a time.
     fn shows(&self, time: f32, place: Vec3) -> bool {
         let aspect = self.play.aspect;
-        let p = self.camera_at(time).project(place, aspect, 1.0);
+        let p = self.view(time).project(place, aspect, 1.0);
         p.is_some_and(|p| (0.0..=aspect).contains(&p.x) && (0.0..=1.0).contains(&p.y))
     }
 
@@ -601,7 +632,7 @@ impl Film {
                 }
             }
         }
-        for s in self.subtitles() {
+        for s in self.spoken() {
             // People read about 12 Japanese letters or 24 others in a second.
             let long = super::talk::width(&s.text) / 12.0;
             if s.end - s.start < long * 0.8 {
@@ -672,6 +703,11 @@ impl Film {
         }
         flaws
     }
+}
+
+/// The middle of a trunk.
+fn places_of(actors: &[super::Actor], scene: &Scene, places: &[ModelInstance], i: usize) -> Vec3 {
+    actors[i].torso(scene, &places[i]).at
 }
 
 fn shot_name(shot: &Shot) -> String {

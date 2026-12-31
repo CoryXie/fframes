@@ -121,6 +121,9 @@ impl Film {
                 let Object::Mesh(mesh) = &node.object else {
                     return None;
                 };
+                if super::ground::is_water(node.name.as_deref(), mesh) {
+                    return None;
+                }
                 let world = worlds[id.index()];
                 let copies = match mesh.instances.as_deref() {
                     Some(all) => all.transforms.iter().map(|t| world * *t).collect(),

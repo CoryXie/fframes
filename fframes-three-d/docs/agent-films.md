@@ -40,6 +40,8 @@ voices.
 | 14 ✓ | **Voices.** An engine on the same computer speaks the lines | Made once, and the same each time |
 | 15 ✓ | **More moves.** Running, lying down, stage fights, dances count by count | Feet hold while they are down, poses are there on the beat, nobody is touched |
 | 16 ✓ | **Music and small sounds.** Four tunes, steps, claps and hits | In tune, on the beat, and softer under voices |
+| 17 ✓ | **The whole body.** Crawling, ladders, swimming, lying on each side; hair and bags on a bed | Hands, knees and feet hold where they are down, nothing jumps, hair stays above the bed |
+| 18 ✓ | **Composed music.** Seven moods with a form, chords that lead on, and variations | Melodies fit their chords and bars, an even level, an ending |
 
 The test film is one scene in a tea room with two people, tea and a wave goodbye. It grows with each
 step.

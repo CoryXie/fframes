@@ -298,6 +298,17 @@ impl Swing {
         wind: impl Fn(Vec3, f32) -> Vec3,
         pose: impl Fn(&mut Scene, &ModelInstance, f32),
     ) -> Self {
+        Self::on_ground(model, seconds, wind, |_, _| None, pose)
+    }
+
+    /// [`Swing::with_wind`], where nothing goes below `ground`: its height at a place and a time.
+    pub(crate) fn on_ground(
+        model: &Model,
+        seconds: f32,
+        wind: impl Fn(Vec3, f32) -> Vec3,
+        ground: impl Fn(Vec3, f32) -> Option<f32>,
+        pose: impl Fn(&mut Scene, &ModelInstance, f32),
+    ) -> Self {
         let character = model.character.as_deref();
         let joints = character.map_or(&[][..], |c| &c.joints);
         let mut swing = Self {
@@ -320,18 +331,16 @@ impl Swing {
         let mut scene = posed(0.0);
         for i in 0..(2.0 * RATE) as i32 {
             let time = i as f32 / RATE - 2.0;
-            step(joints, &mut tails, &mut scene, &instance, |at| {
-                wind(at, time)
-            });
+            let air = (|at| wind(at, time), |at| ground(at, time));
+            step(joints, &mut tails, &mut scene, &instance, air);
         }
         let steps = (seconds.max(0.0) * RATE).ceil() as usize;
         for i in 0..=steps {
             let time = i as f32 / RATE;
             if i > 0 {
                 scene = posed(time);
-                step(joints, &mut tails, &mut scene, &instance, |at| {
-                    wind(at, time)
-                });
+                let air = (|at| wind(at, time), |at| ground(at, time));
+                step(joints, &mut tails, &mut scene, &instance, air);
             }
             let turns = joints.iter().map(|j| scene[instance.node(j.node)].rotation);
             swing.turns.extend(turns);
@@ -367,7 +376,7 @@ fn step(
     tails: &mut [Tail],
     scene: &mut Scene,
     instance: &ModelInstance,
-    wind: impl Fn(Vec3) -> Vec3,
+    (wind, ground): (impl Fn(Vec3) -> Vec3, impl Fn(Vec3) -> Option<f32>),
 ) {
     const TIME: f32 = 1.0 / RATE;
     // A small character swings as a large one does.
@@ -410,6 +419,12 @@ fn step(
             };
             if let Some(out) = collider.shape.push(&place, next, joint.radius * size) {
                 next = keep(out);
+            }
+        }
+        if let Some(top) = ground(next) {
+            let low = top + joint.radius * size;
+            if next.y < low {
+                next = keep(next.with_y(low));
             }
         }
         *tail = Some((now, to_center.transform_point3(next)));

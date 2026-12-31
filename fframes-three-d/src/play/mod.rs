@@ -2,6 +2,7 @@
 //! cameras show them by the names of the shots.
 
 mod actor;
+mod band;
 mod dance;
 mod gait;
 mod ground;
@@ -12,6 +13,7 @@ mod talk;
 mod touch;
 #[cfg(not(target_arch = "wasm32"))]
 mod voice;
+mod whole;
 
 use std::sync::Arc;
 
@@ -31,6 +33,7 @@ pub use touch::Dance;
 use touch::Torso;
 #[cfg(not(target_arch = "wasm32"))]
 pub use voice::{Voice, VoiceError, Voices};
+pub use whole::{Ladder, Lying, Stroke};
 
 /// An actor of a [`Play`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -326,6 +329,34 @@ impl Play {
         end
     }
 
+    /// Takes off what a character wears: a bag, a hat, glasses, a coat. `part` is a part of the name of
+    /// its mesh in the file. It is gone at once, so do it in a cut. [`Play::put_on`] brings it back.
+    pub fn take_off(&mut self, role: Role, time: f32, part: &str) {
+        self.wear(role, time, part, false);
+    }
+
+    /// The names of all that can be taken off, and of the body itself.
+    pub fn wears(&self, role: Role) -> Vec<String> {
+        let model = &self.actors[role.0].model;
+        let mut scene = Scene::new();
+        let at = model.add_to(&mut scene, None);
+        (scene.descendants(at.root).into_iter())
+            .filter(|id| matches!(scene[*id].object, crate::Object::Mesh(_)))
+            .map(|id| actor::names(model, &scene, &at, id))
+            .collect()
+    }
+
+    /// Puts on again what [`Play::take_off`] took off.
+    pub fn put_on(&mut self, role: Role, time: f32, part: &str) {
+        self.wear(role, time, part, true);
+    }
+
+    fn wear(&mut self, role: Role, time: f32, part: &str, on: bool) {
+        let worn = &mut self.actor(role).worn;
+        let i = worn.partition_point(|w| w.0 <= time);
+        worn.insert(i, (time, part.to_owned(), on));
+    }
+
     /// Closes the eyes until a time.
     pub fn sleep(&mut self, role: Role, time: f32, until: f32) -> f32 {
         self.actor(role).sleeps.push((time, until.max(time)));
@@ -366,6 +397,7 @@ impl Play {
 
     /// Stands up. It takes no time when it stands already.
     pub fn stand(&mut self, role: Role, time: f32) -> f32 {
+        let time = self.calm(role, time);
         let actor = self.actor(role);
         let since = actor.postures.last().map_or(0.0, |p| p.1);
         let time = time.max(since).max(actor.way.end().0);
@@ -670,11 +702,28 @@ impl Film {
             })
             .unzip();
         film.shots = film.frame_all();
-        film.swings = (film.play.actors.iter())
-            .map(|actor| {
-                Swing::new(&actor.model, seconds, |scene, at, time| {
-                    actor.pose(scene, at, time, Some(&film));
-                })
+        film.swings = (film.play.actors.iter().enumerate())
+            .map(|(i, actor)| {
+                // How far the breast is from upright: then hair falls to the bed, and stays on it.
+                let tips = |time: f32| {
+                    let up = (film.torso(Role(i), time.max(0.0)).turn * Vec3::Y).y;
+                    ease((0.75 - up) / 0.6)
+                };
+                let ground = &film.play.ground;
+                Swing::on_ground(
+                    &actor.model,
+                    seconds,
+                    |_, time| {
+                        let falls = || Vec3::NEG_Y * 1.3 * tips(time);
+                        actor.stream(time).unwrap_or_else(falls)
+                    },
+                    |at, time| {
+                        let near = tips(time) > 0.3 && actor.stream(time).is_none();
+                        let top = near.then(|| ground.between(at, at.y - 0.05, at.y + 0.3));
+                        top.flatten()
+                    },
+                    |scene, at, time| actor.pose(scene, at, time, Some(&film)),
+                )
             })
             .collect();
         film.close_gaps();
@@ -766,6 +815,14 @@ impl Film {
             let at = actor.model.add_to(&mut scene, None);
             scene[at.root].name = Some(actor.name.as_str().into());
             actor.pose(&mut scene, &at, time, Some(self));
+            if !actor.worn.is_empty() {
+                for id in scene.descendants(at.root) {
+                    let is_mesh = matches!(scene[id].object, crate::Object::Mesh(_));
+                    if is_mesh && !actor.wears(&actor::names(&actor.model, &scene, &at, id), time) {
+                        scene[id].visible = false;
+                    }
+                }
+            }
             actor
                 .model
                 .express(&mut scene, &at, &actor.face_at(time, self));

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::gait::{Sizes, Spot};
-use crate::{Object, Scene};
+use crate::{Mesh, Object, Scene};
 use glam::{Vec3, vec3};
 
 /// The upper sides of the set.
@@ -36,6 +36,29 @@ const CELL: f32 = 0.25;
 const RISE: f32 = 0.27;
 const DROP: f32 = 0.32;
 
+/// Nobody stands on water: a clear sheet without a lower side, or a clear thing with that name.
+pub(super) fn is_water(name: Option<&str>, mesh: &Mesh) -> bool {
+    let m = &mesh.material;
+    if !(m.transparent || m.opacity < 1.0 || m.transmission > 0.5) {
+        return false;
+    }
+    if name.is_some_and(|n| n.to_lowercase().contains("water")) {
+        return true;
+    }
+    let g = &mesh.geometry;
+    let size = g.bounds().size();
+    if size.min_element() > 0.35 * size.max_element() {
+        return false;
+    }
+    // All triangles of a sheet look to the same side.
+    let mut sides = g.indices.as_chunks::<3>().0.iter().map(|t| {
+        let [a, b, c] = t.map(|i| g.positions[i as usize]);
+        (b - a).cross(c - a)
+    });
+    let first = sides.next().unwrap_or(Vec3::Y);
+    sides.all(|n| n.dot(first) > 0.0)
+}
+
 impl Ground {
     pub fn new(set: &Scene) -> Self {
         let mut ground = Self::default();
@@ -44,7 +67,7 @@ impl Ground {
             let Object::Mesh(mesh) = &node.object else {
                 continue;
             };
-            if !visible[id.index()] {
+            if !visible[id.index()] || is_water(node.name.as_deref(), mesh) {
                 continue;
             }
             let world = worlds[id.index()];

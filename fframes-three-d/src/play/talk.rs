@@ -297,7 +297,9 @@ impl Play {
         let mut all: Vec<(f32, f32)> = (self.actors.iter())
             .flat_map(|a| {
                 let sits = a.postures.iter().map(|p| (p.0, p.1));
-                a.way.moves().into_iter().chain(sits)
+                let bouts = a.bouts.iter().filter(|b| b.end < f32::MAX);
+                let bouts = bouts.map(|b| (b.start, b.end));
+                a.way.moves().into_iter().chain(sits).chain(bouts)
             })
             .collect();
         all.sort_by(|a, b| a.0.total_cmp(&b.0));

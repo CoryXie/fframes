@@ -152,6 +152,50 @@ impl Way {
         self.ground.height(at.with_y(high)).unwrap_or(high)
     }
 
+    /// The ground near the height of a place, for hands and knees.
+    pub fn near(&self, at: Vec3) -> f32 {
+        self.ground
+            .between(at, at.y - 1.0, at.y + 0.35)
+            .unwrap_or(at.y)
+    }
+
+    /// Something else than the feet brings the body along these spots. At the end the feet are there.
+    pub fn carried(&mut self, keys: &[(f32, Spot)]) {
+        for (time, spot) in keys {
+            let now = self.end().0;
+            let before = self.end().1.yaw;
+            let yaw = before + turned(before, spot.yaw);
+            self.keys
+                .push(((*time).max(now + 1e-3), Spot { yaw, ..*spot }));
+        }
+        let (time, spot) = self.end();
+        for side in 0..2 {
+            let to = self.ground.sole(spot, side, &self.sizes);
+            self.steps.push(Step {
+                side,
+                start: time - 0.02,
+                end: time,
+                from: self.last[side],
+                to,
+                lift: 0.0,
+                is_run: false,
+                apex: None,
+            });
+            self.last[side] = to;
+        }
+        self.next = None;
+    }
+
+    /// Nothing else begins before this time.
+    pub fn rest(&mut self, time: f32) {
+        self.wait(time);
+    }
+
+    /// Begins somewhere else.
+    pub fn starts(&mut self, spot: Spot) {
+        *self = Self::new(self.sizes.clone(), spot, self.ground.clone());
+    }
+
     pub fn end(&self) -> (f32, Spot) {
         self.keys[self.keys.len() - 1]
     }
@@ -506,7 +550,9 @@ impl Way {
 
     /// The start and the end of each step.
     pub fn moves(&self) -> Vec<(f32, f32)> {
-        self.steps.iter().map(|s| (s.start, s.end)).collect()
+        let is_long = |s: &&Step| s.end - s.start > 0.05;
+        let steps = self.steps.iter().filter(is_long);
+        steps.map(|s| (s.start, s.end)).collect()
     }
 
     /// The body at a time, without corners in its speed.
@@ -763,7 +809,7 @@ impl Way {
 }
 
 /// A place on a line at a distance from its start, and the angle there.
-fn along(line: &[Vec3], lengths: &[f32], mut s: f32) -> (Vec3, f32) {
+pub(super) fn along(line: &[Vec3], lengths: &[f32], mut s: f32) -> (Vec3, f32) {
     for (w, l) in line.windows(2).zip(lengths) {
         if s <= *l {
             let way = w[1] - w[0];
@@ -854,7 +900,7 @@ impl Profile {
 }
 
 /// A line over points whose corners are round, as people walk.
-fn rounded(start: Vec3, points: &[Vec3]) -> Vec<Vec3> {
+pub(super) fn rounded(start: Vec3, points: &[Vec3]) -> Vec<Vec3> {
     let mut all = vec![start];
     for p in points {
         if all[all.len() - 1].distance(*p) > 1e-3 {

@@ -4,13 +4,14 @@ use super::dance::Arm;
 use super::gait::{Sizes, Spot, Way, ease, turned, yaw_of};
 use super::ground::Ground;
 use super::touch::{Danced, Join, Moves, Part, Torso, parts};
+use super::whole::Bout;
 use super::{Gesture, Hand, Look, Place, Role};
 use crate::{Expression, LipSync, Model, ModelInstance, Motion, NodeId, Scene, blink};
 use glam::{Mat3, Quat, Vec3, vec3};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 
-const SIDES: [&str; 2] = ["left", "right"];
+pub(super) const SIDES: [&str; 2] = ["left", "right"];
 
 /// What a hand does.
 #[derive(Debug, Clone, Copy)]
@@ -74,7 +75,7 @@ impl Grip {
     }
 
     /// The middle of the thing from the wrist, in the axes of the hand.
-    fn offset(self, sign: f32, scale: f32) -> Vec3 {
+    pub fn offset(self, sign: f32, scale: f32) -> Vec3 {
         let palm = if self.is_both { 0.018 } else { -0.003 };
         let along = match self {
             _ if self.is_both => self.deep * 0.4,
@@ -87,7 +88,7 @@ impl Grip {
     }
 
     /// How far each part of a finger bends around it.
-    fn bend(self) -> f32 {
+    pub fn bend(self) -> f32 {
         let round = (0.029 / (self.wide + 0.009)).clamp(0.12, 1.25);
         if self.is_both { round * 0.8 } else { round }
     }
@@ -118,22 +119,25 @@ pub(super) enum Posture {
 
 /// The sizes that the pose needs besides those of the legs.
 #[derive(Debug, Clone)]
-struct Build {
-    legs: Sizes,
+pub(super) struct Build {
+    pub legs: Sizes,
     /// 1 for legs of 0.8 m
-    scale: f32,
+    pub scale: f32,
     /// From the head bone to the top of the hair, and to the eyes
     hair: f32,
     eyes: Vec3,
-    arm: f32,
+    pub arm: f32,
     /// The left shoulder from the hips
-    shoulder: Vec3,
+    pub shoulder: Vec3,
     /// The bone of the head above the hips
     head: f32,
     /// The breast in front of its bone
-    breast: f32,
+    pub breast: f32,
     /// How deep the back is behind it, with bags, for squares of 5 cm
     back: [[f32; ACROSS]; HIGH],
+    /// For each mesh with a bag or something else on the back: its name, and how far each part of it
+    /// is above the hips and behind them
+    bags: Vec<(String, Vec<(f32, f32)>)>,
     /// Where the parts of the thumbs point at rest
     thumbs: [[Vec3; 2]; 2],
 }
@@ -142,7 +146,7 @@ struct Build {
 pub(super) struct Actor {
     pub name: String,
     pub model: Arc<Model>,
-    build: Build,
+    pub build: Build,
     pub way: Way,
     pub postures: Vec<(f32, f32, Posture)>,
     pub looks: Vec<(f32, Look)>,
@@ -163,7 +167,11 @@ pub(super) struct Actor {
     pub hugs: Vec<(f32, f32)>,
     /// When it is very near to someone, as it should be
     pub touches: Vec<(f32, f32, Role)>,
-    seed: u32,
+    /// When it is not on its two feet
+    pub bouts: Vec<Bout>,
+    /// What it takes off or puts on, and when
+    pub worn: Vec<(f32, String, bool)>,
+    pub seed: u32,
 }
 
 /// What an actor sees of the others.
@@ -242,11 +250,13 @@ impl Actor {
         let scale = legs.leg() / 0.8;
         let chest = place("chest").unwrap_or(get("spine"));
         let mut back = [[0.0f32; ACROSS]; HIGH];
+        let mut bags: Vec<(String, Vec<(f32, f32)>)> = Vec::new();
         let breast = {
             let high = get("leftUpperArm").y;
             let mut front = Vec::new();
             for (id, parts) in parts(&model, &scene, &at) {
                 let Some(g) = scene.pose(id) else { continue };
+                let mut behind = [0.0f32; HIGH];
                 for (p, part) in g.positions.iter().zip(&parts) {
                     let p = flip * *p;
                     if *part != Part::Body {
@@ -257,6 +267,11 @@ impl Actor {
                     if is_near && own.z > 0.0 {
                         front.push(own.z);
                     }
+                    let over = p - hips;
+                    let row = (over.y / SQUARE) as usize;
+                    if over.y > 0.0 && row < HIGH && over.x.abs() < 0.2 {
+                        behind[row] = behind[row].max(-over.z);
+                    }
                     let (row, column) = (own.y / SQUARE + 7.0, own.x / SQUARE + 6.0);
                     let is_on =
                         (0.0..HIGH as f32).contains(&row) && (0.0..ACROSS as f32).contains(&column);
@@ -265,6 +280,13 @@ impl Actor {
                         let square = &mut back[row as usize][column as usize];
                         *square = square.max(-own.z);
                     }
+                }
+                let parts: Vec<(f32, f32)> = (behind.iter().enumerate())
+                    .filter(|(_, deep)| **deep > 0.12 * scale)
+                    .map(|(i, deep)| ((i as f32 + 0.5) * SQUARE, *deep))
+                    .collect();
+                if !parts.is_empty() {
+                    bags.push((names(&model, &scene, &at, id), parts));
                 }
             }
             front.sort_by(f32::total_cmp);
@@ -298,6 +320,7 @@ impl Actor {
             head: head.y - hips.y,
             breast,
             back,
+            bags,
             thumbs,
             legs: legs.clone(),
         };
@@ -319,6 +342,8 @@ impl Actor {
             sleeps: Vec::new(),
             hugs: Vec::new(),
             touches: Vec::new(),
+            bouts: Vec::new(),
+            worn: Vec::new(),
             seed,
         })
     }
@@ -376,7 +401,7 @@ impl Actor {
     /// Whether it is on its feet.
     pub fn stands(&self, time: f32) -> bool {
         let (from, to, _) = self.posture(time);
-        from == Posture::Stand && to == Posture::Stand
+        from == Posture::Stand && to == Posture::Stand && !self.is_busy(time)
     }
 
     pub fn last_posture(&self) -> Posture {
@@ -387,6 +412,24 @@ impl Actor {
     pub fn face(&self) -> (f32, f32) {
         let up = (self.build.hair - self.build.eyes.y).max(0.05);
         (up, self.build.eyes.y.max(0.03) + 0.03 * self.build.scale)
+    }
+
+    /// From the soles to the top of the hair.
+    pub fn tall(&self) -> f32 {
+        self.build.legs.hips + self.build.head + self.build.hair
+    }
+
+    /// Whether it wears a part at a time.
+    pub fn wears(&self, name: &str, time: f32) -> bool {
+        let is = |w: &&(f32, String, bool)| w.0 <= time && name.contains(w.1.as_str());
+        self.worn.iter().rev().find(is).is_none_or(|w| w.2)
+    }
+
+    /// How far the back leans against a bag when it lies on it, in radians.
+    fn recline(&self, time: f32) -> f32 {
+        let low = 0.085 * self.build.scale + 0.03;
+        let worn = self.build.bags.iter().filter(|b| self.wears(&b.0, time));
+        worn.map(|b| leans(&b.1, low)).fold(0.0, f32::max)
     }
 
     pub fn scale(&self) -> f32 {
@@ -710,7 +753,14 @@ impl Actor {
                 * Quat::from_rotation_z(sway * 0.6 * part - roll * part)
                 * Quat::from_rotation_x(lean * (0.35 + 0.65 * part) + breath * 0.008 * part)
         };
-        let (spine, chest) = (back(0.5), back(1.0));
+        // On a bag the back is not flat.
+        let recline = if lies > 0.0 {
+            Quat::from_rotation_x(self.recline(time) * lies)
+        } else {
+            Quat::IDENTITY
+        };
+        let (spine, chest) = (recline * back(0.5), recline * back(1.0));
+        let bed = recline * bed;
         let turn = |scene: &mut Scene, bone: &str, q: Quat| self.model.aim(scene, at, bone, q);
         turn(scene, "hips", hips_turn);
         turn(scene, "spine", spine);
@@ -805,6 +855,7 @@ impl Actor {
                 world,
             );
         }
+        self.whole(scene, at, time);
     }
 
     /// How high the hips can be, so that no leg gets longer than it is. All in the space of the actor.
@@ -896,14 +947,14 @@ impl Actor {
 
     /// Puts a node at a place in the world.
     #[allow(clippy::unused_self)]
-    fn move_to(&self, scene: &mut Scene, id: NodeId, to: Vec3) {
+    pub fn move_to(&self, scene: &mut Scene, id: NodeId, to: Vec3) {
         let parent = scene[id].parent();
         let to = parent.map_or(to, |p| scene.world_matrix(p).inverse().transform_point3(to));
         scene[id].position = to;
     }
 
     /// Bends the fingers of a hand with this rotation.
-    fn close(&self, scene: &mut Scene, at: &ModelInstance, side: usize, hand: Quat, bend: f32) {
+    pub fn close(&self, scene: &mut Scene, at: &ModelInstance, side: usize, hand: Quat, bend: f32) {
         let sign = if side == 0 { 1.0 } else { -1.0 };
         for (i, finger) in ["Index", "Middle", "Ring", "Little"]
             .into_iter()
@@ -1386,7 +1437,7 @@ impl Actor {
 }
 
 /// The lower one of two numbers, without a corner where they cross. It is a bit lower there.
-fn lower(a: f32, b: f32, round: f32) -> f32 {
+pub(super) fn lower(a: f32, b: f32, round: f32) -> f32 {
     a.min(b) - round * (-(a - b).abs() / round).exp().ln_1p()
 }
 
@@ -1399,8 +1450,29 @@ fn calm_hands(part: f32, from: Posture, to: Posture) -> f32 {
     }
 }
 
+/// The angle at which the lowest place of a bag comes up to the bed, which is `low` below the hips. The
+/// parts of the bag are so far above the hips and behind them.
+fn leans(parts: &[(f32, f32)], low: f32) -> f32 {
+    let one = |(high, deep): &(f32, f32)| {
+        let far = high.hypot(*deep).max(1e-3);
+        deep.atan2(*high) - (low / far).min(1.0).asin()
+    };
+    parts.iter().map(one).fold(0.0, f32::max).min(0.85)
+}
+
+/// The names of a mesh, of what is above it, and of its material.
+pub(super) fn names(model: &Model, scene: &Scene, at: &ModelInstance, id: NodeId) -> String {
+    let above = scene[id].parent().filter(|p| *p != at.root);
+    let of = |id: NodeId| scene[id].name.as_deref();
+    let material = (model.materials.iter()).find(|(own, _)| at.node(**own) == id);
+    let material = material.map(|(_, name)| name.as_str());
+    let all = [above.and_then(of), of(id), material];
+    let known = all.into_iter().flatten().filter(|n| !n.is_empty());
+    known.collect::<Vec<_>>().join(" ")
+}
+
 /// From the axes of an actor that looks to +Z to those of its file.
-fn axes(model: &Model) -> Quat {
+pub(super) fn axes(model: &Model) -> Quat {
     if model.front().z < 0.0 {
         Quat::from_rotation_y(PI)
     } else {
@@ -1421,6 +1493,24 @@ impl Hand {
             Self::Left => 0..=0,
             Self::Right => 1..=1,
             Self::Both => 0..=1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_back_leans_on_its_bag() {
+        assert_eq!(leans(&[], 0.1), 0.0);
+        assert_eq!(leans(&[(0.3, 0.09)], 0.1), 0.0);
+        for (high, deep) in [(0.35, 0.25), (0.2, 0.18), (0.5, 0.3)] {
+            let angle = leans(&[(high, deep)], 0.1);
+            assert!(angle > 0.1, "{angle}");
+            // Turned by it, this place is on the bed.
+            let y = high * angle.sin() - deep * angle.cos();
+            assert!((y + 0.1).abs() < 1e-4, "{y}");
         }
     }
 }

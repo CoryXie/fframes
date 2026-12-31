@@ -364,6 +364,10 @@ impl Film {
             for side in 0..2 {
                 let hand = actor.hand_places(scene, at, side);
                 for (k, body) in bodies.iter().enumerate() {
+                    // On a side one arm lies on the other.
+                    if i == k && actor.lies(time) && actor.is_busy(time) {
+                        continue;
+                    }
                     let deep = hand.iter().filter(|p| body.holds(**p)).count();
                     if deep >= 2 {
                         let what = if i == k {

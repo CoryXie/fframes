@@ -171,7 +171,13 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | `kneel(who, t, cushion, toward)` | goes to a cushion or a place on the floor |
 | `sit_on_ground(who, t, place, toward)` | with the legs to the front |
 | `lie(who, t, middle, pillow)`, `sleep(who, t, until)` | on a bed or a futon: places on its upper side. `sleep` closes the eyes |
+| `roll(who, t, Lying::Left)` | onto a side, the `Front` or the `Back`, while someone lies |
 | `stand(who, t)` | up again, from all of these |
+| `crawl(who, t, &[place, ..])` | on hands and knees, 0.5 m/s, and stays on its knees at the end |
+| `climb(who, t, &ladder)` | up a `Ladder`, or down when it is above |
+| `swim(who, t, &[place, ..], Stroke::Crawl)`, `swim_at(.., speed)` | also `Breast`. The places are on the water |
+| `float(who, place, toward)` | begins the play in deep water |
+| `take_off(who, t, "bag")`, `put_on(..)` | a mesh or a material of the character. `play.wears(who)` has the names |
 | `look(who, t, Look::Role(other))` | also `At(place)`, `Node(ball)`, `Ahead`, `Camera` |
 | `gesture(who, t, Gesture::Nod)` | `Shake`, `Tilt`, `Bow`, `Wave`, `Point(place)`, `Think` |
 | `take(who, t, hand, node)`, `put(who, t, hand, place)` | within an arm's length. `place` is where it stands |
@@ -220,6 +226,24 @@ last two.
 180, 270, 360, with not more than 90 in a count. Dancers go on looking at whom they looked at before. For a
 dance to the audience write `play.look(who, t, Look::Ahead)`.
 
+### Ladders and water
+
+```rust
+// From the ground to the edge above. The last value is where people look who are on it.
+let ladder = Ladder::new(vec3(2.0, 0.0, -1.0), vec3(2.0, 2.8, -1.1), Vec3::NEG_Z);
+ladder.add_to(&mut set, &Material::standard(0x8a5a34)); // rungs where hands and feet go
+let t = play.climb(aoi, t, &ladder);
+```
+
+Leave the edge above free for 0.6 m, and 0.8 m of floor behind it. A rung takes about 0.26 s, and the way
+on and off 1.8 s.
+
+Water is a plane or a `Waves` with a material that lets light through (`.opacity(0.7)`), and a floor below it.
+`swim` begins where someone stands in the water up to the breast, or in deep water after `float`. At the end it
+stands where it can. In deep water it stays with its head over the water, and can only `swim` on or `climb` a
+ladder whose foot is 1 m below the water. Nobody jumps in: cut from the shore to the swimmers, as films do.
+The hands are busy in all of these: nothing can be taken or waved.
+
 ### Fights
 
 `guard` for both, then one `strike` after the other: each returns when both are ready again. The one who
@@ -228,8 +252,11 @@ End with `Reply::Fall`, `at_ease` for who stands, and `stand` for who lies. Show
 
 ### Music and small sounds
 
-`Music::new(Tune::Festival, 100.0, 20.0)` makes 20 s of simple music with 100 beats in a minute: also `Pop`,
-`Waltz` and `Calm`. It needs no license. `Music::from_wav(&bytes)?` takes yours. `play.music(t, &music, 1.0)`
+`Music::new(Tune::Festival, 100.0, 20.0)` makes 20 s of music with 100 beats in a minute, with an intro, a
+theme that comes back, a middle part and an ending. It needs no license. The others: `Pop` (118) for dances,
+`Waltz` (90), `Calm` (70) under talk, `Sad` (62), `Tense` (100) for danger, `Brave` (132) for a fight or a
+journey. `Music::variation(tune, bpm, seconds, 3)` has another melody for each number: listen to some and take
+one. Give it the length of the scene, so that the ending comes at the cut. `Music::from_wav(&bytes)?` takes yours. `play.music(t, &music, 1.0)`
 puts it under the voices, and softer while someone speaks. Begin a dance and its music at the same time with
 the same beats. Each call of `music` adds a piece: one for each part of the story. Where nobody speaks the
 last number can be 2. `play.noises(1.0)` adds steps, things that are put down, claps and hits. All is in `film.wav()`.
@@ -280,7 +307,8 @@ meter in front of it saves 3 s.
 
 ## Limits
 
-- Climbing, swimming, crawling, and rolling on the ground need `.vrma` motions. People lie on the back only.
-- Large things on a back (bags, robot arms) sink into the bed or the ground when someone lies down.
+- Climbing trees and rocks, jumping and diving need `.vrma` motions.
+- Someone who lies down with a bag leans on it. Things that reach further (a robot arm, wings) go through the
+  ground: `take_off` them in the cut before.
 - Hands hold things from the side, upright. A hug does not press clothes.
 - Close faces are those of the model: it needs expressions and vowels. Without them, no mouth moves.

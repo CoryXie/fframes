@@ -49,6 +49,13 @@ fn person(old: bool) -> Model {
     // A triangle from the soles to the top of the hair
     let mesh = nodes.len();
     nodes.push(json!({ "name": "body", "mesh": 0 }));
+    // A plait
+    let hair = nodes.len();
+    nodes.push(
+        json!({ "name": "hair", "translation": [0.0, 0.1, -0.08 * side], "children": [hair + 1] }),
+    );
+    nodes.push(json!({ "name": "hairEnd", "translation": [0.0, -0.3, 0.0] }));
+    nodes[4]["children"] = json!([hair]);
     let floats: [f32; 9] = [-0.1, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.62, 0.0];
     let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
     let data = {
@@ -66,7 +73,13 @@ fn person(old: bool) -> Model {
             .filter(|(_, b)| !b.0.ends_with("Twist"))
             .map(|(i, b)| (b.0.clone(), json!({ "node": i })))
             .collect();
-        json!({ "VRMC_vrm": { "humanoid": { "humanBones": list } } })
+        let joints = json!([
+            { "node": hair, "stiffness": 0.6, "dragForce": 0.4, "hitRadius": 0.02 }, { "node": hair + 1 },
+        ]);
+        json!({
+            "VRMC_vrm": { "humanoid": { "humanBones": list } },
+            "VRMC_springBone": { "springs": [{ "joints": joints }] },
+        })
     };
     let file = json!({
         "asset": { "version": "2.0" },
@@ -1586,4 +1599,271 @@ fn who_lies_has_straight_legs_and_free_hands() {
         let out = (hand - at("hips")).x.abs();
         assert!(out > 0.18, "{side} hand: {out}");
     }
+}
+
+/// How far a joint moves in 1/60 s while it is lower than `low`, at most.
+fn slides(places: &[Vec3], low: f32) -> f32 {
+    let steps = places.windows(2);
+    steps
+        .filter(|w| w[0].y < low && w[1].y < low)
+        .map(|w| w[0].distance(w[1]))
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn people_crawl_on_hands_and_knees() {
+    for old in [false, true] {
+        let mut play = Play::new(set().0);
+        let a = play.cast("A", person(old), vec3(-2.5, 0.0, 2.0), vec3(3.0, 0.0, 2.0));
+        let a = a.unwrap();
+        let end = play.crawl(a, 0.2, &[vec3(0.0, 0.0, 2.0), vec3(1.0, 0.0, 3.0)]);
+        let up = play.stand(a, end);
+        let film = play.ready(up + 0.5);
+        // It kneels down first, and all four limbs are down between.
+        let (from, to) = (3.4, end - 1.2);
+        let get = |name: &str| bone(&film, "A", name, from, to);
+        for h in &get("hips") {
+            assert!((0.33..0.6).contains(&h.y), "{h}");
+        }
+        for name in ["leftLowerLeg", "rightLowerLeg", "leftHand", "rightHand"] {
+            let all = get(name);
+            let low = all.iter().map(|p| p.y).fold(9.0, f32::min);
+            assert!((0.02..0.075).contains(&low), "{name} {low}");
+            assert!(all.iter().all(|p| p.y < 0.2), "{name}");
+            let slides = slides(&all, low + 0.001);
+            assert!(slides < 0.006, "{name} slides {slides}");
+        }
+        for name in ["head", "hips", "leftHand", "rightFoot"] {
+            assert!(fastest(&film, "A", name) < 4.0, "{name} jumps");
+        }
+        let last = *bone(&film, "A", "hips", up, up + 0.4).last().unwrap();
+        assert!((last - vec3(1.0, last.y, 3.0)).length() < 0.06, "{last}");
+        assert!(last.y > 0.8);
+    }
+}
+
+#[test]
+fn people_climb_ladders_up_and_down() {
+    let mut set = Scene::new();
+    let floor = Node::mesh(Geometry::cuboid(8.0, 0.1, 8.0), Material::default());
+    set.add(floor.at(0.0, -0.05, 0.0).named("floor"));
+    let above = Node::mesh(Geometry::cuboid(3.0, 0.1, 2.0), Material::default());
+    set.add(above.at(0.0, 2.75, -2.05).named("above"));
+    let ladder = Ladder::new(vec3(0.0, 0.0, -0.85), vec3(0.0, 2.8, -1.0), Vec3::NEG_Z);
+    ladder.add_to(&mut set, &Material::default());
+    let mut play = Play::new(set);
+    let a = play.cast("A", person(false), vec3(1.0, 0.0, 1.0), Vec3::ZERO);
+    let a = a.unwrap();
+    let up = play.climb(a, 0.0, &ladder);
+    let down = play.climb(a, up + 0.5, &ladder);
+    let film = play.ready(down + 0.5);
+    let at = |name: &str, t: f32| bone(&film, "A", name, t, t + 0.02)[0];
+    let (high, low) = (at("hips", up + 0.2), at("hips", down + 0.3));
+    assert!((high.y - 3.68).abs() < 0.04 && high.z < -1.2, "{high}");
+    assert!((low.y - 0.88).abs() < 0.04 && low.z > -0.7, "{low}");
+    // Feet and hands that wait are on a rung, every 28 cm.
+    for (from, to) in [(up - 5.0, up - 2.2), (up + 2.0, down - 2.5)] {
+        for (name, off) in [("leftFoot", 0.066), ("rightFoot", 0.066)] {
+            let all = bone(&film, "A", name, from, to);
+            let still: Vec<&[Vec3]> = (all.windows(2))
+                .filter(|w| w[0].distance(w[1]) < 1e-5)
+                .collect();
+            assert!(still.len() > 40, "{name} never waits");
+            for w in still {
+                let part = ((w[0].y - off) / 0.28).rem_euclid(1.0);
+                assert!(
+                    part.min(1.0 - part) < 0.12,
+                    "{name} is between rungs: {}",
+                    w[0]
+                );
+            }
+        }
+    }
+    for name in ["hips", "head", "leftHand", "rightHand", "leftFoot"] {
+        assert!(fastest(&film, "A", name) < 4.0, "{name} jumps");
+    }
+    let is_bad = |k: &&FlawKind| matches!(k, FlawKind::Floats { .. } | FlawKind::Inside { .. });
+    assert_eq!(kinds(&film).iter().find(is_bad), None);
+}
+
+#[test]
+fn people_swim_stand_where_it_is_shallow_and_take_a_ladder_where_it_is_deep() {
+    let pool = || {
+        let mut set = Scene::new();
+        let mut add = |g: Geometry, at: Vec3| {
+            set.add(Node::mesh(g, Material::default()).with_position(at));
+        };
+        // 1.1 m deep on the left, and 2.4 m on the right. The water is at 0.
+        add(Geometry::cuboid(4.0, 0.1, 6.0), vec3(-4.0, -1.15, 0.0));
+        add(Geometry::cuboid(10.0, 0.1, 6.0), vec3(3.0, -2.45, 0.0));
+        add(Geometry::cuboid(3.0, 0.1, 6.0), vec3(9.5, 0.25, 0.0));
+        // Nobody stands on the water itself.
+        let sheet = Geometry::plane(14.0, 6.0).rotate_x(-std::f32::consts::FRAC_PI_2);
+        let clear = Material::default().opacity(0.6);
+        set.add(Node::mesh(sheet, clear).at(1.0, 0.0, 0.0).named("lake"));
+        set
+    };
+    for stroke in [Stroke::Crawl, Stroke::Breast] {
+        let mut play = Play::new(pool());
+        let at = vec3(-4.0, -1.1, 0.0);
+        let a = play.cast("A", person(false), at, Vec3::ZERO).unwrap();
+        let there = play.swim(a, 0.0, &[vec3(4.0, 0.0, 0.0)], stroke);
+        let ladder = Ladder::new(vec3(7.9, -1.0, 0.0), vec3(8.0, 0.3, 0.0), Vec3::X);
+        let near = play.swim(a, there + 2.0, &[vec3(7.3, 0.0, 0.0)], stroke);
+        let out = play.climb(a, near + 0.5, &ladder);
+        let film = play.ready(out + 0.5);
+        let hips = bone(&film, "A", "hips", 1.5, there - 1.5);
+        for p in &hips {
+            assert!((-0.2..0.0).contains(&p.y), "{p}");
+        }
+        for w in hips.windows(2) {
+            let speed = (w[1].x - w[0].x) * 60.0;
+            assert!((0.2..2.0).contains(&speed), "{speed} m/s at {}", w[0]);
+        }
+        // The arms of the crawl come over the water, those of the breast stroke do not.
+        let hand = bone(&film, "A", "leftHand", 1.5, there - 1.5);
+        let top = hand.iter().map(|p| p.y).fold(-9.0, f32::max);
+        assert!(
+            (top > 0.05) == (stroke == Stroke::Crawl),
+            "{stroke:?}: {top}"
+        );
+        // The head is over the water between.
+        for p in bone(&film, "A", "head", there + 0.6, there + 1.8) {
+            assert!((0.02..0.3).contains(&p.y), "{p}");
+        }
+        let last = *bone(&film, "A", "hips", out, out + 0.4).last().unwrap();
+        assert!((last.y - 1.18).abs() < 0.04 && last.x > 8.2, "{last}");
+        for name in ["hips", "head", "leftFoot"] {
+            assert!(fastest(&film, "A", name) < 5.0, "{name} jumps");
+        }
+
+        // Back to where it can stand
+        let mut play = Play::new(pool());
+        let a = play.cast("A", person(false), at, Vec3::ZERO).unwrap();
+        play.float(a, vec3(2.0, 0.0, 0.0), vec3(-9.0, 0.0, 0.0));
+        let end = play.swim(a, 1.0, &[vec3(-3.0, 0.0, 0.0)], stroke);
+        let walks = play.walk(a, end, &[vec3(-4.5, 0.0, 0.0)]);
+        let film = play.ready(walks + 0.3);
+        let hips = bone(&film, "A", "hips", end, walks);
+        assert!(
+            hips.iter().all(|p| (p.y + 1.1 - 0.87).abs() < 0.06),
+            "{:?}",
+            hips[0]
+        );
+        assert!((hips.last().unwrap().x + 4.5).abs() < 0.05);
+    }
+}
+
+#[test]
+fn who_lies_rolls_onto_a_side_and_the_front() {
+    let mut play = Play::new(set().0);
+    let a = play.cast("A", person(false), vec3(0.9, 0.0, 2.2), vec3(2.0, 0.0, 2.2));
+    let a = a.unwrap();
+    let lies = play.lie(a, 0.0, vec3(2.2, 0.0, 2.0), vec3(2.2, 0.0, 1.2));
+    let left = play.roll(a, lies, Lying::Left);
+    let front = play.roll(a, left + 0.4, Lying::Front);
+    let right = play.roll(a, front + 0.4, Lying::Right);
+    let up = play.stand(a, right + 0.4);
+    let film = play.ready(up + 0.3);
+    let at = |name: &str, t: f32| bone(&film, "A", name, t, t + 0.02)[0];
+    let side = |t: f32| at("leftUpperArm", t).y - at("rightUpperArm", t).y;
+    assert!(side(left + 0.2) < -0.2 && side(right + 0.2) > 0.2);
+    assert!(side(front + 0.2).abs() < 0.05);
+    // The feet are stretched.
+    let toes = at("leftToes", front + 0.2) - at("leftFoot", front + 0.2);
+    assert!(toes.z > 0.1 && toes.y.abs() < 0.05, "{toes}");
+    for name in [
+        "hips",
+        "head",
+        "leftHand",
+        "rightHand",
+        "leftLowerLeg",
+        "rightFoot",
+    ] {
+        for p in bone(&film, "A", name, lies, right + 0.4) {
+            assert!((0.0..0.5).contains(&p.y), "{name} at {p}");
+        }
+        assert!(fastest(&film, "A", name) < 5.2, "{name} jumps");
+    }
+    assert!(at("hips", up).y > 0.8);
+}
+
+#[test]
+fn things_are_taken_off() {
+    let (mut play, a, _) = scene_with_two();
+    let all = play.wears(a);
+    assert_eq!(all, ["body"]);
+    play.take_off(a, 1.0, "body");
+    play.put_on(a, 2.0, "body");
+    let film = play.ready(3.0);
+    let is_on = |t: f32| {
+        let scene = film.scene(t);
+        let root = scene.find("Aoi").unwrap();
+        let body = scene.descendants(root).into_iter();
+        let mut body = body.filter(|id| scene[*id].name.as_deref() == Some("body"));
+        scene[body.next().unwrap()].visible
+    };
+    assert_eq!([0.5, 1.5, 2.5].map(is_on), [true, false, true]);
+}
+
+#[test]
+fn music_has_a_form_and_keeps_its_level() {
+    for (tune, bpm) in [
+        (Tune::Festival, 100.0),
+        (Tune::Pop, 118.0),
+        (Tune::Waltz, 90.0),
+        (Tune::Calm, 70.0),
+        (Tune::Sad, 62.0),
+        (Tune::Tense, 100.0),
+        (Tune::Brave, 132.0),
+    ] {
+        let music = Music::new(tune, bpm, 40.0);
+        let (samples, rate) = music.samples();
+        assert_eq!(samples.len(), 40 * rate as usize);
+        let level = |from: f32, to: f32| {
+            let part = &samples[(from * rate as f32) as usize..(to * rate as f32) as usize];
+            (part.iter().map(|v| v * v).sum::<f32>() / part.len() as f32).sqrt()
+        };
+        assert!(samples.iter().all(|v| v.abs() < 0.901));
+        assert!(
+            (0.1..0.25).contains(&level(0.0, 40.0)),
+            "{tune:?} {}",
+            level(0.0, 40.0)
+        );
+        for i in 0..18 {
+            let t = i as f32 * 2.0;
+            assert!(level(t, t + 2.0) > 0.03, "{tune:?} is silent at {t}");
+        }
+        assert!(level(39.9, 40.0) < 0.04, "{tune:?} is cut off");
+        let same = Music::new(tune, bpm, 40.0);
+        assert!(samples.iter().eq(same.samples().0));
+        assert!(
+            samples != Music::variation(tune, bpm, 40.0, 1).samples().0,
+            "{tune:?}"
+        );
+    }
+}
+
+#[test]
+fn hair_falls_to_the_bed_and_stays_on_it() {
+    let mut set = set().0;
+    let bed = Node::mesh(Geometry::cuboid(1.2, 0.4, 2.2), Material::default());
+    set.add(bed.at(2.2, 0.2, 0.0).named("bed"));
+    let mut play = Play::new(set);
+    let a = play.cast("A", person(false), vec3(0.9, 0.0, 1.5), vec3(2.0, 0.0, 1.5));
+    let a = a.unwrap();
+    let lies = play.lie(a, 0.0, vec3(2.2, 0.4, 0.0), vec3(2.2, 0.4, -0.8));
+    let left = play.roll(a, lies + 1.0, Lying::Left);
+    let front = play.roll(a, left + 1.0, Lying::Front);
+    let film = play.ready(front + 1.0);
+    for t in [lies + 0.3, left + 0.6, front + 0.6] {
+        let end = bone(&film, "A", "hairEnd", t, t + 0.3);
+        for p in end {
+            assert!((0.41..0.66).contains(&p.y), "{p} at {t}");
+        }
+    }
+    // On its feet the hair hangs, and the bed is nothing for it.
+    let end = bone(&film, "A", "hairEnd", 0.5, 0.52)[0];
+    let head = bone(&film, "A", "head", 0.5, 0.52)[0];
+    assert!(end.y < head.y - 0.1, "{end}");
 }

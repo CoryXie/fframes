@@ -175,6 +175,10 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | `stand(who, t)` | up again, from all of these |
 | `crawl(who, t, &[place, ..])` | on hands and knees, 0.5 m/s, and stays on its knees at the end |
 | `climb(who, t, &ladder)` | up a `Ladder`, or down when it is above |
+| `scramble(who, t, top)` | up a tree, a rock or a wall without a ladder, or down when `top` is below |
+| `jump(who, t, place)` | with both feet: onto a box, over a puddle, down from a wall, or on the spot |
+| `leap(who, t, edge, place)` | runs to the edge and leaps up to 3.5 m: a brook, a gap between roofs |
+| `dive(who, t, place)`, `jump_in(who, t, place)` | from a pier or a rock into the water, hands or feet first |
 | `swim(who, t, &[place, ..], Stroke::Crawl)`, `swim_at(.., speed)` | also `Breast`. The places are on the water |
 | `float(who, place, toward)` | begins the play in deep water |
 | `take_off(who, t, "bag")`, `put_on(..)` | a mesh or a material of the character. `play.wears(who)` has the names |
@@ -241,8 +245,16 @@ on and off 1.8 s.
 Water is a plane or a `Waves` with a material that lets light through (`.opacity(0.7)`), and a floor below it.
 `swim` begins where someone stands in the water up to the breast, or in deep water after `float`. At the end it
 stands where it can. In deep water it stays with its head over the water, and can only `swim` on or `climb` a
-ladder whose foot is 1 m below the water. Nobody jumps in: cut from the shore to the swimmers, as films do.
+ladder whose foot is 1 m below the water. `dive` and `jump_in` begin at the edge of a pier: the place is on the
+water, 1.5 to 3 m before it for a dive and 0.8 to 2 m for a jump. A dive needs 1.5 m of water. Then `swim` on.
 The hands are busy in all of these: nothing can be taken or waved.
+
+### Trees and rocks
+
+`scramble` finds holds on whatever the set has between someone and `top`: a trunk, a rock, a wall, a fence. The
+surface has to be about upright, without a roof that sticks out more than 10 cm. `top` is where they stand
+afterwards, 0.3 to 0.6 m behind the edge, with free room above: end a trunk at its fork, or go up beside it. It
+takes 1.2 s for 33 cm. Show it from the side.
 
 ### Fights
 
@@ -307,8 +319,8 @@ meter in front of it saves 3 s.
 
 ## Limits
 
-- Climbing trees and rocks, jumping and diving need `.vrma` motions.
-- Someone who lies down with a bag leans on it. Things that reach further (a robot arm, wings) go through the
-  ground: `take_off` them in the cut before.
+- Somersaults, handstands and other acrobatics need `.vrma` motions.
+- Someone who lies down with a bag leans on it. Long things (a robot arm, wings) with bones
+  bend and lie on the ground. Without bones they go through it: `take_off` them in the cut before.
 - Hands hold things from the side, upright. A hug does not press clothes.
 - Close faces are those of the model: it needs expressions and vowels. Without them, no mouth moves.

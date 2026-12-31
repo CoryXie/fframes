@@ -186,6 +186,46 @@ impl Way {
         self.next = None;
     }
 
+    /// Runs to an edge and flies on to a place in one step. Returns when it leaves the ground and when it
+    /// is down, and the foot that lands.
+    pub fn leap(&mut self, time: f32, edge: Vec3, to: Vec3) -> (f32, f32, usize) {
+        let front = (to - edge).with_y(0.0).normalize_or(Vec3::Z);
+        // The body is a bit behind the foot at the edge.
+        let near = (edge - self.end().1.at).with_y(0.0).length();
+        let now = if near > 0.3 {
+            self.run_on(time, &[edge], 1.15, false)
+        } else {
+            self.wait(time)
+        };
+        let side = self.next.take().unwrap_or(0);
+        let far = (to - self.end().1.at).with_y(0.0).length();
+        let long = (0.3 + 0.1 * far).clamp(0.42, 0.68);
+        let lands = now + long;
+        let yaw = self.end().1.yaw + turned(self.end().1.yaw, yaw_of(front));
+        let sole = self.ground.sole(Spot { at: to, yaw }, side, &self.sizes);
+        self.steps.push(Step {
+            side,
+            start: now - 0.2,
+            end: lands,
+            from: self.last[side],
+            to: sole,
+            lift: 0.25 * self.sizes.leg(),
+            is_run: true,
+            apex: None,
+        });
+        self.last[side] = sole;
+        let body = to - front * 0.25 * self.sizes.leg();
+        self.keys.push((lands, Spot { at: body, yaw }));
+        self.runs.push((now, lands, long, 0.55));
+        self.next = Some(1 - side);
+        (now + 0.04, lands, side)
+    }
+
+    /// Runs on to a place and stops there.
+    pub fn run_out(&mut self, time: f32, to: Vec3) -> f32 {
+        self.run_on(time, &[to], 1.0, true)
+    }
+
     /// Nothing else begins before this time.
     pub fn rest(&mut self, time: f32) {
         self.wait(time);
@@ -357,6 +397,12 @@ impl Way {
         let goes_on = self.next.take();
         let mut side = goes_on.unwrap_or(usize::from(turned(self.end().1.yaw, ahead) < 0.0));
         let mut lands = now;
+        // Out of a run or a leap the foot behind has left the ground already.
+        let early = if goes_on.is_some() && self.steps.last().is_some_and(|s| s.is_run) {
+            0.72 * beat
+        } else {
+            0.0
+        };
         for i in 1..=count as usize {
             let i = i as f32;
             // It starts with a slower step.
@@ -371,7 +417,7 @@ impl Way {
             let to = self.ground.sole(Spot { at: place, yaw }, side, &self.sizes);
             let mut step = Step {
                 side,
-                start: (lands - air - before).max(now),
+                start: (lands - air - before).max(now - early),
                 end: lands,
                 from: self.last[side],
                 to,

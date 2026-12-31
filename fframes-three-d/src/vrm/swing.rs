@@ -26,6 +26,12 @@ pub(super) struct Joint {
     colliders: Vec<Collider>,
 }
 
+impl Joint {
+    pub(super) fn is_at(&self, node: NodeId) -> bool {
+        self.node == node
+    }
+}
+
 /// A shape that bones do not go into, or that they do not leave.
 #[derive(Debug, Clone, Copy)]
 struct Collider {

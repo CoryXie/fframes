@@ -138,6 +138,8 @@ pub(super) struct Build {
     /// For each mesh with a bag or something else on the back: its name, and how far each part of it
     /// is above the hips and behind them
     bags: Vec<(String, Vec<(f32, f32)>)>,
+    /// Bones of long things on the body, from the first one on: the bone, its end, and how thick it is
+    limbs: Vec<(NodeId, NodeId, f32)>,
     /// Where the parts of the thumbs point at rest
     thumbs: [[Vec3; 2]; 2],
 }
@@ -321,6 +323,7 @@ impl Actor {
             breast,
             back,
             bags,
+            limbs: limbs(&model, &scene, &at),
             thumbs,
             legs: legs.clone(),
         };
@@ -423,6 +426,43 @@ impl Actor {
     pub fn wears(&self, name: &str, time: f32) -> bool {
         let is = |w: &&(f32, String, bool)| w.0 <= time && name.contains(w.1.as_str());
         self.worn.iter().rev().find(is).is_none_or(|w| w.2)
+    }
+
+    /// How much it sits, kneels or lies, `0..1`.
+    pub fn is_low(&self, time: f32) -> f32 {
+        let (from, to, part) = self.posture(time);
+        let is = |p: Posture| f32::from(u8::from(p != Posture::Stand));
+        is(from) + (is(to) - is(from)) * ease(part * 1.5)
+    }
+
+    /// Keeps long things that it wears above what it lies on. `part` is how much it lies, `0..1`.
+    pub fn lift(&self, scene: &mut Scene, at: &ModelInstance, ground: &Ground, part: f32) {
+        if part <= 0.0 {
+            return;
+        }
+        for (bone, end, thick) in &self.build.limbs {
+            let (bone, end) = (at.node(*bone), at.node(*end));
+            let (from, to) = (scene.world_position(bone), scene.world_position(end));
+            let Some(top) = ground.between(to, to.y - 0.12, to.y + 0.7) else {
+                continue;
+            };
+            let low = top + thick;
+            let long = from.distance(to);
+            if to.y >= low || long < 1e-3 {
+                continue;
+            }
+            // As hair: it turns around its start until the end is up.
+            let rise = (low - from.y).clamp(-0.98 * long, 0.98 * long);
+            let level = (to - from).with_y(0.0).normalize_or(Vec3::X);
+            let goal = level * (long * long - rise * rise).max(0.0).sqrt() + Vec3::Y * rise;
+            let turn = Quat::from_rotation_arc((to - from) / long, goal / long);
+            let turn = Quat::IDENTITY.slerp(turn, part);
+            let own = scene.world_matrix(bone).to_scale_rotation_translation().1;
+            let above = scene[bone].parent().map_or(Quat::IDENTITY, |p| {
+                scene.world_matrix(p).to_scale_rotation_translation().1
+            });
+            scene[bone].rotation = (above.inverse() * turn * own).normalize();
+        }
     }
 
     /// How far the back leans against a bag when it lies on it, in radians.
@@ -1448,6 +1488,66 @@ fn calm_hands(part: f32, from: Posture, to: Posture) -> f32 {
     } else {
         1.0
     }
+}
+
+/// The bones of arms of machines, wings and tails that have no name of their own and do not swing.
+fn limbs(model: &Model, scene: &Scene, at: &ModelInstance) -> Vec<(NodeId, NodeId, f32)> {
+    let own = |id: NodeId| NodeId(id.0 - at.offset);
+    let mut used: Vec<(NodeId, Vec<Vec3>)> = Vec::new();
+    for id in scene.descendants(at.root) {
+        let crate::Object::Mesh(mesh) = &scene[id].object else {
+            continue;
+        };
+        let (Some(skin), Some(weights), Some(g)) =
+            (&mesh.skin, &mesh.geometry.skin, scene.pose(id))
+        else {
+            continue;
+        };
+        let first = used.len();
+        used.extend(skin.joints.iter().map(|j| (*j, Vec::new())));
+        for (p, (j, w)) in (g.positions.iter()).zip(weights.joints.iter().zip(&weights.weights)) {
+            let strong = (0..4).max_by(|a, b| w[*a].total_cmp(&w[*b])).unwrap_or(0);
+            if let Some(list) = used.get_mut(first + usize::from(j[strong])) {
+                list.1.push(*p);
+            }
+        }
+    }
+    let free = |id: NodeId| id != at.root && !model.is_named(own(id)) && !model.swings(own(id));
+    // How far such bones go on, and whether they begin at the trunk
+    let trunk = ["hips", "spine", "chest", "upperChest"].map(|b| model.bone(at, b));
+    let mut all = Vec::new();
+    for id in scene.descendants(at.root) {
+        let mut top = id;
+        let mut far = 0.0f32;
+        let place = scene.world_position(id);
+        while free(top) {
+            far = far.max(place.distance(scene.world_position(top)));
+            let Some(above) = scene[top].parent() else {
+                break;
+            };
+            top = above;
+        }
+        if !free(id) || !trunk.contains(&Some(top)) {
+            continue;
+        }
+        let ends = scene[id].children().iter().copied().filter(|c| free(*c));
+        let length = |c: &NodeId| scene.world_position(*c).distance(place);
+        let Some(end) = ends.max_by(|a, b| length(a).total_cmp(&length(b))) else {
+            continue;
+        };
+        let reach = far + length(&end);
+        if reach < 0.3 || length(&end) < 0.02 {
+            continue;
+        }
+        let way = (scene.world_position(end) - place).normalize_or(Vec3::Y);
+        let mut wide: Vec<f32> = (used.iter().filter(|u| u.0 == id).flat_map(|u| &u.1))
+            .map(|p| (*p - place).reject_from_normalized(way).length())
+            .collect();
+        wide.sort_by(f32::total_cmp);
+        let thick = wide.get(wide.len() * 4 / 5).copied().unwrap_or(0.02);
+        all.push((own(id), own(end), thick.min(0.12)));
+    }
+    all
 }
 
 /// The angle at which the lowest place of a bag comes up to the bed, which is `low` below the hips. The

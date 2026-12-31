@@ -14,6 +14,8 @@ pub(super) struct Ground {
     cells: HashMap<(i32, i32), Vec<u32>>,
     /// Faces that are over very many of them
     wide: Vec<u32>,
+    /// All that is steep: walls, trunks, rocks
+    walls: Vec<[Vec3; 3]>,
 }
 
 /// A foot on the ground.
@@ -89,6 +91,11 @@ impl Ground {
                     if normal.y > 0.5 * normal.length() {
                         ground.add(t);
                     }
+                    if normal.y.abs() < 0.9 * normal.length() {
+                        ground
+                            .walls
+                            .push(if side < 0.0 { [t[0], t[2], t[1]] } else { t });
+                    }
                 }
             }
         }
@@ -109,6 +116,33 @@ impl Ground {
                 self.cells.entry((x, z)).or_default().push(i);
             }
         }
+    }
+
+    /// The first wall on a level line, with its normal.
+    pub fn wall(&self, from: Vec3, way: Vec3) -> Option<(Vec3, Vec3)> {
+        let mut best: Option<(f32, Vec3)> = None;
+        for [a, b, c] in &self.walls {
+            let (low, high) = (a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y));
+            if from.y < low || from.y > high {
+                continue;
+            }
+            let (e, f) = (*b - *a, *c - *a);
+            let normal = e.cross(f);
+            let p = way.cross(f);
+            let det = e.dot(p);
+            if det.abs() < 1e-12 || normal.dot(way) > 0.0 {
+                continue;
+            }
+            let s = from - *a;
+            let u = s.dot(p) / det;
+            let q = s.cross(e);
+            let (v, t) = (way.dot(q) / det, f.dot(q) / det);
+            let is_in = u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.0..=1.0).contains(&t);
+            if is_in && best.is_none_or(|b| t < b.0) {
+                best = Some((t, normal.normalize()));
+            }
+        }
+        best.map(|(t, n)| (from + way * t, n))
     }
 
     /// The highest ground at a place between two heights.

@@ -6,6 +6,7 @@ mod band;
 mod dance;
 mod gait;
 mod ground;
+mod leap;
 mod music;
 mod review;
 mod shot;
@@ -828,6 +829,15 @@ impl Film {
                 .express(&mut scene, &at, &actor.face_at(time, self));
             if let Some(swing) = self.swings.get(i) {
                 swing.apply(&mut scene, &at, time);
+            }
+            let up = (actor.torso(&scene, &at).turn * Vec3::Y).y;
+            if actor.stream(time).is_none() && !actor.is_busy_in_air(time) {
+                actor.lift(
+                    &mut scene,
+                    &at,
+                    &self.play.ground,
+                    actor.is_low(time).max(ease((0.75 - up) / 0.4)),
+                );
             }
             actor.model.set_time(&mut scene, &at, time);
             places.push(at);

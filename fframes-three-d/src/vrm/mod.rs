@@ -163,6 +163,18 @@ impl Model {
         true
     }
 
+    /// Whether a node swings by itself, as hair does.
+    pub(crate) fn swings(&self, node: crate::NodeId) -> bool {
+        let character = self.character.as_deref();
+        character.is_some_and(|c| c.joints.iter().any(|j| j.is_at(node)))
+    }
+
+    /// Whether a node is one of the named bones.
+    pub(crate) fn is_named(&self, node: crate::NodeId) -> bool {
+        let character = self.character.as_deref();
+        character.is_some_and(|c| c.bones.values().any(|b| *b == node))
+    }
+
     /// The rotation of a bone at rest, in the space of the model.
     pub(crate) fn rest_of(&self, bone: &str) -> Option<Quat> {
         let character = self.character.as_deref()?;

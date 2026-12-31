@@ -8,6 +8,7 @@ use glam::{Mat3, Quat, Vec3, vec3};
 
 use super::actor::{Actor, Grip, Posture, SIDES};
 use super::gait::{Spot, along, ease, rounded, turned, yaw_of};
+use super::leap::{Face, Flight, Leap};
 use super::{Play, Role};
 use crate::{Geometry, Material, ModelInstance, Node, NodeId, Scene};
 
@@ -91,18 +92,18 @@ impl Ladder {
 
 /// The end of an arm or a leg, in the world.
 #[derive(Debug, Clone, Copy)]
-struct Limb {
+pub(super) struct Limb {
     /// The wrist or the ankle
-    end: Vec3,
+    pub end: Vec3,
     /// Where the elbow or the knee points
-    joint: Vec3,
-    turn: Quat,
+    pub joint: Vec3,
+    pub turn: Quat,
     /// How far the fingers are closed, or the toes bent
-    bend: f32,
+    pub bend: f32,
 }
 
 impl Limb {
-    fn mix(self, to: Self, part: f32) -> Self {
+    pub fn mix(self, to: Self, part: f32) -> Self {
         Self {
             end: self.end.lerp(to.end, part),
             joint: self.joint.lerp(to.joint, part),
@@ -115,12 +116,12 @@ impl Limb {
 /// The whole body at a moment, in the world. All turns are from the rest of a character that looks to
 /// +Z.
 #[derive(Debug, Clone, Copy)]
-struct Frame {
-    hips: Vec3,
+pub(super) struct Frame {
+    pub hips: Vec3,
     /// Of the hips, the spine, the chest and the head
-    turns: [Quat; 4],
-    hands: [Limb; 2],
-    feet: [Limb; 2],
+    pub turns: [Quat; 4],
+    pub hands: [Limb; 2],
+    pub feet: [Limb; 2],
 }
 
 impl Frame {
@@ -141,14 +142,14 @@ impl Frame {
 
 /// Where a hand or a foot is on its way: it moves from one place to the next, and waits there.
 #[derive(Debug, Clone, Default)]
-struct Track {
+pub(super) struct Track {
     /// The start and the end of each move, and from where to where
     moves: Vec<[f32; 4]>,
 }
 
 impl Track {
     /// The place, and how far it is raised, `0..1`.
-    fn at(&self, time: f32) -> (f32, f32) {
+    pub fn at(&self, time: f32) -> (f32, f32) {
         let i = self.moves.partition_point(|m| m[0] <= time);
         let Some(m) = i.checked_sub(1).map(|i| self.moves[i]) else {
             return (self.moves.first().map_or(0.0, |m| m[2]), 0.0);
@@ -162,17 +163,17 @@ impl Track {
 
 /// Four limbs that go along something, two and two: the left leg with the right arm.
 #[derive(Debug, Clone)]
-struct Four {
+pub(super) struct Four {
     /// The left leg, the right leg, the left arm, the right arm
-    tracks: [Track; 4],
+    pub tracks: [Track; 4],
     /// The seconds in which two of them move
     beat: f32,
-    long: f32,
+    pub long: f32,
 }
 
 impl Four {
     /// Over `length`, with strides of `stride`. `whole` has all places at full numbers.
-    fn new(length: f32, stride: f32, beat: f32, whole: bool) -> Self {
+    pub fn new(length: f32, stride: f32, beat: f32, whole: bool) -> Self {
         let shift = if whole { 0.5 } else { 0.25 } * stride;
         let place = |pair: usize, i: usize| {
             if i == 0 {
@@ -210,7 +211,7 @@ impl Four {
     }
 
     /// The middle of all limbs. It goes on evenly while two of them wait.
-    fn body(&self, time: f32) -> f32 {
+    pub fn body(&self, time: f32) -> f32 {
         let mut sum = 0.0;
         for k in -8..=8 {
             let time = time + k as f32 / 8.0 * self.beat;
@@ -222,7 +223,7 @@ impl Four {
 
 /// What the body does in a [`Bout`].
 #[derive(Debug, Clone)]
-enum Kind {
+pub(super) enum Kind {
     /// The way of the knees on the ground, with the lengths of its parts
     Crawl(Arc<(Vec<Vec3>, Vec<f32>)>, Four),
     Climb(Ladder, Four, bool),
@@ -232,6 +233,12 @@ enum Kind {
     Tread(Vec3, f32),
     /// From one angle around the long axis to another, on a bed
     Roll(Spot, f32, f32),
+    /// Through the air with both feet, or into water
+    Flight(Arc<Flight>),
+    /// A long step of a run
+    Leap(Leap),
+    /// On a tree or a rock, up or down
+    Scale(Arc<Face>, Four, bool),
 }
 
 /// A time in which a move of the whole body has the pose.
@@ -245,6 +252,15 @@ pub(super) struct Bout {
 }
 
 impl Bout {
+    pub fn new(start: f32, end: f32, fades: (f32, f32), kind: Kind) -> Self {
+        Self {
+            start,
+            end,
+            fades,
+            kind,
+        }
+    }
+
     fn share(&self, time: f32) -> f32 {
         if time < self.start || time > self.end {
             return 0.0;
@@ -261,12 +277,14 @@ impl Bout {
     pub fn sounds(&self) -> Vec<(f32, f32, bool)> {
         let begin = self.start + self.fades.0;
         match &self.kind {
-            Kind::Crawl(_, four) | Kind::Climb(_, four, false) => (four.tracks.iter())
-                .flat_map(|t| &t.moves)
-                .filter(|m| m[2] != m[3])
-                .map(|m| (begin + m[1], 0.16, false))
-                .collect(),
-            Kind::Climb(_, four, true) => (four.tracks.iter())
+            Kind::Crawl(_, four) | Kind::Climb(_, four, false) | Kind::Scale(_, four, false) => {
+                (four.tracks.iter())
+                    .flat_map(|t| &t.moves)
+                    .filter(|m| m[2] != m[3])
+                    .map(|m| (begin + m[1], 0.16, false))
+                    .collect()
+            }
+            Kind::Climb(_, four, true) | Kind::Scale(_, four, true) => (four.tracks.iter())
                 .flat_map(|t| &t.moves)
                 .filter(|m| m[2] != m[3])
                 .map(|m| (begin + four.long - m[0], 0.16, false))
@@ -281,6 +299,15 @@ impl Bout {
                     .map(|i| (self.start + i as f32 * cycle * step, 0.3, true))
                     .collect()
             }
+            Kind::Flight(f) if f.is_wet() => {
+                let t = self.start + f.hits();
+                let hard = if f.dives { 0.5 } else { 0.9 };
+                vec![
+                    (t, hard, true),
+                    (t + 0.12, 0.6 * hard, true),
+                    (t + 0.3, 0.3 * hard, true),
+                ]
+            }
             _ => Vec::new(),
         }
     }
@@ -290,16 +317,16 @@ impl Bout {
 const CRAWL: f32 = 1.5;
 const BREAST: f32 = 1.9;
 
-fn axes(x: Vec3, y: Vec3) -> Quat {
+pub(super) fn axes(x: Vec3, y: Vec3) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y)))
 }
 
-fn sign(side: usize) -> f32 {
+pub(super) fn sign(side: usize) -> f32 {
     if side == 0 { 1.0 } else { -1.0 }
 }
 
 /// A hand with the fingers to the front and the palm down.
-fn flat(side: usize) -> Quat {
+pub(super) fn flat(side: usize) -> Quat {
     Quat::from_rotation_y(-sign(side) * FRAC_PI_2)
 }
 
@@ -307,6 +334,12 @@ impl Actor {
     /// Whether the whole body does something else than to stand, walk or sit.
     pub fn is_busy(&self, time: f32) -> bool {
         self.bouts.iter().any(|b| b.share(time) > 0.02)
+    }
+
+    /// Whether it is on a wall or in the air, where nothing lies on the ground.
+    pub fn is_busy_in_air(&self, time: f32) -> bool {
+        let is_up = |b: &Bout| matches!(b.kind, Kind::Flight(_) | Kind::Leap(_) | Kind::Scale(..));
+        self.bouts.iter().any(|b| is_up(b) && b.share(time) > 0.0)
     }
 
     /// How water draws the hair of someone who is in it.
@@ -350,6 +383,15 @@ impl Actor {
                     self.swims(line, *stroke, *speed, s, time - bout.start)
                 }
                 Kind::Tread(place, yaw) => self.treads(*place, *yaw, time),
+                Kind::Flight(flight) => self.flies(flight, &base, time - bout.start),
+                Kind::Leap(leap) => {
+                    let part = (time - bout.start) / (bout.end - bout.start).max(1e-3);
+                    self.leaps(&base, leap, part)
+                }
+                Kind::Scale(face, four, down) => {
+                    let x = if *down { four.long - x } else { x };
+                    self.scales(face, four, x, *down)
+                }
                 Kind::Roll(spot, from, to) => {
                     let part = ease((time - bout.start) / 1.4);
                     self.rolled(&base, *spot, from + (to - from) * part, time)
@@ -925,7 +967,7 @@ fn breast_arm(x: f32) -> (Vec3, Vec3, (f32, f32)) {
 
 impl Play {
     /// Lets a move of the whole body begin. What it did before goes on until this one has the pose.
-    fn begin_bout(&mut self, role: Role, bout: Bout) {
+    pub(super) fn begin_bout(&mut self, role: Role, bout: Bout) {
         let bouts = &mut self.actor(role).bouts;
         if let Some(last) = bouts.last_mut()
             && last.end > bout.start
@@ -1150,7 +1192,7 @@ impl Play {
         end
     }
 
-    fn tread(&mut self, role: Role, time: f32, place: Vec3, yaw: f32) {
+    pub(super) fn tread(&mut self, role: Role, time: f32, place: Vec3, yaw: f32) {
         let bout = Bout {
             start: time,
             end: f32::MAX,

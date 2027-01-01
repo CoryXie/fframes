@@ -43,6 +43,7 @@ voices.
 | 17 ✓ | **The whole body.** Crawling, ladders, swimming, lying on each side; hair and bags on a bed | Hands, knees and feet hold where they are down, nothing jumps, hair stays above the bed |
 | 18 ✓ | **Composed music.** Seven moods with a form, chords that lead on, and variations | Melodies fit their chords and bars, an even level, an ending |
 | 19 ✓ | **Through the air and up.** Jumps, leaps, dives, climbing on trees and rocks; long things on a back lie on the ground | Bodies fall as things do, hands and toes are on the surface, nobody hits the ground of the lake |
+| 20 ✓ | **Tricks, and climbs without limits.** Rolls, cartwheels, handstands, somersaults; ledges, trunks that go on, low rooms; stiff wings and swords | Hands and feet hold, bodies fall, the head never touches the floor, nothing is inside of the rock |
 
 The test film is one scene in a tea room with two people, tea and a wave goodbye. It grows with each
 step.

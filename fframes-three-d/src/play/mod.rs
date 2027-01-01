@@ -10,8 +10,10 @@ mod leap;
 mod music;
 mod review;
 mod shot;
+mod stiff;
 mod talk;
 mod touch;
+mod tricks;
 #[cfg(not(target_arch = "wasm32"))]
 mod voice;
 mod whole;
@@ -32,6 +34,7 @@ use talk::Said;
 pub use talk::{Line, SoundError, Subtitle};
 pub use touch::Dance;
 use touch::Torso;
+pub use tricks::Trick;
 #[cfg(not(target_arch = "wasm32"))]
 pub use voice::{Voice, VoiceError, Voices};
 pub use whole::{Ladder, Lying, Stroke};

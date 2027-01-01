@@ -179,6 +179,7 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | `jump(who, t, place)` | with both feet: onto a box, over a puddle, down from a wall, or on the spot |
 | `leap(who, t, edge, place)` | runs to the edge and leaps up to 3.5 m: a brook, a gap between roofs |
 | `dive(who, t, place)`, `jump_in(who, t, place)` | from a pier or a rock into the water, hands or feet first |
+| `trick(who, t, Trick::Cartwheel(Hand::Left))` | also `Roll`, `Handstand(seconds)`, `Somersault`, `Backflip` |
 | `swim(who, t, &[place, ..], Stroke::Crawl)`, `swim_at(.., speed)` | also `Breast`. The places are on the water |
 | `float(who, place, toward)` | begins the play in deep water |
 | `take_off(who, t, "bag")`, `put_on(..)` | a mesh or a material of the character. `play.wears(who)` has the names |
@@ -252,9 +253,19 @@ The hands are busy in all of these: nothing can be taken or waved.
 ### Trees and rocks
 
 `scramble` finds holds on whatever the set has between someone and `top`: a trunk, a rock, a wall, a fence. The
-surface has to be about upright, without a roof that sticks out more than 10 cm. `top` is where they stand
-afterwards, 0.3 to 0.6 m behind the edge, with free room above: end a trunk at its fork, or go up beside it. It
-takes 1.2 s for 33 cm. Show it from the side.
+surface has to be about upright. A roof or a ledge may stick out up to half a meter: hands take its edge and the
+body goes around it. `top` is where they stand afterwards, 0.3 to 0.6 m behind the edge. When a trunk goes on
+above a branch, put `top` on the branch: they walk around and go up beside the trunk. Where the room above is too
+low to stand (a loft, a cave) they end on their knees, and `crawl` goes on from there. It takes 1.4 s for 33 cm,
+and 2.2 s when something sticks out: cut on the way.
+Show it from the side.
+
+### Tricks
+
+`trick` begins where someone stands. It needs free floor: 1.7 m to the front for `Roll`, 3.4 m to the side for
+`Cartwheel`, 1.3 m to the front for `Handstand`, 0.7 m to the front for `Somersault` and 0.4 m to the back for
+`Backflip`, and 2.5 m of height. A cartwheel looks best from the front and all others from the side. `take_off` a
+bag before. For more tricks in a row call it again: each one returns when both feet stand.
 
 ### Fights
 
@@ -319,8 +330,8 @@ meter in front of it saves 3 s.
 
 ## Limits
 
-- Somersaults, handstands and other acrobatics need `.vrma` motions.
-- Someone who lies down with a bag leans on it. Long things (a robot arm, wings) with bones
-  bend and lie on the ground. Without bones they go through it: `take_off` them in the cut before.
+- Acrobatics beyond the five of `Trick` (a twist in the air, bars, a pair) need `.vrma` motions.
+- Someone who lies down with a bag leans on it. Long things with bones (a robot arm) bend and lie on the ground.
+  Long stiff things without bones (wings, a sword) turn aside where they are fixed.
 - Hands hold things from the side, upright. A hug does not press clothes.
 - Close faces are those of the model: it needs expressions and vowels. Without them, no mouth moves.

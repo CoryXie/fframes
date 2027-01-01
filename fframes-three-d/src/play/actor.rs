@@ -3,6 +3,7 @@
 use super::dance::Arm;
 use super::gait::{Sizes, Spot, Way, ease, turned, yaw_of};
 use super::ground::Ground;
+use super::stiff::{Stiff, split};
 use super::touch::{Danced, Join, Moves, Part, Torso, parts};
 use super::whole::Bout;
 use super::{Gesture, Hand, Look, Place, Role};
@@ -130,7 +131,7 @@ pub(super) struct Build {
     /// The left shoulder from the hips
     pub shoulder: Vec3,
     /// The bone of the head above the hips
-    head: f32,
+    pub head: f32,
     /// The breast in front of its bone
     pub breast: f32,
     /// How deep the back is behind it, with bags, for squares of 5 cm
@@ -140,6 +141,8 @@ pub(super) struct Build {
     bags: Vec<(String, Vec<(f32, f32)>)>,
     /// Bones of long things on the body, from the first one on: the bone, its end, and how thick it is
     limbs: Vec<(NodeId, NodeId, f32)>,
+    /// Long things without bones
+    pub stiff: Vec<Stiff>,
     /// Where the parts of the thumbs point at rest
     thumbs: [[Vec3; 2]; 2],
 }
@@ -251,6 +254,10 @@ impl Actor {
         let head = get("head");
         let scale = legs.leg() / 0.8;
         let chest = place("chest").unwrap_or(get("spine"));
+        let limbs = limbs(&model, &scene, &at);
+        let bends: Vec<NodeId> = limbs.iter().flat_map(|l| [l.0, l.1]).collect();
+        let mut whole = model.clone();
+        let (stiff, thin) = split(&mut whole, scale, &bends);
         let mut back = [[0.0f32; ACROSS]; HIGH];
         let mut bags: Vec<(String, Vec<(f32, f32)>)> = Vec::new();
         let breast = {
@@ -259,7 +266,11 @@ impl Actor {
             for (id, parts) in parts(&model, &scene, &at) {
                 let Some(g) = scene.pose(id) else { continue };
                 let mut behind = [0.0f32; HIGH];
-                for (p, part) in g.positions.iter().zip(&parts) {
+                let thin = thin.get(&NodeId(id.0 - at.offset));
+                for (i, (p, part)) in g.positions.iter().zip(&parts).enumerate() {
+                    if thin.is_some_and(|t| t.contains(&i)) {
+                        continue;
+                    }
                     let p = flip * *p;
                     if *part != Part::Body {
                         continue;
@@ -323,13 +334,14 @@ impl Actor {
             breast,
             back,
             bags,
-            limbs: limbs(&model, &scene, &at),
+            limbs,
+            stiff,
             thumbs,
             legs: legs.clone(),
         };
         Ok(Self {
             name: name.to_owned(),
-            model: Arc::new(model),
+            model: Arc::new(whole),
             build,
             way: Way::new(legs, spot, floor),
             postures: Vec::new(),
@@ -463,6 +475,7 @@ impl Actor {
             });
             scene[bone].rotation = (above.inverse() * turn * own).normalize();
         }
+        self.turn_up(scene, at, ground, part);
     }
 
     /// How far the back leans against a bag when it lies on it, in radians.

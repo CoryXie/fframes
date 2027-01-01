@@ -309,7 +309,9 @@ impl Film {
             let eyes = self.eyes_of(Role(i), time);
             let spot = actor.way.middle(time).spot;
             // From the eyes to the breast, and to the ground for someone who stands
-            let low = if actor.lies(time) {
+            let low = if actor.is_upside_down(time) {
+                eyes
+            } else if actor.lies(time) {
                 eyes + Vec3::Y * 0.05
             } else if actor.stands(time) {
                 spot.at.with_y(spot.at.y + 0.15)

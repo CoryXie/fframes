@@ -2043,7 +2043,8 @@ fn people_climb_trees() {
         }
     }
     for name in ["hips", "head", "leftHand", "rightHand", "leftFoot"] {
-        assert!(fastest(&film, "A", name) < 4.5, "{name} jumps");
+        let speed = fastest(&film, "A", name);
+        assert!(speed < 4.5, "{name} jumps: {speed}");
     }
 }
 
@@ -2142,4 +2143,255 @@ fn a_long_arm_of_a_machine_stays_above_the_ground() {
         (a.distance(b) - 0.6).abs() < 1e-3 && (a - b).y.abs() < 0.1,
         "{a} {b}"
     );
+}
+
+#[test]
+fn people_roll_turn_over_and_stand_on_their_hands() {
+    let tricks = [
+        (Trick::Roll, vec3(0.0, 0.0, 1.6)),
+        (Trick::Cartwheel(Hand::Left), vec3(3.3, 0.0, 0.0)),
+        (Trick::Cartwheel(Hand::Right), vec3(-3.3, 0.0, 0.0)),
+        (Trick::Handstand(1.5), Vec3::ZERO),
+        (Trick::Somersault, vec3(0.0, 0.0, 0.7)),
+        (Trick::Backflip, vec3(0.0, 0.0, -0.35)),
+    ];
+    for (trick, goes) in tricks {
+        for old in [false, true] {
+            let mut set = Scene::new();
+            let floor = Node::mesh(Geometry::cuboid(12.0, 0.2, 12.0), Material::default());
+            set.add(floor.at(0.0, 0.9, 0.0).named("floor"));
+            let mut play = Play::new(set);
+            let a = play.cast("A", person(old), Vec3::Y, vec3(0.0, 1.0, 5.0));
+            let a = a.unwrap();
+            let end = play.trick(a, 0.3, trick);
+            let film = play.ready(end + 0.5);
+            let get = |name: &str| bone(&film, "A", name, 0.0, end + 0.4);
+            let (hips, head) = (get("hips"), get("head"));
+            // It goes over, and stands again where it should.
+            let over = |i: &usize| head[*i].y < hips[*i].y - 0.2;
+            let count = (0..hips.len()).filter(over).count();
+            assert!(count > 8, "{trick:?} is not upside down");
+            let last = hips.last().unwrap();
+            let by = *last - vec3(0.0, 1.0, 0.0) - goes;
+            assert!(by.with_y(0.0).length() < 0.3, "{trick:?} ends at {last}");
+            assert!((last.y - 1.88).abs() < 0.03, "{trick:?} ends at {last}");
+            let limbs = ["leftFoot", "rightFoot", "leftHand", "rightHand"].map(get);
+            for (k, all) in limbs.iter().enumerate() {
+                let low = if k < 2 { 1.045 } else { 1.02 };
+                for p in all {
+                    assert!(p.y > low - 0.02, "{trick:?}: limb {k} is in the floor: {p}");
+                }
+                // What is on the floor stays where it is, but for heels that roll over the toes.
+                let on = all.windows(2).filter(|w| w[0].y.max(w[1].y) < low + 0.016);
+                for w in on {
+                    let slip = w[0].distance(w[1]) * 60.0;
+                    assert!(
+                        slip < 0.45,
+                        "{trick:?}: limb {k} slips by {slip} m/s at {}",
+                        w[0]
+                    );
+                }
+            }
+            assert!(
+                head.iter().all(|p| p.y > 1.05),
+                "{trick:?}: the head is in the floor"
+            );
+            for name in ["hips", "head", "leftHand", "rightHand", "leftFoot"] {
+                let speed = fastest(&film, "A", name);
+                assert!(speed < 16.0, "{trick:?}: {name} jumps: {speed}");
+            }
+            // The body goes softly from feet to hands, and only falls and lands hard.
+            for w in hips.windows(3) {
+                let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
+                let most = if trick == Trick::Somersault {
+                    130.0
+                } else {
+                    60.0
+                };
+                assert!(jerk < most, "{trick:?} jerks with {jerk} at {}", w[1]);
+            }
+            // Nothing holds a body in the air.
+            if matches!(trick, Trick::Somersault | Trick::Backflip) {
+                let free = |i: &usize| limbs[0][*i].y.min(limbs[1][*i].y) > 1.2;
+                let count = (0..hips.len()).filter(free).count();
+                assert!((26..44).contains(&count), "{trick:?} flies for {count}");
+            }
+            let flaws = kinds(&film);
+            let is_inside = |k: &FlawKind| matches!(k, FlawKind::Inside { .. });
+            assert!(!flaws.iter().any(is_inside), "{trick:?}: {flaws:?}");
+        }
+    }
+}
+
+/// Puts a stiff board of 0.8 m on the back of a character, straight to the back.
+fn with_a_board(mut model: Model, is_skinned: bool) -> Model {
+    let own = ModelInstance {
+        root: NodeId(0),
+        offset: 0,
+        len: model.scene.len() as u32,
+    };
+    let chest = model.bone(&own, "chest").unwrap();
+    let mut board = Geometry::cuboid(0.12, 0.03, 0.8);
+    let middle = vec3(0.0, 0.05, -0.5) * model.front().z;
+    if is_skinned {
+        // As one with the body, and all of it moved by the breast
+        let place = Mat4::from_translation(middle);
+        board.skin = Some(SkinWeights {
+            joints: vec![[0; 4]; board.positions.len()],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; board.positions.len()],
+        });
+        let mut node = Node::mesh(board, Material::default()).named("board");
+        node.mesh_mut().unwrap().skin = Some(Skin {
+            joints: vec![chest],
+            inverse_bind_matrices: std::sync::Arc::new(vec![place]),
+        });
+        model.scene.add(node);
+    } else {
+        let node = Node::mesh(board, Material::default()).named("board");
+        model.scene.add_to(chest, node.with_position(middle));
+    }
+    model
+}
+
+#[test]
+fn stiff_things_turn_out_of_the_way_of_who_lies() {
+    for (old, is_skinned) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut set = Scene::new();
+        let floor = Node::mesh(Geometry::cuboid(12.0, 0.2, 12.0), Material::default());
+        set.add(floor.at(0.0, -0.1, 0.0).named("floor"));
+        let mut play = Play::new(set);
+        let model = with_a_board(person(old), is_skinned);
+        let a = play
+            .cast("A", model, Vec3::ZERO, vec3(0.0, 0.0, 5.0))
+            .unwrap();
+        let lies = play.lie(a, 0.5, vec3(1.5, 0.0, 0.0), vec3(1.5, 0.0, 0.9));
+        let side = play.roll(a, lies + 0.5, Lying::Left);
+        let up = play.stand(a, side + 0.5);
+        let film = play.ready(up + 0.5);
+        let board = |t: f32| -> Vec<Vec3> {
+            let scene = film.scene(t);
+            let id = scene.find("board").unwrap();
+            let world = scene.world_matrix(id);
+            match scene.pose(id) {
+                Some(g) if is_skinned => g.positions,
+                _ => (scene[id].as_mesh().unwrap().geometry.positions.iter())
+                    .map(|p| world.transform_point3(*p))
+                    .collect(),
+            }
+        };
+        let first = board(0.2);
+        let far = first.iter().map(|p| p.z).fold(9.0, f32::min);
+        assert!(
+            (-0.95..-0.8).contains(&far),
+            "it stands off at first: {far}"
+        );
+        let mut last = first.clone();
+        for i in 0..((up + 0.4) * 30.0) as usize {
+            let t = i as f32 / 30.0;
+            let now = board(t);
+            let low = now.iter().map(|p| p.y).fold(9.0, f32::min);
+            assert!(
+                low > -0.02,
+                "{old} {is_skinned}: {low} under the floor at {t}"
+            );
+            // It keeps its shape and does not jump.
+            let size = |b: &[Vec3]| b[0].distance(b[b.len() - 1]);
+            assert!((size(&now) - size(&first)).abs() < 1e-3);
+            if i > 0 {
+                let by = now.iter().zip(&last).map(|(a, b)| a.distance(*b));
+                let by = by.fold(0.0, f32::max) * 30.0;
+                assert!(
+                    by < 9.0,
+                    "{old} {is_skinned}: it jumps with {by} m/s at {t}"
+                );
+            }
+            last = now;
+        }
+    }
+}
+
+#[test]
+fn people_climb_around_what_sticks_out_and_into_low_rooms() {
+    let cast = |set: Scene| {
+        let mut play = Play::new(set);
+        let a = play.cast(
+            "A",
+            person(false),
+            vec3(-0.9, 0.0, 0.0),
+            vec3(5.0, 0.0, 0.0),
+        );
+        (play, a.unwrap())
+    };
+    let yard = |blocks: &[(Vec3, Vec3)]| {
+        let mut set = Scene::new();
+        for (size, at) in blocks {
+            let g = Geometry::cuboid(size.x, size.y, size.z);
+            set.add(Node::mesh(g, Material::default()).with_position(*at));
+        }
+        set
+    };
+    let floor = (vec3(12.0, 0.2, 12.0), vec3(0.0, -0.1, 0.0));
+    let hidden = |p: Vec3, (size, at): (Vec3, Vec3)| (p - at).abs().cmplt(size * 0.5 - 0.02).all();
+
+    // A roof that sticks out by 0.4 m
+    let rock = (vec3(1.6, 2.3, 2.4), vec3(1.3, 1.15, 0.0));
+    let roof = (vec3(2.0, 0.3, 2.4), vec3(1.1, 2.45, 0.0));
+    let (mut play, a) = cast(yard(&[floor, rock, roof]));
+    let up = play.scramble(a, 0.0, vec3(0.55, 2.6, 0.0));
+    let film = play.ready(up + 0.3);
+    let hips = bone(&film, "A", "hips", 0.0, up + 0.2);
+    assert!((hips.last().unwrap().y - 3.48).abs() < 0.05);
+    for name in [
+        "hips",
+        "chest",
+        "head",
+        "leftHand",
+        "rightHand",
+        "leftFoot",
+        "rightFoot",
+    ] {
+        for (i, p) in bone(&film, "A", name, 0.0, up).into_iter().enumerate() {
+            let is_in = hidden(p, rock) || hidden(p, roof);
+            assert!(
+                !is_in,
+                "{name} is in the rock at {} s: {p}",
+                i as f32 / 60.0
+            );
+        }
+        let speed = fastest(&film, "A", name);
+        let most = if name.starts_with(['l', 'r']) {
+            6.5
+        } else {
+            4.5
+        };
+        assert!(speed < most, "{name} jumps: {speed}");
+    }
+
+    // A trunk that goes on above the branch: up beside it
+    let mut set = yard(&[floor, (vec3(1.1, 0.14, 0.7), vec3(1.3, 1.93, 0.0))]);
+    let trunk = Geometry::cylinder(0.17, 0.2, 4.4, 24);
+    set.add(Node::mesh(trunk, Material::default()).at(0.8, 2.2, 0.0));
+    let (mut play, a) = cast(set);
+    let up = play.scramble(a, 0.0, vec3(1.45, 2.0, 0.0));
+    let film = play.ready(up + 0.3);
+    assert!((bone(&film, "A", "hips", up, up + 0.1)[0] - vec3(1.45, 2.88, 0.0)).length() < 0.06);
+    for name in ["hips", "head"] {
+        for p in bone(&film, "A", name, 0.0, up) {
+            let off = (p - vec3(0.8, p.y, 0.0)).length();
+            assert!(off > 0.22, "{name} is in the trunk at {p}");
+        }
+    }
+
+    // Under a roof of 1.2 m, and on in there
+    let block = (vec3(2.4, 1.6, 2.4), vec3(1.7, 0.8, 0.0));
+    let roof = (vec3(2.4, 0.1, 2.4), vec3(1.7, 2.85, 0.0));
+    let (mut play, a) = cast(yard(&[floor, block, roof]));
+    let up = play.scramble(a, 0.0, vec3(1.0, 1.6, 0.0));
+    let on = play.crawl(a, up, &[vec3(1.9, 1.6, 0.0)]);
+    let film = play.ready(on + 0.2);
+    for p in bone(&film, "A", "head", 0.0, on + 0.1) {
+        // The top of the hair is 16 cm above the bone.
+        assert!(p.x < 0.3 || p.y < 2.64, "the head is in the roof at {p}");
+    }
+    assert!((bone(&film, "A", "hips", on, on + 0.1)[0].x - 2.2).abs() < 0.35);
 }

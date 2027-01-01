@@ -9,6 +9,7 @@ use glam::{Mat3, Quat, Vec3, vec3};
 use super::actor::{Actor, Grip, Posture, SIDES};
 use super::gait::{Spot, along, ease, rounded, turned, yaw_of};
 use super::leap::{Face, Flight, Leap};
+use super::tricks::Stunt;
 use super::{Play, Role};
 use crate::{Geometry, Material, ModelInstance, Node, NodeId, Scene};
 
@@ -150,6 +151,12 @@ pub(super) struct Track {
 impl Track {
     /// The place, and how far it is raised, `0..1`.
     pub fn at(&self, time: f32) -> (f32, f32) {
+        self.goes(time, 0.0)
+    }
+
+    /// As [`Track::at`], but it is raised before it goes on, and comes down after that. `wait` is the part
+    /// of the time for each.
+    pub fn goes(&self, time: f32, wait: f32) -> (f32, f32) {
         let i = self.moves.partition_point(|m| m[0] <= time);
         let Some(m) = i.checked_sub(1).map(|i| self.moves[i]) else {
             return (self.moves.first().map_or(0.0, |m| m[2]), 0.0);
@@ -157,7 +164,8 @@ impl Track {
         let x = ((time - m[0]) / (m[1] - m[0])).clamp(0.0, 1.0);
         let goes = (m[3] - m[2]).abs() > 1e-4;
         let up = if goes { (x * PI).sin().powi(2) } else { 0.0 };
-        (m[2] + (m[3] - m[2]) * ease(x), up)
+        let on = ease((x - wait) / (1.0 - 2.0 * wait));
+        (m[2] + (m[3] - m[2]) * on, up)
     }
 }
 
@@ -239,6 +247,8 @@ pub(super) enum Kind {
     Leap(Leap),
     /// On a tree or a rock, up or down
     Scale(Arc<Face>, Four, bool),
+    /// Rolls, cartwheels, somersaults
+    Trick(Arc<Stunt>),
 }
 
 /// A time in which a move of the whole body has the pose.
@@ -342,6 +352,12 @@ impl Actor {
         self.bouts.iter().any(|b| is_up(b) && b.share(time) > 0.0)
     }
 
+    /// Whether it does a trick, in which the head is not always above the rest.
+    pub fn is_upside_down(&self, time: f32) -> bool {
+        let is = |b: &Bout| matches!(b.kind, Kind::Trick(_)) && b.share(time) > 0.0;
+        self.bouts.iter().any(is)
+    }
+
     /// How water draws the hair of someone who is in it.
     pub fn stream(&self, time: f32) -> Option<Vec3> {
         let bout = self.bouts.iter().rev().find(|b| b.share(time) > 0.3)?;
@@ -392,6 +408,7 @@ impl Actor {
                     let x = if *down { four.long - x } else { x };
                     self.scales(face, four, x, *down)
                 }
+                Kind::Trick(stunt) => self.tricks(stunt, time - bout.start),
                 Kind::Roll(spot, from, to) => {
                     let part = ease((time - bout.start) / 1.4);
                     self.rolled(&base, *spot, from + (to - from) * part, time)
@@ -987,8 +1004,18 @@ impl Play {
     /// Goes down on hands and knees, crawls over these places, about 0.5 m/s, and stays on its knees at
     /// the last one. [`Play::stand`] gets it up. A child under a table, a cat to look for, a tunnel.
     pub fn crawl(&mut self, role: Role, time: f32, places: &[Vec3]) -> f32 {
-        let time = self.stand(role, time);
         let start = self.actors[role.0].way.end().1;
+        // Someone who is on the knees already crawls on, if it is not back.
+        let last = self.actors[role.0].postures.last().copied();
+        let ahead = places.iter().find(|p| p.distance(start.at) > 0.05);
+        let goes_on = matches!(last, Some((_, _, Posture::Kneel(_))))
+            && ahead.is_some_and(|p| (*p - start.at).with_y(0.0).dot(start.front()) > 0.3);
+        let time = if goes_on {
+            let end = self.actors[role.0].way.end().0;
+            time.max(end).max(last.map_or(0.0, |l| l.1))
+        } else {
+            self.stand(role, time)
+        };
         let Some(first) = places.iter().find(|p| p.distance(start.at) > 0.05) else {
             return time;
         };
@@ -998,8 +1025,12 @@ impl Play {
             (b.scale, l.ankle.z + 2.0 * l.ball + l.shin * 0.99)
         };
         let ahead = (*first - start.at).with_y(0.0).normalize_or(Vec3::Z);
-        let time = self.actor(role).way.turn(time, yaw_of(ahead));
-        let down = self.kneel_here(role, time);
+        let down = if goes_on {
+            time
+        } else {
+            let time = self.actor(role).way.turn(time, yaw_of(ahead));
+            self.kneel_here(role, time)
+        };
         // The way of the knees, which are before the feet
         let start = self.actors[role.0].way.end().1;
         let line = rounded(start.at, places);

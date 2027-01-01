@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3, vec3};
 
-use super::actor::{Actor, lower};
+use super::actor::{Actor, Posture, lower};
 use super::gait::{Spot, ease, turned, yaw_of};
 use super::whole::{Bout, Four, Frame, Kind, Limb, axes, flat, sign};
 use super::{Play, Role};
@@ -131,6 +131,28 @@ pub(super) struct Face {
     front: Vec3,
     /// How many holds the feet go
     pub count: usize,
+    /// How far the body is pushed out by what sticks out above, at each hold
+    push: Vec<f32>,
+    /// The surface along the front at each 4 cm from the foot, with room for the feet
+    outline: Vec<f32>,
+    /// The room above is too low to stand in.
+    low: bool,
+}
+
+/// The distance of two heights of an outline
+const FINE: f32 = 0.04;
+
+impl Face {
+    /// Keeps something that moves before what sticks out, `near` from it, until it is `over` the top.
+    fn around(&self, p: Vec3, near: f32, over: f32, up: f32) -> Vec3 {
+        if self.outline.is_empty() {
+            return p;
+        }
+        let free = at(&self.outline, (p.y - self.middle[0].y) / FINE, lerp) - near;
+        let below = ease((self.middle[self.count].y + over + 0.04 - p.y) / 0.04);
+        let in_it = (p.dot(self.front) - free).max(0.0);
+        p - self.front * in_it * ease(up) * below
+    }
 }
 
 fn at<T: Copy>(list: &[T], i: f32, mix: impl Fn(T, T, f32) -> T) -> T {
@@ -327,46 +349,76 @@ impl Actor {
         let (l, scale) = (&self.build.legs, self.build.scale);
         let world = Quat::from_rotation_y(yaw_of(face.front));
         let s = four.body(time);
-        let n = face.count as f32;
+        // In steps of a foot, which are two holds
+        let left = (s - face.count as f32) * 0.5;
         let hold = |k: usize, i: f32| {
             at(&face.holds[k], i, |a, b, x| Hold {
                 place: a.place.lerp(b.place, x),
                 normal: a.normal.lerp(b.normal, x).normalize_or(-face.front),
             })
         };
-        let middle = at(&face.middle, s, Vec3::lerp) - face.front * 0.33 * scale;
-        let mut feet = [0, 1].map(|side| {
-            let (i, up) = four.tracks[side].at(time);
-            let h = hold(side, i);
-            // On what is level the whole foot, and else the toes
-            let level = ease((h.normal.y - 0.45) / 0.35);
-            // To the middle of what is round
-            let into = face.front * 0.4 - h.normal.with_y(0.0);
-            let into = into.normalize_or(face.front);
-            let toes = h.place - into * (l.ball + 0.045 * scale) + Vec3::Y * (l.ankle.y + 0.01);
-            let whole = h.place + Vec3::Y * l.ankle.y - face.front * l.ankle.z.abs();
-            let away = (h.normal.with_y(0.0) * 0.12 + Vec3::Y * 0.05) * up * scale;
-            Limb {
-                end: toes.lerp(whole, level) + away,
-                joint: Vec3::ZERO,
-                turn: world
-                    * Quat::from_rotation_y(
-                        turned(yaw_of(face.front), yaw_of(into)) * (1.0 - level),
-                    )
-                    * Quat::from_rotation_x((-0.25 + 0.4 * up) * (1.0 - level)),
-                bend: 0.0,
+        let middle_at = |s: f32| {
+            let push = at(&face.push, s, lerp);
+            at(&face.middle, s, Vec3::lerp) - face.front * (0.33 * scale + push)
+        };
+        let middle = middle_at(s);
+        // Around an edge a foot goes out, up and in again.
+        let wait = if face.outline.is_empty() { 0.0 } else { 0.22 };
+        let feet_at = |time: f32| {
+            [0, 1].map(|side| {
+                let (i, up) = four.tracks[side].goes(time, wait);
+                let h = hold(side, i);
+                // On what is level the whole foot, and else the toes
+                let level = ease((h.normal.y - 0.45) / 0.35);
+                // To the middle of what is round
+                let into = face.front * 0.4 - h.normal.with_y(0.0);
+                let into = into.normalize_or(face.front);
+                let toes = h.place - into * (l.ball + 0.045 * scale) + Vec3::Y * (l.ankle.y + 0.01);
+                let whole = h.place + Vec3::Y * l.ankle.y - face.front * l.ankle.z.abs();
+                let away = (h.normal.with_y(0.0) * 0.12 + Vec3::Y * 0.05) * up * scale;
+                let mut end = toes.lerp(whole, level) + away;
+                if up > 0.0 && !face.outline.is_empty() {
+                    end += Vec3::Y * 0.06 * up * scale;
+                }
+                let end = face.around(end, l.ball + 0.05 * scale, l.ankle.y, 2.5 * up);
+                Limb {
+                    end,
+                    joint: Vec3::ZERO,
+                    turn: world
+                        * Quat::from_rotation_y(
+                            turned(yaw_of(face.front), yaw_of(into)) * (1.0 - level),
+                        )
+                        * Quat::from_rotation_x((-0.25 + 0.4 * up) * (1.0 - level)),
+                    bend: 0.0,
+                }
+            })
+        };
+        let mut feet = feet_at(time);
+        // As high as the lower leg lets it. A foot that goes around an edge does not pull at once.
+        let mut high = 0.0;
+        for k in -6..=6 {
+            let time = time + k as f32 * 0.03;
+            let middle = middle_at(four.body(time));
+            let mut own = middle.y + l.ankle.y + 0.78 * l.leg();
+            for foot in &feet_at(time) {
+                let far = (foot.end - middle).with_y(0.0).length().min(0.7 * l.leg());
+                let most = foot.end.y + ((0.985 * l.leg()).powi(2) - far * far).sqrt();
+                own = lower(own, most, 0.03 * scale);
             }
-        });
-        // As high as the lower leg lets it
-        let mut high = middle.y + l.ankle.y + 0.78 * l.leg();
-        for foot in &feet {
-            let far = (foot.end - middle).with_y(0.0).length().min(0.7 * l.leg());
-            let most = foot.end.y + ((0.985 * l.leg()).powi(2) - far * far).sqrt();
-            high = lower(high, most, 0.03 * scale);
+            high += own / 13.0;
         }
+        // Into a low room on hands and knees
+        let creeps = if face.low {
+            ease((left + 1.6) / 1.5)
+        } else {
+            0.0
+        };
+        let knees = face.middle[face.count].y + 0.42 * l.leg();
+        high = lerp(high, high.min(knees), creeps);
         let hips = middle.with_y(high) - Vec3::Y * l.joint.y;
         // At the edge the body bends over it.
-        let over = ease((s - n + 2.4) / 1.4) * (1.0 - ease((s - n + 0.8) / 0.8));
+        let over = ease((left + 2.4) / 1.4) * (1.0 - ease((left + 0.8) / 0.8));
+        let over = over.max(1.5 * creeps);
         let sway = (four.tracks[0].at(time).1 - four.tracks[1].at(time).1) * -0.08;
         let turn = |part: f32| {
             world
@@ -387,8 +439,9 @@ impl Actor {
             let x = (way - h.normal * h.normal.dot(way)).normalize_or(Vec3::Y) * sign(side);
             let turn = axes(x, h.normal);
             let palm = vec3(sign(side) * 0.07, -0.03, 0.0) * scale;
+            let end = h.place - turn * palm + (h.normal * 0.1 + Vec3::NEG_Y * 0.02) * up * scale;
             Limb {
-                end: h.place - turn * palm + (h.normal * 0.1 + Vec3::NEG_Y * 0.02) * up * scale,
+                end: face.around(end, 0.06 * scale, -0.03, 24.0 * up),
                 joint: own + world * vec3(sign(side) * 0.55, -0.35, -0.3) * scale,
                 turn,
                 bend: 0.22 + 0.15 * (1.0 - flat),
@@ -401,7 +454,7 @@ impl Actor {
         let look = if down {
             0.5
         } else {
-            -0.35 + 0.6 * ease((s - n) * 0.5 + 1.0)
+            -0.35 + 0.6 * ease(left * 0.5 + 1.0)
         };
         let aside = 0.25 * (time * TAU * 0.21).sin() + if down { 0.6 } else { 0.0 };
         Frame {
@@ -416,6 +469,22 @@ impl Actor {
             feet,
         }
     }
+}
+
+/// The way to the foot of a climb, around what stands below `top`.
+fn around(start: Vec3, foot: Vec3, top: Vec3) -> Vec<Vec3> {
+    let (a, b) = ((start - top).with_y(0.0), (foot - top).with_y(0.0));
+    let by = turned(yaw_of(a), yaw_of(b));
+    let count = (by.abs() / 0.8) as usize;
+    let far = b.length() + 0.25;
+    let mut all: Vec<Vec3> = (1..=count)
+        .map(|i| {
+            let yaw = yaw_of(a) + by * i as f32 / (count + 1) as f32;
+            top.with_y(foot.y) + Quat::from_rotation_y(yaw) * Vec3::Z * far
+        })
+        .collect();
+    all.push(foot);
+    all
 }
 
 impl Play {
@@ -586,8 +655,10 @@ impl Play {
     }
 
     /// Climbs a tree, a rock or a wall without a ladder: from where someone is to `top`, a place to stand on
-    /// above, or down from there when `top` is below. Hands and feet find the surface of the set. It has to
-    /// be about upright, and `top` 0.3 to 0.6 m behind its upper edge.
+    /// above, or down from there when `top` is below. Hands and feet find the surface of the set, also around
+    /// a roof that sticks out up to half a meter. When a trunk goes on above, it climbs beside it. Where the
+    /// room above is too low to stand it ends on its knees, and can [`Play::crawl`] on. `top` is 0.3 to
+    /// 0.6 m behind the upper edge.
     pub fn scramble(&mut self, role: Role, time: f32, top: Vec3) -> f32 {
         let time = self.stand(role, time);
         let start = self.mark(role);
@@ -598,24 +669,37 @@ impl Play {
         } else {
             (start.at, top)
         };
-        let front = if down { -way } else { way };
-        let Some(face) = self.face(role, low, high, front) else {
+        let Some(face) = self.way_up(role, low, high, if down { -way } else { way }) else {
             // Nothing to hold: around it
             return self.actor(role).way.walk(time, &[top], 1.0);
         };
+        let front = face.front;
         let foot = face.middle[0] - front * 0.42 * self.actors[role.0].scale();
         let foot = foot.with_y(low.y);
         let edge = high;
         let (from, to) = if down { (edge, foot) } else { (foot, edge) };
         let time = if (start.at - from).with_y(0.0).length() > 0.04 {
-            self.actor(role).way.walk(time, &[from], 1.0)
+            let around = if down {
+                vec![from]
+            } else {
+                around(start.at, from, high)
+            };
+            self.actor(role).way.walk(time, &around, 1.0)
         } else {
             time
         };
         let time = self.actor(role).way.turn(time, yaw_of(front));
-        let four = Four::new(face.count as f32, 1.0, 0.62, true);
-        let (take, leave) = (1.0, 1.0);
+        // Slower around what sticks out
+        let beat = if face.outline.is_empty() { 0.7 } else { 1.1 };
+        let four = Four::new(face.count as f32, 2.0, beat, true);
+        let stays_low = face.low && !down;
+        let (take, leave) = (1.0, if stays_low { 1.4 } else { 1.0 });
         let end = time + take + four.long + leave;
+        if stays_low {
+            let begin = time + take + four.long - 0.8;
+            let kneels = (begin, begin + 0.7, Posture::Kneel(0.0));
+            self.actor(role).postures.push(kneels);
+        }
         let spot = |at: Vec3| Spot {
             at,
             yaw: yaw_of(front),
@@ -628,6 +712,28 @@ impl Play {
         self.begin_bout(role, Bout::new(time, end, (take, leave), kind));
         self.actor(role).way.rest(end);
         end
+    }
+
+    /// The holds on the side that is nearest to `front` and free above: around a trunk that goes on, for
+    /// example.
+    fn way_up(&self, role: Role, low: Vec3, high: Vec3, front: Vec3) -> Option<Face> {
+        let scale = self.actors[role.0].scale();
+        let is_free = |front: Vec3| {
+            let side = Vec3::Y.cross(front) * 0.17 * scale;
+            [0.35, 0.8, 1.3].iter().all(|y| {
+                [-1.0, 0.0, 1.0].iter().all(|x| {
+                    let from = high + side * *x - front * 0.9 + Vec3::Y * *y * scale;
+                    self.ground.wall(from, front * 0.95).is_none()
+                })
+            })
+        };
+        let ways = (0..19).map(|i| {
+            let by = ((i + 1) / 2) as f32 * if i % 2 == 0 { -1.0 } else { 1.0 };
+            Quat::from_rotation_y(by * 20f32.to_radians()) * front
+        });
+        ways.filter(|f| is_free(*f))
+            .find_map(|f| self.face(role, low, high, f))
+            .or_else(|| self.face(role, low, high, front))
     }
 
     /// The holds between two heights, for someone who looks to `front`.
@@ -652,7 +758,8 @@ impl Play {
                 .filter_map(|i| look(x * (1.0 - 0.08 * i as f32), y))
                 .find(|(p, _)| middle.is_none_or(|m| (*p - m.0).dot(front) < 0.2))
         };
-        let count = (tall / (0.33 * scale)).round().max(1.0) as usize;
+        // Two holds for each step
+        let count = 2 * (tall / (0.33 * scale)).round().max(1.0) as usize;
         let step = tall / count as f32;
         let edge = (0..60)
             .map(|i| high.y - 0.02 - 0.02 * i as f32)
@@ -678,6 +785,80 @@ impl Play {
             )
         };
         let reach = l.hips + build.shoulder.y + 0.32 * scale;
+        // What sticks out above, up to half a meter
+        let lines = (tall / FINE) as usize;
+        let line: Vec<f32> = (0..=lines)
+            .map(|i| {
+                let y = low.y + i as f32 * FINE;
+                look(0.0, y.max(low.y + 0.02).min(high.y - 0.02))
+                    .map_or(edge.0.dot(front), |p| p.0.dot(front))
+            })
+            .collect();
+        let out_to = |from: f32, to: f32| {
+            let i = |y: f32| ((y - low.y) / FINE).clamp(0.0, lines as f32) as usize;
+            line[i(from)..=i(to)]
+                .iter()
+                .copied()
+                .fold(f32::MAX, f32::min)
+        };
+        let surface = |y: f32| out_to(y, y);
+        let push: Vec<f32> = (0..=count)
+            .map(|i| {
+                let y = low.y + i as f32 * step;
+                if i == count {
+                    return 0.0;
+                }
+                let out = surface(y + 0.02) - out_to(y + 0.25 * scale, y + 1.75 * scale);
+                (out - 0.1 * scale).clamp(0.0, 0.5 * scale)
+            })
+            .collect();
+        let sticks_out = push.iter().any(|p| *p > 0.02);
+        // Right below what sticks out there is no room for a foot.
+        let foot_at = |y: f32| {
+            let is_free = |y: &f32| surface(*y) - out_to(*y, *y + l.ankle.y + 0.07) < 0.08 * scale;
+            (0..8)
+                .map(|k| y - k as f32 * FINE)
+                .find(|y| *y > high.y - 0.03 || is_free(y))
+                .unwrap_or(y)
+        };
+        // Hands take the edge of a roof when the wall below it is too far.
+        let hand_at = |i: usize, y: f32| {
+            let near = surface((i as f32).mul_add(step, low.y) + 0.02) - push[i] - 0.1 * scale;
+            let own = (i as f32).mul_add(step, low.y) + l.hips + build.shoulder.y - 0.25 * scale;
+            if push[i] > 0.12 && y > high.y - 0.03 && own < high.y + 0.1 * scale {
+                // The top is out of reach from out there.
+                return high.y - 0.07;
+            }
+            if push[i] < 0.12 || y > high.y - 0.03 || surface(y) - near < 0.2 * scale {
+                return y;
+            }
+            (0..18)
+                .map(|k| y + k as f32 * FINE)
+                .take_while(|y| *y < high.y + FINE)
+                .find(|y| *y > high.y - 0.03 || surface(*y) - near < 0.12 * scale)
+                .map_or(y, |y| y + 0.03)
+        };
+        let outline: Vec<f32> = if sticks_out {
+            let wide: Vec<f32> = (0..=lines)
+                .map(|i| {
+                    let y = low.y + i as f32 * FINE;
+                    out_to(y - 0.16, y + 0.12)
+                })
+                .collect();
+            (0..=lines)
+                .map(|i| {
+                    let part = &wide[i.saturating_sub(3)..=(i + 3).min(lines)];
+                    part.iter().sum::<f32>() / part.len() as f32
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let roof = (self.ground).between(
+            high,
+            high.y + 0.4,
+            high.y + self.actors[role.0].tall() + 0.15,
+        );
         let mut holds: [Vec<Hold>; 4] = Default::default();
         for i in 0..=count {
             let y = low.y + i as f32 * step;
@@ -686,7 +867,11 @@ impl Play {
                 hold_of.push(if k > 1 {
                     // No two holds are at the same height.
                     let own = 0.04 * ((i * 7 + k * 5) % 5) as f32 - 0.08;
-                    hold(x * 0.2 * scale, y + reach + own, 0.1 + 0.02 * k as f32)
+                    hold(
+                        x * 0.2 * scale,
+                        hand_at(i, y + reach + own),
+                        0.1 + 0.02 * k as f32,
+                    )
                 } else if i == 0 {
                     let place = edge.0.with_y(low.y) + side * x * 0.09 * scale - front * 0.02;
                     let near = see(x * 0.09 * scale, low.y + 0.15).map_or(place, |h| h.0);
@@ -695,7 +880,7 @@ impl Play {
                         normal: Vec3::Y,
                     }
                 } else {
-                    hold(x * 0.13 * scale, y, 0.12)
+                    hold(x * 0.13 * scale, foot_at(y), 0.12)
                 });
             }
         }
@@ -709,6 +894,9 @@ impl Play {
             middle,
             front,
             count,
+            push,
+            outline,
+            low: roof.is_some(),
         })
     }
 }

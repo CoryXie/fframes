@@ -4,7 +4,7 @@ use std::fmt;
 
 use rayon::prelude::*;
 
-use super::actor::{Goal, World};
+use super::actor::{Goal, Solid, World};
 use super::touch::{Part, parts};
 use super::{Film, Held, Role, Shot};
 use crate::{Finding, ModelInstance, NodeId, Renderer, Scene, Vec3};
@@ -196,7 +196,9 @@ impl Film {
         }
         // A face may leave the picture for a moment, and a step may touch.
         flaws.retain(|f| {
-            let least = match f.kind {
+            let least = match &f.kind {
+                // Somersaults are fast.
+                FlawKind::Inside { name, .. } if self.goes_high(name, f) => 0.05,
                 FlawKind::Small { .. } => 3.0,
                 FlawKind::Away => 4.0,
                 FlawKind::Floats { .. } => 0.15,
@@ -228,6 +230,12 @@ impl Film {
         });
         flaws.extend(set);
         self.seen(flaws)
+    }
+
+    /// Whether someone does a trick in the time of a flaw.
+    fn goes_high(&self, name: &str, flaw: &Flaw) -> bool {
+        let actor = self.play.actors.iter().find(|a| a.name == name);
+        actor.is_some_and(|a| a.needs_height(flaw.start))
     }
 
     /// Without what is before the begin, and with the times of the film.
@@ -318,8 +326,22 @@ impl Film {
             } else {
                 eyes - Vec3::Y * 0.35 * actor.scale()
             };
+            // The middle of the trunk, the head and the legs, where they go up high
+            let body: Vec<(Vec3, Vec3)> = if actor.needs_height(time) {
+                let solids = actor.solids(&scene, &places[i]).into_iter();
+                let is_arm = |s: &Solid| s.radius < 0.048 * actor.scale();
+                // Knees and feet are on the ground, and not in it.
+                let low = spot.at.y + 0.2 * actor.scale();
+                solids
+                    .filter(|s| !is_arm(s) && s.from.y.min(s.to.y) > low)
+                    .map(|s| (s.from, s.to))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for wall in walls {
-                if wall.holds(eyes) || wall.hides(low, eyes) {
+                let hits = |(a, b): &(Vec3, Vec3)| wall.holds(*b) || wall.hides(*a, *b);
+                if hits(&(low, eyes)) || body.iter().any(hits) {
                     found.push(FlawKind::Inside {
                         name: actor.name.clone(),
                         thing: wall.name.clone(),
@@ -390,6 +412,11 @@ impl Film {
             let far: Vec<&Vec3> = body.triangles.iter().map(|t| &t[0]).filter(off).collect();
             let step = (far.len() / 80).max(1);
             for (k, other) in bodies.iter().enumerate().filter(|(k, _)| *k != i) {
+                // Legs lie on those who carry them.
+                let (a, b) = (Role(i), Role(k));
+                if actors[i].rides_on(b, time) || actors[k].rides_on(a, time) {
+                    continue;
+                }
                 let near = far.iter().step_by(step).filter(|p| other.holds(***p));
                 if near.count() >= 2 {
                     found.push(FlawKind::Through {

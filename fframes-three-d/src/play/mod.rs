@@ -35,7 +35,7 @@ use talk::Said;
 pub use talk::{Line, SoundError, Subtitle};
 pub use touch::Dance;
 use touch::Torso;
-pub use tricks::{Bar, Exercise, Lift, Trick};
+pub use tricks::{Bar, Beam, BeamMove, Exercise, Lift, RingMove, Rings, Trick};
 #[cfg(not(target_arch = "wasm32"))]
 pub use voice::{Voice, VoiceError, Voices};
 pub use whole::{Ladder, Lying, Stroke};
@@ -162,6 +162,7 @@ pub struct Play {
     ground: Arc<Ground>,
     actors: Vec<Actor>,
     props: Vec<Prop>,
+    hung: Vec<tricks::Hung>,
     cuts: Vec<(f32, Shot)>,
     lines: Vec<Said>,
     bodies: Vec<Body>,
@@ -186,6 +187,7 @@ impl Play {
             set,
             actors: Vec::new(),
             props: Vec::new(),
+            hung: Vec::new(),
             cuts: Vec::new(),
             lines: Vec::new(),
             bodies: Vec::new(),
@@ -752,6 +754,7 @@ impl Film {
             (film.eyes[i], film.torsos[i]) = tracks;
         }
         film.shots = film.frame_all();
+        let near = film.neighbors(count);
         film.swings = (film.play.actors.iter().enumerate())
             .map(|(i, actor)| {
                 // How far the breast is from upright: then hair falls to the bed, and stays on it.
@@ -772,12 +775,42 @@ impl Film {
                         let top = near.then(|| ground.between(at, at.y - 0.05, at.y + 0.3));
                         top.flatten()
                     },
+                    |at, radius, time| {
+                        let k = (time * EYES).round() as usize;
+                        let all = near.get(k)?.iter().filter(|(who, _)| *who != i);
+                        let mut out = None;
+                        for limb in all.flat_map(|(_, limbs)| limbs) {
+                            let p = out.unwrap_or(at);
+                            out = limb.push(p, radius).or(out);
+                        }
+                        out
+                    },
                     |scene, at, time| actor.pose(scene, at, time, Some(&film)),
                 )
             })
             .collect();
         film.close_gaps();
         film
+    }
+
+    /// The bodies of all who are very near to someone, for each moment.
+    fn neighbors(&self, count: usize) -> Vec<Vec<(usize, Vec<actor::Solid>)>> {
+        let actors = &self.play.actors;
+        let mut all = vec![Vec::new(); count];
+        for (i, actor) in actors.iter().enumerate() {
+            let mut stage = Scene::new();
+            let at = actor.model.add_to(&mut stage, None);
+            for (k, now) in all.iter_mut().enumerate() {
+                let own = self.torsos[i][k].at;
+                let is_near =
+                    (0..actors.len()).any(|j| j != i && self.torsos[j][k].at.distance(own) < 1.1);
+                if is_near {
+                    actor.pose(&mut stage, &at, k as f32 / EYES, Some(self));
+                    now.push((i, actor.solids(&stage, &at)));
+                }
+            }
+        }
+        all
     }
 
     /// Measures how far each thing is from its new place when it changes hands.
@@ -894,6 +927,9 @@ impl Film {
             places.push(at);
         }
         self.falling.apply(&mut scene, time);
+        for rings in &self.play.hung {
+            rings.follow(&mut scene, &self.play, &places, time);
+        }
         for prop in &self.play.props {
             if let Some(bag) = &prop.bag {
                 bag.show(&mut scene, prop.node, time);

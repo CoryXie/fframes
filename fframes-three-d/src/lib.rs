@@ -150,9 +150,9 @@ pub use material::{
 };
 pub use math::{Aabb, Mat3, Mat4, Quat, Vec2, Vec3, Vec4, deg, euler, euler_deg, vec2, vec3, vec4};
 pub use play::{
-    Arm, Bar, Blow, CastError, Count, Dance, Exercise, Film, Flaw, FlawKind, Foot, Gesture, Hand,
-    Ladder, Lift, Line, Look, Lying, Music, Place, Play, Reply, Role, Shot, SoundError, Stroke,
-    Subtitle, Trick, Tune,
+    Arm, Bar, Beam, BeamMove, Blow, CastError, Count, Dance, Exercise, Film, Flaw, FlawKind, Foot,
+    Gesture, Hand, Ladder, Lift, Line, Look, Lying, Music, Place, Play, Reply, RingMove, Rings,
+    Role, Shot, SoundError, Stroke, Subtitle, Trick, Tune,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use play::{Voice, VoiceError, Voices};

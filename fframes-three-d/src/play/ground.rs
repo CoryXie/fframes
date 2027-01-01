@@ -16,6 +16,8 @@ pub(super) struct Ground {
     wide: Vec<u32>,
     /// All that is steep: walls, trunks, rocks
     walls: Vec<[Vec3; 3]>,
+    /// The lower sides of what is above: ceilings, boards, branches
+    roofs: Vec<[Vec3; 3]>,
 }
 
 /// A foot on the ground.
@@ -91,6 +93,9 @@ impl Ground {
                     if normal.y > 0.5 * normal.length() {
                         ground.add(t);
                     }
+                    if normal.y < -0.1 * normal.length() {
+                        ground.roofs.push(t);
+                    }
                     if normal.y.abs() < 0.9 * normal.length() {
                         ground
                             .walls
@@ -116,6 +121,20 @@ impl Ground {
                 self.cells.entry((x, z)).or_default().push(i);
             }
         }
+    }
+
+    /// The height of the lowest thing straight above a place.
+    pub fn roof(&self, from: Vec3) -> Option<f32> {
+        let over = |[a, b, c]: &[Vec3; 3]| {
+            let flat = |p: Vec3, q: Vec3| p.x * q.z - p.z * q.x;
+            let all = flat(*b - *a, *c - *a);
+            let u = flat(from - *a, *c - *a) / all;
+            let v = flat(*b - *a, from - *a) / all;
+            let y = a.y + (b.y - a.y) * u + (c.y - a.y) * v;
+            let is_in = u >= 0.0 && v >= 0.0 && u + v <= 1.0 && y > from.y;
+            is_in.then_some(y)
+        };
+        self.roofs.iter().filter_map(over).reduce(f32::min)
     }
 
     /// The first wall on a level line, with its normal.

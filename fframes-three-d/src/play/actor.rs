@@ -105,6 +105,26 @@ pub(super) struct Reach {
     pub grip: Grip,
 }
 
+/// A part of a body that hair does not go into: all that is nearer to a line than a radius.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Solid {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub radius: f32,
+}
+
+impl Solid {
+    /// Moves a place out that is too near.
+    pub fn push(&self, p: Vec3, near: f32) -> Option<Vec3> {
+        let way = self.to - self.from;
+        let x = (p - self.from).dot(way) / way.length_squared().max(1e-6);
+        let on = self.from + way * x.clamp(0.0, 1.0);
+        let out = p - on;
+        let radius = self.radius + near;
+        (out.length_squared() < radius * radius).then(|| on + out.normalize_or(Vec3::Y) * radius)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Posture {
     Stand,
@@ -254,6 +274,7 @@ impl Actor {
             shin: lower.distance(foot),
             ankle: vec3(foot.x, foot.y - ground, foot.z - hips.z),
             ball: ball.max(0.04),
+            toes: place("leftToes").map_or(0.0, |t| (t.y - ground).clamp(0.0, 0.06)),
         };
         let head = get("head");
         let scale = legs.leg() / 0.8;
@@ -518,6 +539,45 @@ impl Actor {
         self.build.breast
     }
 
+    /// The middle of a closed hand, in a scene in which it has its pose.
+    pub fn fist(&self, scene: &Scene, at: &ModelInstance, side: usize) -> Vec3 {
+        let bone = |name: &str| {
+            let id = self.model.bone(at, &format!("{}{name}", SIDES[side]));
+            scene.world_position(id.unwrap_or(at.root))
+        };
+        let (elbow, wrist) = (bone("LowerArm"), bone("Hand"));
+        wrist + (wrist - elbow).normalize_or(Vec3::NEG_Y) * 0.08 * self.build.scale
+    }
+
+    /// The trunk, the head and the limbs, in a scene in which it has its pose.
+    pub fn solids(&self, scene: &Scene, at: &ModelInstance) -> Vec<Solid> {
+        let scale = self.build.scale;
+        let place = |bone: &str| {
+            let id = self.model.bone(at, bone)?;
+            Some(scene.world_position(id))
+        };
+        let mut all = Vec::new();
+        let mut add = |from: Option<Vec3>, to: Option<Vec3>, radius: f32| {
+            if let (Some(from), Some(to)) = (from, to) {
+                let radius = radius * scale;
+                all.push(Solid { from, to, radius });
+            }
+        };
+        let neck = place("neck").or_else(|| place("head"));
+        add(place("hips"), place("chest").or(neck), 0.105);
+        add(place("chest"), neck, 0.095);
+        let up = self.torso(scene, at).turn * Vec3::Y * 0.09 * scale;
+        add(place("head"), place("head").map(|p| p + up), 0.095);
+        for side in SIDES {
+            let bone = |name: &str| place(&format!("{side}{name}"));
+            add(bone("UpperArm"), bone("LowerArm"), 0.045);
+            add(bone("LowerArm"), bone("Hand"), 0.035);
+            add(bone("UpperLeg"), bone("LowerLeg"), 0.07);
+            add(bone("LowerLeg"), bone("Foot"), 0.05);
+        }
+        all
+    }
+
     /// Places in the middle of a hand and its fingers, in a scene in which it has its pose.
     pub fn hand_places(&self, scene: &Scene, at: &ModelInstance, side: usize) -> Vec<Vec3> {
         let bones = [
@@ -678,9 +738,12 @@ impl Actor {
                 let sign = if side == 0 { 1.0 } else { -1.0 };
                 let ankle = l.ankle * vec3(sign, 1.0, 1.0);
                 let under = ((kneels - 0.5) * 2.0).clamp(0.0, 1.0);
-                let pivot = vec3(ankle.x, 0.0, ankle.z + l.ball);
+                let pivot = vec3(ankle.x, l.toes, ankle.z + l.ball);
                 let arm = Quat::from_rotation_x(pitch) * (ankle - pivot);
-                let lift = Vec3::Y * (ease(under) * (l.ankle.y + 0.045 * scale) + cushion);
+                let lies = ease(under) * (l.ankle.y + 0.045 * scale - 2.0 * l.toes);
+                // The tips of the toes do not go through the ground.
+                let tips = 0.06 * scale * (pitch - bent_toes(pitch, kneels)).sin();
+                let lift = Vec3::Y * (lies.max(tips - 0.6 * l.toes) + cushion);
                 foot.ankle = spot.at + spot.turn() * (pivot + arm + lift);
                 (foot.pitch, foot.yaw) = (pitch, spot.yaw);
                 foot.tilt = Quat::IDENTITY;
@@ -918,8 +981,8 @@ impl Actor {
                 &format!("{name}Foot"),
                 own * Quat::from_rotation_x(foot.pitch),
             );
-            let toes = foot.pitch.clamp(0.0, 1.0) * (1.0 - ease((kneels - 0.5) * 2.0));
-            let toes = own * Quat::from_rotation_x(foot.pitch - toes);
+            let toes = foot.pitch - bent_toes(foot.pitch, kneels);
+            let toes = own * Quat::from_rotation_x(toes);
             turn(scene, &format!("{name}Toes"), toes);
         }
 
@@ -1378,7 +1441,15 @@ impl Actor {
             (palm - spot.turn() * (hand * back), hand)
         };
         // Around the thigh, not through it
-        let out = spot.turn() * Vec3::X * sign * lap * (1.0 - lap) * 1.0 * self.build.scale;
+        let (from, to, _) = self.posture(time);
+        let kneels = [from, to].iter().any(|p| matches!(p, Posture::Kneel(_)));
+        // Someone may kneel beside.
+        let way = if kneels {
+            vec3(0.3 * sign, 0.0, 0.5)
+        } else {
+            vec3(sign, 0.0, 0.0)
+        };
+        let out = spot.turn() * way * lap * (1.0 - lap) * self.build.scale;
         let rest = (
             hangs.0.lerp(on_lap.0, lap) + out,
             hangs.1.slerp(on_lap.1, lap),
@@ -1523,6 +1594,11 @@ impl Actor {
 /// The lower one of two numbers, without a corner where they cross. It is a bit lower there.
 pub(super) fn lower(a: f32, b: f32, round: f32) -> f32 {
     a.min(b) - round * (-(a - b).abs() / round).exp().ln_1p()
+}
+
+/// How far the toes are bent up from a foot that stands on them, and not when it lies on its back.
+fn bent_toes(pitch: f32, kneels: f32) -> f32 {
+    pitch.clamp(0.0, 1.0) * (1.0 - ease((kneels - 0.5) * 2.0))
 }
 
 /// While someone sits down, the hands come to the lap at the end.

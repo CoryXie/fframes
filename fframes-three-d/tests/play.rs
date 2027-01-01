@@ -2814,3 +2814,334 @@ fn what_is_taken_off_goes_through_nobody() {
     assert!(close(false), "two bags in the same place are not found");
     assert!(!close(true), "a bag that is not worn is found");
 }
+
+/// How far a place is from a line between two others.
+fn off_line(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let way = b - a;
+    let x = ((p - a).dot(way) / way.length_squared()).clamp(0.0, 1.0);
+    p.distance(a + way * x)
+}
+
+#[test]
+fn toes_stay_over_the_ground_when_people_kneel() {
+    for old in [false, true] {
+        let mut play = Play::new(set().0);
+        let who = play.cast("A", person(old), vec3(-1.0, 0.0, 2.2), vec3(-1.0, 0.0, 9.0));
+        let who = who.unwrap();
+        let place = vec3(-1.0, 0.0, 2.1);
+        let down = play.kneel(who, 0.2, place, vec3(-1.0, 0.0, 9.0));
+        let end = play.stand(who, down + 0.3);
+        let film = play.ready(end + 0.2);
+        let stands = bone(&film, "A", "leftFoot", 0.0, 0.02)[0].y;
+        for name in ["leftFoot", "rightFoot"] {
+            let low = bone(&film, "A", name, 0.0, end)
+                .iter()
+                .map(|p| p.y)
+                .fold(9.0, f32::min);
+            assert!(
+                low > 0.3 * stands,
+                "{name} is at {low}, and stands at {stands}"
+            );
+        }
+        for name in ["leftToes", "rightToes"] {
+            let all = bone(&film, "A", name, 0.0, end);
+            let low = all.iter().map(|p| p.y).fold(9.0, f32::min);
+            assert!(
+                low > all[0].y - 0.004,
+                "{name} are at {low}, and stand at {}",
+                all[0].y
+            );
+        }
+    }
+}
+
+#[test]
+fn hair_goes_around_who_is_very_near() {
+    let mut play = Play::new(set().0);
+    let a = play.cast(
+        "A",
+        person(false),
+        vec3(-1.0, 0.0, 2.2),
+        vec3(5.0, 0.0, 2.2),
+    );
+    let b = play.cast("B", person(true), vec3(-2.6, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+    let end = play.piggyback(a.unwrap(), b.unwrap(), 0.2, &[vec3(1.0, 0.0, 2.4)]);
+    let film = play.ready(end);
+    let get = |who: &str, name: &str| bone(&film, who, name, 0.0, end);
+    let (hair, low, high) = (get("A", "hairEnd"), get("B", "hips"), get("B", "neck"));
+    let near = (0..hair.len()).map(|i| off_line(hair[i], low[i], high[i]));
+    let near = near.fold(9.0, f32::min);
+    assert!(near > 0.085, "the plait is in the other one: {near}");
+}
+
+#[test]
+fn people_are_thrown_from_one_to_another() {
+    for roof in [None, Some(2.35)] {
+        let mut set = set().0;
+        if let Some(y) = roof {
+            let top = Geometry::cuboid(8.0, 0.1, 8.0);
+            set.add(
+                Node::mesh(top, Material::default())
+                    .at(0.0, y + 0.05, 0.0)
+                    .named("roof"),
+            );
+        }
+        let mut play = Play::new(set);
+        let mut cast = |name: &str, old: bool, x: f32| {
+            let who = play.cast(name, person(old), vec3(x, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+            who.unwrap()
+        };
+        let (a, b, c) = (
+            cast("A", false, -2.6),
+            cast("B", true, -1.4),
+            cast("C", false, 2.0),
+        );
+        let end = play.throw_to(a, b, c, 0.2);
+        let film = play.ready(end + 0.3);
+        let get = |who: &str, name: &str| bone(&film, who, name, 0.0, end + 0.2);
+        let (up, head) = (get("B", "hips"), get("B", "head"));
+        let hands = [
+            ("A", "leftHand"),
+            ("A", "rightHand"),
+            ("C", "leftHand"),
+            ("C", "rightHand"),
+        ];
+        let hands = hands.map(|(w, n)| get(w, n));
+        let feet = ["leftFoot", "rightFoot"].map(|n| get("B", n));
+        let free: Vec<usize> = (0..up.len())
+            .filter(|i| feet[0][*i].y.min(feet[1][*i].y) > 0.16)
+            .collect();
+        // Nobody holds the body for a moment, and it goes from one to the other.
+        let held = |i: usize, k: usize| {
+            hands[k][i]
+                .distance(up[i])
+                .max(hands[k + 1][i].distance(up[i]))
+                < 0.27
+        };
+        let alone = free
+            .iter()
+            .filter(|i| !held(**i, 0) && !held(**i, 2))
+            .count();
+        let least = if roof.is_some() { 4 } else { 15 };
+        assert!((least..50).contains(&alone), "it flies for {alone}");
+        assert!(held(free[0] + 5, 0) && held(free[free.len() - 6], 2));
+        let highest = head.iter().map(|p| p.y).fold(0.0, f32::max);
+        // The top of the hair is 16 cm above the bone.
+        assert!(
+            highest + 0.16 < roof.unwrap_or(9.0),
+            "the head is at {highest}"
+        );
+        assert!(up.last().unwrap().distance(up[0]) > 0.5);
+        assert!((feet[0].last().unwrap().y - 0.07).abs() < 0.02);
+        for (who, most) in [("A", 60.0), ("B", 75.0), ("C", 60.0)] {
+            for w in get(who, "hips").windows(3) {
+                let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
+                assert!(jerk < most, "{who} jerks with {jerk} at {}", w[1]);
+            }
+            for name in ["head", "leftHand", "rightFoot"] {
+                let speed = fastest(&film, who, name);
+                assert!(speed < 7.0, "{name} of {who} jumps: {speed}");
+            }
+        }
+        let flaws = kinds(&film);
+        let is_bad = |k: &FlawKind| {
+            matches!(
+                k,
+                FlawKind::Together { .. } | FlawKind::Through { .. } | FlawKind::Inside { .. }
+            )
+        };
+        assert!(!flaws.iter().any(is_bad), "{flaws:?}");
+    }
+}
+
+#[test]
+fn tricks_below_a_low_roof_are_found() {
+    let hits = |high: f32| {
+        let mut set = set().0;
+        let top = Geometry::cuboid(8.0, 0.1, 8.0);
+        set.add(
+            Node::mesh(top, Material::default())
+                .at(0.0, high + 0.05, 0.0)
+                .named("roof"),
+        );
+        let mut play = Play::new(set);
+        let a = play.cast(
+            "A",
+            person(false),
+            vec3(-2.0, 0.0, 2.2),
+            vec3(5.0, 0.0, 2.2),
+        );
+        let end = play.trick(a.unwrap(), 0.2, Trick::DoubleBackflip);
+        let flaws = kinds(&play.ready(end));
+        flaws.iter().any(|k| matches!(k, FlawKind::Inside { .. }))
+    };
+    assert!(hits(2.3), "nobody says that the roof is too low");
+    assert!(!hits(3.4));
+}
+
+#[test]
+fn people_hold_themselves_on_rings() {
+    for old in [false, true] {
+        let rings = Rings::new(vec3(-2.0, 0.0, 2.0), Vec3::Z, 2.2, 3.6);
+        let mut set = set().0;
+        rings.add_to(&mut set, 0.0, &Material::default());
+        let mut play = Play::new(set);
+        let a = play.cast("A", person(old), vec3(-3.0, 0.0, 2.0), vec3(5.0, 0.0, 2.0));
+        let moves = [RingMove::LSit(0.8), RingMove::Cross(0.8)];
+        let end = play.on_rings(a.unwrap(), 0.2, &rings, &moves);
+        let film = play.ready(end + 0.3);
+        let get = |name: &str| bone(&film, "A", name, 0.0, end + 0.2);
+        let (hips, chest) = (get("hips"), get("chest"));
+        let hands = ["leftHand", "rightHand"].map(get);
+        let feet = ["leftFoot", "rightFoot"].map(get);
+        let highest = hips.iter().map(|p| p.y).fold(0.0, f32::max);
+        assert!(highest > 2.05, "it is not above the rings: {highest}");
+        let apart = (0..hips.len()).map(|i| hands[0][i].distance(hands[1][i]));
+        assert!(apart.fold(0.0, f32::max) > 1.1, "no cross");
+        let sits = |i: &usize| (feet[0][*i] - hips[*i]).with_y(0.0).length() > 0.65;
+        assert!((0..hips.len()).filter(sits).count() > 40, "no L");
+        // A hand has its ring while the feet are free.
+        let free: Vec<usize> = (0..hips.len())
+            .filter(|i| feet[0][*i].y.min(feet[1][*i].y) > 0.3)
+            .collect();
+        for i in free[20..free.len() - 30].iter().step_by(6) {
+            let scene = film.scene(*i as f32 / 60.0);
+            let is_ring = |n: &Node| n.name.as_deref() == Some("ring");
+            let all = scene.nodes().filter(|(_, n)| is_ring(n));
+            let all: Vec<Vec3> = all.map(|(id, _)| scene.world_position(id)).collect();
+            for hand in &hands {
+                let near = all.iter().map(|r| r.distance(hand[*i])).fold(9.0, f32::min);
+                assert!(near < 0.21, "a ring is {near} from its hand");
+            }
+        }
+        for w in hips.windows(3) {
+            let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
+            assert!(jerk < 100.0, "it jerks with {jerk} at {}", w[1]);
+        }
+        assert!((hips.last().unwrap().y - 0.87).abs() < 0.03);
+        assert!(chest.iter().all(|p| (p.z - 2.0).abs() < 0.3));
+        let flaws = kinds(&film);
+        let is_bad = |k: &FlawKind| matches!(k, FlawKind::Through { .. } | FlawKind::Set(_));
+        assert!(!flaws.iter().any(is_bad), "{flaws:?}");
+    }
+}
+
+#[test]
+fn people_balance_on_a_beam() {
+    for old in [false, true] {
+        let beam = Beam::new(vec3(-2.8, 0.0, 2.0), vec3(2.8, 0.0, 2.0), 0.4);
+        let mut set = set().0;
+        beam.add_to(&mut set, 0.0, &Material::default());
+        let mut play = Play::new(set);
+        let a = play.cast("A", person(old), vec3(-3.7, 0.0, 2.4), vec3(5.0, 0.0, 2.4));
+        let moves = [BeamMove::Cartwheel, BeamMove::Turn];
+        let end = play.balance(a.unwrap(), 0.2, &beam, &moves);
+        let film = play.ready(end + 0.3);
+        let get = |name: &str| bone(&film, "A", name, 0.0, end + 0.2);
+        let (hips, head) = (get("hips"), get("head"));
+        let feet = ["leftFoot", "rightFoot"].map(get);
+        let mut on = 0;
+        for foot in &feet {
+            for w in foot.windows(2) {
+                // A foot that stands up there: its middle is over the beam.
+                let stands = w[0].distance(w[1]) < 2e-4 && w[0].y > 0.35;
+                if stands {
+                    on += 1;
+                    assert!(
+                        (w[0].z - 2.0).abs() < 0.085,
+                        "a foot is beside it: {}",
+                        w[0]
+                    );
+                    assert!((w[0].y - 0.47).abs() < 0.02, "a foot is at {}", w[0]);
+                    assert!(w[0].x.abs() < 2.85);
+                }
+            }
+        }
+        assert!(on > 400, "on the beam for {on}");
+        assert!(
+            (0..hips.len()).any(|i| head[i].y < hips[i].y - 0.3),
+            "no cartwheel"
+        );
+        let far = hips.iter().map(|p| p.x).fold(-9.0, f32::max);
+        assert!(far > 1.5, "it only gets to {far}");
+        let last = hips.last().unwrap();
+        assert!(
+            last.x < -2.9 && (last.y - 0.87).abs() < 0.03,
+            "it ends at {last}"
+        );
+        for name in ["hips", "head", "leftHand", "leftFoot"] {
+            let speed = fastest(&film, "A", name);
+            // The arms swing so fast for the jump onto it.
+            assert!(speed < 9.0, "{name} jumps: {speed}");
+        }
+        let flaws = kinds(&film);
+        let is_bad = |k: &FlawKind| matches!(k, FlawKind::Floats { .. } | FlawKind::Inside { .. });
+        assert!(!flaws.iter().any(is_bad), "{flaws:?}");
+    }
+}
+
+#[test]
+fn people_build_a_pyramid() {
+    let mut play = Play::new(set().0);
+    let all: Vec<Role> = (0..6)
+        .map(|i| {
+            let at = vec3(-2.5 + 0.9 * i as f32, 0.0, if i < 3 { 1.6 } else { -1.2 });
+            let who = play.cast(
+                &format!("P{i}"),
+                person(i % 2 == 0),
+                at,
+                vec3(0.0, 0.0, 9.0),
+            );
+            who.unwrap()
+        })
+        .collect();
+    let rows: [&[Role]; 3] = [&all[..3], &all[3..5], &all[5..]];
+    let place = vec3(0.0, 0.0, 2.6);
+    let end = play.pyramid(&rows, 0.2, place, vec3(0.0, 0.0, 9.0), 1.0);
+    let film = play.ready(end + 0.2);
+    let hips: Vec<Vec<Vec3>> = (0..6)
+        .map(|i| bone(&film, &format!("P{i}"), "hips", 0.0, end + 0.1))
+        .collect();
+    // When the last one is up, each row is on the one below.
+    let top = (0..hips[5].len()).max_by(|a, b| hips[5][*a].y.total_cmp(&hips[5][*b].y));
+    let top = top.unwrap();
+    for (low, high) in [(0, 3), (1, 3), (1, 4), (2, 4), (3, 5), (4, 5)] {
+        let by = hips[high][top].y - hips[low][top].y;
+        assert!((0.4..0.75).contains(&by), "P{high} is {by} over P{low}");
+    }
+    let t = top as f32 / 60.0;
+    for (i, below) in [(3, [0, 1]), (4, [1, 2]), (5, [3, 4])] {
+        for side in ["left", "right"] {
+            let knee = bone(
+                &film,
+                &format!("P{i}"),
+                &format!("{side}LowerLeg"),
+                t,
+                t + 0.02,
+            )[0];
+            let near = below.map(|k| {
+                let get = |n: &str| bone(&film, &format!("P{k}"), n, t, t + 0.02)[0];
+                off_line(knee, get("hips"), get("chest"))
+            });
+            let near = near[0].min(near[1]);
+            assert!(
+                (0.1..0.24).contains(&near),
+                "a knee of P{i} is {near} from a back"
+            );
+        }
+    }
+    for (i, hips) in hips.iter().enumerate() {
+        let name = format!("P{i}");
+        for part in ["hips", "head", "leftHand", "rightFoot"] {
+            let speed = fastest(&film, &name, part);
+            assert!(speed < 5.5, "{part} of {name} jumps: {speed}");
+        }
+        assert!(
+            (hips.last().unwrap().y - 0.87).abs() < 0.03,
+            "{name} does not stand"
+        );
+    }
+    let flaws = kinds(&film);
+    let is_bad = |k: &FlawKind| matches!(k, FlawKind::Through { .. });
+    assert!(!flaws.iter().any(is_bad), "{flaws:?}");
+}

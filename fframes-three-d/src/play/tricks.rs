@@ -15,14 +15,22 @@ use super::whole::{Bout, Frame, Kind, Limb, flat, sign};
 use super::{Hand, Play, Role};
 
 mod bar;
+mod beam;
 mod lift;
 mod pair;
+mod pyramid;
+mod rings;
 
+use bar::Grasp;
 pub use bar::{Bar, Exercise};
-use bar::{Grasp, arm_way};
+pub use beam::{Beam, BeamMove};
+pub(super) use beam::{around, to_line};
 pub use lift::Lift;
 pub(super) use lift::Lifted;
 pub(super) use pair::Bears;
+pub(super) use pyramid::Stack;
+pub(super) use rings::Hung;
+pub use rings::{RingMove, Rings};
 
 const G: f32 = 9.81;
 /// Samples of the way in a second
@@ -166,6 +174,8 @@ pub(super) struct Stunt {
     belly: Option<(f32, f32)>,
     /// The way down is that up in a mirror, or the same way back. This is the middle.
     middle: Option<f32>,
+    /// All limbs are on one line, on a beam.
+    line: bool,
     /// How far it flies
     far: f32,
     /// A cartwheel turns to the side, to the left with 1 and to the right with -1.
@@ -258,6 +268,7 @@ impl Stunt {
             grasp: None,
             belly: None,
             middle: None,
+            line: false,
             far: 0.0,
             side: None,
             spot,
@@ -743,6 +754,11 @@ impl Stunt {
                     }
                     place
                 };
+                if self.line {
+                    // The middle of a hand is before the wrist.
+                    let off = l.ankle.z + 0.4 * l.ball - 0.07 * scale;
+                    h.place.z = feet[0].z + if h.limb > 1 { off - l.ankle.z } else { 0.0 };
+                }
                 if h.limb > 1 {
                     hand = Some(h.place);
                 }
@@ -775,7 +791,7 @@ impl Stunt {
                 let place = if h.limb < 2 {
                     sole(build, h, time).0
                 } else if let Some(g) = self.holds_bar(h) {
-                    let arm = arm_way(parts.roots[h.limb], parts.ends[h.limb]);
+                    let arm = (parts.roots[h.limb], parts.ends[h.limb]);
                     g.hand(h.limb - 2, parts.turns[0], arm, scale).0
                 } else {
                     h.place
@@ -922,7 +938,7 @@ impl Stunt {
                 let place = if h.limb < 2 {
                     sole(build, h, time).0
                 } else if let Some(g) = self.holds_bar(h) {
-                    let arm = arm_way(parts.roots[h.limb], parts.ends[h.limb]);
+                    let arm = (parts.roots[h.limb], parts.ends[h.limb]);
                     g.hand(h.limb - 2, parts.turns[0], arm, build.scale).0
                 } else {
                     h.place
@@ -1049,7 +1065,7 @@ impl Actor {
                     sole(build, h, time)
                 } else if let Some(g) = stunt.holds_bar(h) {
                     close = 1.0;
-                    g.hand(side, low, arm_way(parts.roots[n], parts.ends[n]), scale)
+                    g.hand(side, low, (parts.roots[n], parts.ends[n]), scale)
                 } else {
                     let out = match stunt.side {
                         // Fingers away from where it goes
@@ -1100,7 +1116,11 @@ impl Play {
         let world = from.turn();
         let own = |p: Vec3| world.inverse() * (p - from.at);
         let feet = [0, 1].map(|s| own(self.actors[role.0].way.foot(s, f32::MAX).ankle));
+        let line = stunt.line;
         let ground = |p: Vec3| {
+            if line {
+                return 0.0;
+            }
             let at = from.at + world * p;
             let y = self.ground.between(at, from.at.y - 0.3, from.at.y + 0.3);
             y.map_or(0.0, |y| y - from.at.y)

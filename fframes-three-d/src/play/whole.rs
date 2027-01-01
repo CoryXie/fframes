@@ -10,7 +10,7 @@ use super::actor::{Actor, Grip, Posture, SIDES};
 use super::gait::{Spot, along, ease, rounded, turned, yaw_of};
 use super::leap::{Face, Flight, Leap};
 use super::touch::Torso;
-use super::tricks::{Bears, Lifted, Stunt};
+use super::tricks::{Bears, Lifted, Stack, Stunt};
 use super::{Play, Role};
 use crate::{Geometry, Material, ModelInstance, Node, NodeId, Scene};
 
@@ -127,7 +127,7 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    fn mix(self, to: Self, part: f32) -> Self {
+    pub fn mix(self, to: Self, part: f32) -> Self {
         let both = |a: [Limb; 2], b: [Limb; 2]| [a[0].mix(b[0], part), a[1].mix(b[1], part)];
         let mut turns = self.turns;
         for (a, b) in turns.iter_mut().zip(to.turns) {
@@ -255,8 +255,12 @@ pub(super) enum Kind {
     /// On the back of someone, which is so deep
     Rides(Role, f32),
     /// Below and above in a lift
-    Lifts(Arc<Lifted>),
-    Lifted(Role, Arc<Lifted>),
+    Lifts(usize, Arc<Lifted>),
+    Lifted(Arc<Lifted>),
+    /// On a beam
+    Balances,
+    /// In a pyramid
+    Stacks(Arc<Stack>),
 }
 
 /// A time in which a move of the whole body has the pose.
@@ -366,10 +370,20 @@ impl Actor {
         self.bouts.iter().any(is)
     }
 
+    /// Whether it does what needs free height: a trick, or in the hands or on the back of others.
+    pub fn needs_height(&self, time: f32) -> bool {
+        let is = |b: &Bout| matches!(b.kind, Kind::Trick(_) | Kind::Lifted(_) | Kind::Stacks(_));
+        (self.bouts.iter()).any(|b| is(b) && b.share(time) > 0.5)
+    }
+
     /// Whether it is on the back or in the hands of someone at a time.
     pub fn rides_on(&self, role: Role, time: f32) -> bool {
-        let is =
-            |b: &Bout| matches!(b.kind, Kind::Rides(on, _) | Kind::Lifted(on, _) if on == role);
+        let is = |b: &Bout| match &b.kind {
+            Kind::Rides(on, _) => *on == role,
+            Kind::Lifted(plan) => plan.is_held_by(role),
+            Kind::Stacks(stack) => stack.members.contains(&role),
+            _ => false,
+        };
         self.bouts.iter().any(|b| is(b) && b.share(time) > 0.0)
     }
 
@@ -437,8 +451,10 @@ impl Actor {
                 }
                 Kind::Trick(stunt) => self.tricks(stunt, time - bout.start),
                 Kind::Bears(bears) => self.bears(&base, *bears, time),
-                Kind::Lifts(plan) => self.lifts(&base, plan, time),
-                Kind::Lifted(_, plan) => self.lifted(plan, time),
+                Kind::Lifts(who, plan) => self.lifts(&base, plan, *who, time),
+                Kind::Lifted(plan) => self.lifted(plan, time),
+                Kind::Balances => self.balances(&base, time),
+                Kind::Stacks(stack) => stack.at(time),
                 Kind::Rides(role, back) => match torso(*role) {
                     Some(on) => self.rides(&on, *back),
                     None => base,
@@ -1023,8 +1039,12 @@ impl Play {
         if let Some(last) = bouts.last_mut()
             && last.end > bout.start
         {
-            last.end = bout.start + bout.fades.0;
-            last.fades.1 = 0.0;
+            // A jump has the arms of what was before, until that has faded.
+            let goes_on = bout.fades.0 == 0.0 && matches!(last.kind, Kind::Balances);
+            if !goes_on {
+                last.end = bout.start + bout.fades.0;
+                last.fades.1 = 0.0;
+            }
         }
         bouts.push(bout);
     }
@@ -1113,7 +1133,7 @@ impl Play {
         end
     }
 
-    fn kneel_here(&mut self, role: Role, time: f32) -> f32 {
+    pub(super) fn kneel_here(&mut self, role: Role, time: f32) -> f32 {
         let actor = &self.actors[role.0];
         let spot = actor.way.end().1;
         let place = spot.at - spot.front() * actor.before_seat(Posture::Kneel(0.0));

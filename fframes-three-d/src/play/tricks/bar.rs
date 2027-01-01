@@ -6,7 +6,7 @@ use glam::{Quat, Vec3, vec3};
 
 use super::{Hold, Pose, Script, Stunt};
 use crate::play::gait::{Spot, ease, yaw_of};
-use crate::play::whole::{flat, sign};
+use crate::play::whole::{axes, flat, sign};
 use crate::play::{Play, Role};
 use crate::{Geometry, Material, Node, NodeId, Scene};
 
@@ -70,11 +70,27 @@ pub(super) struct Grasp {
     pub wide: f32,
     /// The hands come from above, and not from below.
     pub is_low: bool,
+    /// Each hand has a ring, which goes to the side with it.
+    pub is_ring: bool,
 }
 
 impl Grasp {
-    /// The wrist and the turn of a hand. `hips` is the turn of the body, and `arm` where the arm points to.
-    pub fn hand(&self, side: usize, hips: Quat, arm: Vec3, scale: f32) -> (Vec3, Quat) {
+    /// The wrist and the turn of a hand. `hips` is the turn of the body, and the arm goes from one place
+    /// to another one.
+    pub fn hand(
+        &self,
+        side: usize,
+        hips: Quat,
+        (from, to): (Vec3, Vec3),
+        scale: f32,
+    ) -> (Vec3, Quat) {
+        let arm = arm_way(from, to);
+        if self.is_ring {
+            let x = sign(side);
+            let out = (Vec3::X * x + Vec3::Y * 0.3).reject_from_normalized(arm);
+            let turn = axes(arm * x, out.normalize_or(Vec3::Y));
+            return (self.at.with_x(to.x) - arm.with_x(0.0) * 0.08 * scale, turn);
+        }
         let on = self.at + Vec3::X * sign(side) * self.wide;
         if self.is_low {
             let turn = hips * Quat::from_rotation_x(0.5) * flat(side);
@@ -326,7 +342,7 @@ impl Stunt {
 }
 
 /// Where the arm of a pose points to, as [`Stunt::parts`] has it.
-pub(super) fn arm_way(from: Vec3, to: Vec3) -> Vec3 {
+fn arm_way(from: Vec3, to: Vec3) -> Vec3 {
     (to - from).normalize_or(Vec3::Y)
 }
 
@@ -376,6 +392,7 @@ impl Play {
             at: vec3(0.0, high, back),
             wide: wide + if is_low { 0.07 * scale } else { 0.0 },
             is_low,
+            is_ring: false,
         };
         let stunt = Stunt::on_bar(exercise, spot, grasp);
         self.perform_stunt(role, time, stunt)

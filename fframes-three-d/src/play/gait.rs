@@ -2,6 +2,7 @@
 //! a foot that stands never slides.
 
 use super::ground::{Ground, Sole};
+use super::tricks::{around, to_line};
 use glam::{Quat, Vec3};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -19,6 +20,8 @@ pub(super) struct Sizes {
     pub ankle: Vec3,
     /// The ball of the foot in front of the ankle.
     pub ball: f32,
+    /// How high the joint of the toes is over the ground.
+    pub toes: f32,
 }
 
 impl Sizes {
@@ -125,6 +128,8 @@ pub(super) struct Way {
     runs: Vec<(f32, f32, f32, f32)>,
     /// The foot that has to go on, when it did not stop
     next: Option<usize>,
+    /// A beam on which both feet are on one line: a place on it and its direction
+    pub line: Option<(Vec3, Vec3)>,
     ground: Arc<Ground>,
 }
 
@@ -142,6 +147,7 @@ impl Way {
             last,
             runs: Vec::new(),
             next: None,
+            line: None,
             ground,
         }
     }
@@ -159,6 +165,19 @@ impl Way {
             .unwrap_or(at.y)
     }
 
+    /// Where a foot is for a body at a spot.
+    fn sole(&self, spot: Spot, side: usize) -> Sole {
+        let Some(line) = self.line else {
+            return self.ground.sole(spot, side, &self.sizes);
+        };
+        let middle = self.ankle(side) + Vec3::Z * 0.4 * self.sizes.ball;
+        let off = to_line(spot.at + spot.turn() * middle, line);
+        Sole::flat(Spot {
+            at: (spot.at + off).with_y(line.0.y),
+            ..spot
+        })
+    }
+
     /// Something else than the feet brings the body along these spots. At the end the feet are there.
     pub fn carried(&mut self, keys: &[(f32, Spot)]) {
         for (time, spot) in keys {
@@ -170,7 +189,7 @@ impl Way {
         }
         let (time, spot) = self.end();
         for side in 0..2 {
-            let to = self.ground.sole(spot, side, &self.sizes);
+            let to = self.sole(spot, side);
             self.steps.push(Step {
                 side,
                 start: time - 0.02,
@@ -202,7 +221,7 @@ impl Way {
         let long = (0.3 + 0.1 * far).clamp(0.42, 0.68);
         let lands = now + long;
         let yaw = self.end().1.yaw + turned(self.end().1.yaw, yaw_of(front));
-        let sole = self.ground.sole(Spot { at: to, yaw }, side, &self.sizes);
+        let sole = self.sole(Spot { at: to, yaw }, side);
         self.steps.push(Step {
             side,
             start: now - 0.2,
@@ -268,7 +287,7 @@ impl Way {
         };
         for spot in spots.iter().chain(stops.then_some(end)) {
             let from = self.last[side];
-            let to = self.ground.sole(spot.spot, side, &self.sizes);
+            let to = self.sole(spot.spot, side);
             let mut step = Step {
                 side,
                 start: now - early,
@@ -294,7 +313,7 @@ impl Way {
     /// One step of one foot, for dances. The body goes to the middle between the feet.
     pub fn one(&mut self, time: f32, side: usize, spot: Spot, seconds: f32) -> f32 {
         let now = self.wait(time);
-        let to = self.ground.sole(spot, side, &self.sizes);
+        let to = self.sole(spot, side);
         self.put(now, side, to, seconds, None)
     }
 
@@ -414,7 +433,7 @@ impl Way {
             let s = length * i / count;
             let (mut place, yaw) = at(s);
             place.y = ground.height(s);
-            let to = self.ground.sole(Spot { at: place, yaw }, side, &self.sizes);
+            let to = self.sole(Spot { at: place, yaw }, side);
             let mut step = Step {
                 side,
                 start: (lands - air - before).max(now - early),
@@ -452,7 +471,7 @@ impl Way {
         // The other foot comes along.
         let (mut place, yaw) = at(length);
         place.y = ground.height(length);
-        let to = self.ground.sole(Spot { at: place, yaw }, side, &self.sizes);
+        let to = self.sole(Spot { at: place, yaw }, side);
         let end = lands + 0.3;
         // It has left the ground before the last foot lands.
         let mut step = Step {
@@ -747,8 +766,18 @@ impl Way {
         };
         let height = from.y + rise * high + raised * s.lift;
         let tilt = |sole: Sole| Quat::from_rotation_arc(Vec3::Y, sole.up);
+        // One foot before the other one goes around it.
+        let aside = if self
+            .line
+            .is_some_and(|l| (l.0.y - s.to.spot.at.y).abs() < 1e-4)
+        {
+            let out = if s.side == 0 { Vec3::X } else { Vec3::NEG_X };
+            s.from.spot.turn() * out * around(x) * 0.11 * self.sizes.leg()
+        } else {
+            Vec3::ZERO
+        };
         Foot {
-            ankle: from.lerp(to, way).with_y(height),
+            ankle: from.lerp(to, way).with_y(height) + aside,
             yaw: s.from.spot.yaw + turned(s.from.spot.yaw, s.to.spot.yaw) * way,
             tilt: tilt(s.from).slerp(tilt(s.to), way),
             pitch: up + (down - up) * ease(x * 1.1),
@@ -985,6 +1014,7 @@ mod tests {
             shin: 0.38,
             ankle: vec3(0.09, 0.07, 0.0),
             ball: 0.12,
+            toes: 0.03,
         };
         let start = Spot {
             at: Vec3::ZERO,

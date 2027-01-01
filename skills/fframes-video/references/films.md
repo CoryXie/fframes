@@ -184,6 +184,10 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | `leapfrog(a, below, t)` | a runs up and goes over the back of the other one |
 | `piggyback(a, rider, t, &[place, ..])` | a carries the rider on the back over these places |
 | `lift(a, b, t, Lift::Around(1))` | a lifts b at the waist and swings them around. Also `High(seconds)` and `Toss(n)`: into the air and caught |
+| `throw_to(a, b, c, t)` | a throws b to c, who catches them from behind, 1.7 m away |
+| `pyramid(&[&[a, b, c], &[d, e], &[f]], t, place, toward, seconds)` | on hands and knees, row on row, each with one less; the last one cheers |
+| `on_rings(who, t, &rings, &[RingMove::LSit(1.0)])` | pulls up over `Rings`, holds `Support(s)`, `LSit(s)` or `Cross(s)`, and comes down |
+| `balance(who, t, &beam, &[BeamMove::Cartwheel])` | gets on a `Beam`, walks to its end and jumps down. Also `Turn`: back from here |
 | `set_down(who, t, "backpack", place)`, `take_up(who, t)` | takes a bag off the back and puts it on the ground about 40 cm beside the feet, and puts it on again |
 | `swim(who, t, &[place, ..], Stroke::Crawl)`, `swim_at(.., speed)` | also `Breast`. The places are on the water |
 | `float(who, place, toward)` | begins the play in deep water |
@@ -284,7 +288,14 @@ let t = play.exercise(aoi, t, &bar, Exercise::Swings(3));
 They walk to the bar by themselves. `leapfrog` needs a run-up of 2 m and 1.3 m behind the one who bends. Before a
 `piggyback` the rider walks around to the back, and the carrier puts a bag from the back on the ground. Call
 `take_up` later to get it again. For a `lift` they walk to each other and look at each other. Let the taller one
-lift, with 1 m of free room around, and 2.8 m of height for `Toss`. Both can talk, but their hands are not free.
+lift, with 1 m of free room around. `Toss` and `throw_to` go as high as the room allows: below a ceiling of 2.4 m the
+throw is low, and 3 m look best. Both can talk, but their hands are not free. Double turns need about 3 m of height;
+`review` says when a head or a leg goes into a ceiling.
+
+`Rings::new` and `Beam::new` say where they are, and `add_to` puts them into the set before `Play::new`, as for a
+`Bar`. Hang the rings 1.25 to 1.5 times as high as the one who uses them. A beam is at most half a meter high, and a
+cartwheel needs 3.6 m of it. A `pyramid` needs half a meter for each one of the lowest row and 2 m of free room
+behind it. Put the light ones on top, and let people who stand in the way of others walk first.
 
 ### Fights
 
@@ -349,7 +360,8 @@ meter in front of it saves 3 s.
 
 ## Limits
 
-- Other acrobatics (on rings or a beam, throws from one to another, pyramids) need `.vrma` motions.
+- Other acrobatics (swings on rings, somersaults on a beam or out of a throw, people who stand on shoulders) need
+  `.vrma` motions.
 - Someone who lies down with a bag leans on it. Long things with bones (a robot arm) bend and lie on the ground.
   Long stiff things without bones (wings, a sword) turn aside where they are fixed.
 - Hands hold things from the side, upright. A hug does not press clothes.

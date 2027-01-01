@@ -2154,6 +2154,7 @@ fn people_roll_turn_over_and_stand_on_their_hands() {
         (Trick::Handstand(1.5), Vec3::ZERO),
         (Trick::Somersault, vec3(0.0, 0.0, 0.7)),
         (Trick::Backflip, vec3(0.0, 0.0, -0.35)),
+        (Trick::Twist, vec3(0.0, 0.0, -0.5)),
     ];
     for (trick, goes) in tricks {
         for old in [false, true] {
@@ -2203,7 +2204,7 @@ fn people_roll_turn_over_and_stand_on_their_hands() {
             // The body goes softly from feet to hands, and only falls and lands hard.
             for w in hips.windows(3) {
                 let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
-                let most = if trick == Trick::Somersault {
+                let most = if matches!(trick, Trick::Somersault | Trick::Twist) {
                     130.0
                 } else {
                     60.0
@@ -2211,10 +2212,10 @@ fn people_roll_turn_over_and_stand_on_their_hands() {
                 assert!(jerk < most, "{trick:?} jerks with {jerk} at {}", w[1]);
             }
             // Nothing holds a body in the air.
-            if matches!(trick, Trick::Somersault | Trick::Backflip) {
+            if matches!(trick, Trick::Somersault | Trick::Backflip | Trick::Twist) {
                 let free = |i: &usize| limbs[0][*i].y.min(limbs[1][*i].y) > 1.2;
                 let count = (0..hips.len()).filter(free).count();
-                assert!((26..44).contains(&count), "{trick:?} flies for {count}");
+                assert!((26..50).contains(&count), "{trick:?} flies for {count}");
             }
             let flaws = kinds(&film);
             let is_inside = |k: &FlawKind| matches!(k, FlawKind::Inside { .. });
@@ -2394,4 +2395,176 @@ fn people_climb_around_what_sticks_out_and_into_low_rooms() {
         assert!(p.x < 0.3 || p.y < 2.64, "the head is in the roof at {p}");
     }
     assert!((bone(&film, "A", "hips", on, on + 0.1)[0].x - 2.2).abs() < 0.35);
+}
+
+#[test]
+fn bodies_turn_around_their_long_axis() {
+    for (trick, most) in [(Trick::Spin, 30.0), (Trick::Twist, 30.0)] {
+        let mut play = Play::new(set().0);
+        let a = play.cast(
+            "A",
+            person(false),
+            vec3(-2.0, 0.0, 2.0),
+            vec3(5.0, 0.0, 2.0),
+        );
+        let end = play.trick(a.unwrap(), 0.2, trick);
+        let film = play.ready(end + 0.3);
+        let [left, right] =
+            ["leftUpperLeg", "rightUpperLeg"].map(|n| bone(&film, "A", n, 0.0, end));
+        let across: Vec<Vec3> = (left.iter().zip(&right))
+            .map(|(a, b)| (*a - *b).normalize())
+            .collect();
+        // The hips look to all sides, and at last to where they looked first.
+        let back = across.iter().map(|d| d.dot(across[0])).fold(1.0, f32::min);
+        assert!(back < -0.9, "{trick:?} only turns to {back}");
+        assert!(across.last().unwrap().dot(across[0]) > 0.99);
+        for w in across.windows(2) {
+            let by = w[0].angle_between(w[1]) * 60.0;
+            assert!(by < most, "{trick:?} turns with {by}");
+        }
+    }
+}
+
+#[test]
+fn people_exercise_on_bars() {
+    let tries = [
+        (Exercise::PullUps(2), 2.05),
+        (Exercise::Swings(2), 2.05),
+        (Exercise::BackHipCircle, 0.95),
+    ];
+    for (exercise, high) in tries {
+        for old in [false, true] {
+            let bar = Bar::new(vec3(-2.0, 0.0, 2.0), Vec3::Z, high, 1.4);
+            let mut set = set().0;
+            bar.add_to(&mut set, 0.0, &Material::default());
+            let mut play = Play::new(set);
+            let a = play.cast("A", person(old), vec3(-2.9, 0.0, 2.0), vec3(5.0, 0.0, 2.0));
+            let end = play.exercise(a.unwrap(), 0.2, &bar, exercise);
+            let film = play.ready(end + 0.3);
+            let get = |name: &str| bone(&film, "A", name, 0.0, end + 0.2);
+            let (hips, head) = (get("hips"), get("head"));
+            let hands = ["leftHand", "rightHand"].map(get);
+            // While the feet are off the ground both hands are at the bar.
+            let feet = ["leftFoot", "rightFoot"].map(get);
+            let free = |i: &usize| feet[0][*i].y.min(feet[1][*i].y) > 0.16;
+            let all: Vec<usize> = (0..hips.len()).filter(free).collect();
+            assert!(all.len() > 80, "{exercise:?} hangs for {}", all.len());
+            for i in &all[12..all.len() - 14] {
+                for hand in &hands {
+                    let off = (hand[*i] - vec3(-2.0, high, hand[*i].z)).length();
+                    assert!(
+                        off < 0.14,
+                        "{exercise:?}: a hand is {off} off at {}",
+                        *i as f32 / 60.0
+                    );
+                }
+            }
+            let top = head.iter().map(|p| p.y).fold(0.0, f32::max);
+            match exercise {
+                Exercise::PullUps(_) => assert!(top > high - 0.06, "the chin is not up: {top}"),
+                Exercise::Swings(_) => {
+                    let far = feet[0].iter().map(|p| p.x + 2.0);
+                    let (a, b) = far.fold((0.0f32, 0.0f32), |(a, b), x| (a.min(x), b.max(x)));
+                    assert!(a < -0.7 && b > 0.7, "{a} {b}");
+                }
+                Exercise::BackHipCircle => {
+                    let over = (0..hips.len())
+                        .filter(|i| head[*i].y < hips[*i].y - 0.25)
+                        .count();
+                    assert!(over > 20, "it does not go around");
+                    assert!(head.iter().all(|p| p.y > 0.2));
+                }
+            }
+            for w in hips.windows(3) {
+                let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
+                assert!(jerk < 70.0, "{exercise:?} jerks with {jerk} at {}", w[1]);
+            }
+            for f in &feet {
+                assert!(
+                    f.iter().all(|p| p.y > 0.05),
+                    "{exercise:?}: a foot is in the floor"
+                );
+            }
+            let last = hips.last().unwrap();
+            assert!((last.y - 0.86).abs() < 0.03, "{exercise:?} ends at {last}");
+        }
+    }
+}
+
+#[test]
+fn people_leap_over_and_carry_each_other() {
+    let start = || {
+        let mut play = Play::new(set().0);
+        let a = play.cast(
+            "A",
+            person(false),
+            vec3(-3.4, 0.0, 2.2),
+            vec3(5.0, 0.0, 2.2),
+        );
+        let b = play.cast("B", person(true), vec3(-1.0, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+        (play, a.unwrap(), b.unwrap())
+    };
+    let (mut play, a, b) = start();
+    let end = play.leapfrog(a, b, 0.2);
+    let film = play.ready(end + 0.3);
+    let get = |who: &str, name: &str| bone(&film, who, name, 0.0, end + 0.2);
+    let (hips, below, head) = (get("A", "hips"), get("B", "hips"), get("B", "head"));
+    let (left, right) = (get("A", "leftFoot"), get("A", "rightFoot"));
+    for i in 0..hips.len() {
+        if (hips[i].x - below[i].x).abs() < 0.2 {
+            assert!(
+                hips[i].y > below[i].y + 0.28,
+                "through the back: {} {}",
+                hips[i],
+                below[i]
+            );
+            assert!(hips[i].y > head[i].y - 0.05);
+        }
+        for foot in [left[i], right[i]] {
+            let near = (foot - below[i]).with_y(0.0).length();
+            assert!(
+                near > 0.17,
+                "a foot is in the other one at {}",
+                i as f32 / 60.0
+            );
+        }
+    }
+    let hand = get("A", "leftHand");
+    let near = hand.iter().zip(&below).map(|(h, b)| (*h - *b).length());
+    assert!(
+        near.fold(9.0, f32::min) < 0.4,
+        "the hands do not touch the back"
+    );
+    assert!(hips.last().unwrap().x > -0.6);
+
+    let (mut play, a, b) = start();
+    let end = play.piggyback(b, a, 0.2, &[vec3(1.5, 0.0, 2.2), vec3(2.2, 0.0, 3.0)]);
+    let film = play.ready(end + 0.3);
+    let get = |who: &str, name: &str| bone(&film, who, name, 0.0, end + 0.2);
+    let (up, low) = (get("A", "hips"), get("B", "chest"));
+    let feet = ["leftFoot", "rightFoot"].map(|n| get("A", n));
+    let rides: Vec<usize> = (0..up.len())
+        .filter(|i| feet[0][*i].y.min(feet[1][*i].y) > 0.2)
+        .collect();
+    assert!(rides.len() > 150, "carried for {}", rides.len());
+    for i in &rides {
+        let off = up[*i].distance(low[*i]);
+        assert!(
+            (0.15..0.5).contains(&off),
+            "{off} from the back at {}",
+            *i as f32 / 60.0
+        );
+    }
+    for who in ["A", "B"] {
+        for name in ["hips", "head", "leftHand", "rightFoot"] {
+            let speed = fastest(&film, who, name);
+            assert!(speed < 4.5, "{name} of {who} jumps: {speed}");
+        }
+    }
+    let eyes = film.scene(end * 0.6).find("A").is_some();
+    assert!(
+        eyes && kinds(&film)
+            .iter()
+            .all(|k| !matches!(k, FlawKind::Together { .. }))
+    );
 }

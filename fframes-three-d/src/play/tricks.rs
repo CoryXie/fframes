@@ -14,6 +14,13 @@ use super::gait::{Spot, ease};
 use super::whole::{Bout, Frame, Kind, Limb, flat, sign};
 use super::{Hand, Play, Role};
 
+mod bar;
+mod pair;
+
+pub use bar::{Bar, Exercise};
+use bar::{Grasp, arm_way};
+pub(super) use pair::Bears;
+
 const G: f32 = 9.81;
 /// Samples of the way in a second
 const RATE: f32 = 120.0;
@@ -31,6 +38,10 @@ pub enum Trick {
     Somersault,
     /// A whole turn in the air to the back.
     Backflip,
+    /// A jump with a whole turn around the long axis, to the left.
+    Spin,
+    /// A whole turn to the back with a straight body, and at the same time one around the long axis.
+    Twist,
 }
 
 /// The angles of a pose. Pairs are for the left side and the right side.
@@ -38,6 +49,8 @@ pub enum Trick {
 struct Pose {
     /// Of the whole body: to the front, or to the side of a cartwheel
     angle: f32,
+    /// Around its own long axis, to the left
+    spin: f32,
     /// How far the breast bends to the front from the hips, and the chin to the breast
     curl: f32,
     look: f32,
@@ -51,11 +64,12 @@ struct Pose {
     arm: [f32; 2],
 }
 
-const SIZE: usize = 15;
+const SIZE: usize = 16;
 
 impl Pose {
     const STAND: Self = Self {
         angle: 0.0,
+        spin: 0.0,
         curl: 0.0,
         look: 0.05,
         flex: [0.0; 2],
@@ -71,7 +85,7 @@ impl Pose {
         let [a, b, c, d, e, f] = [p.flex, p.wide, p.leg, p.raise, p.open, p.arm];
         [
             p.angle, p.curl, p.look, a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1], e[0], e[1],
-            f[0], f[1],
+            f[0], f[1], p.spin,
         ]
     }
 
@@ -86,6 +100,7 @@ impl Pose {
             raise: [v[9], v[10]],
             open: [v[11], v[12]],
             arm: [v[13], v[14]],
+            spin: v[15],
         }
     }
 
@@ -119,6 +134,8 @@ struct Hold {
     to: f32,
     /// The ankle or the wrist, from the start
     place: Vec3,
+    /// The place is known from the start.
+    is_given: bool,
 }
 
 /// Where all parts are, from the hips.
@@ -137,6 +154,9 @@ pub(super) struct Stunt {
     /// On the back, and in the air
     back: Option<(f32, f32)>,
     air: Option<(f32, f32)>,
+    /// The bar for the hands, and when the belly is at it
+    grasp: Option<Grasp>,
+    belly: Option<(f32, f32)>,
     /// The way down is that up in a mirror, or the same way back. This is the middle.
     middle: Option<f32>,
     /// How far it flies
@@ -218,17 +238,18 @@ impl Stunt {
             from,
             to,
             place: Vec3::ZERO,
+            is_given: false,
         }
     }
 
-    fn plan(trick: Trick, spot: Spot) -> Self {
-        let hold = Self::hold;
-        let mut s = Script::new();
-        let mut stunt = Self {
+    fn empty(spot: Spot) -> Self {
+        Self {
             keys: Vec::new(),
             holds: Vec::new(),
             back: None,
             air: None,
+            grasp: None,
+            belly: None,
             middle: None,
             far: 0.0,
             side: None,
@@ -236,7 +257,13 @@ impl Stunt {
             level: 0.0,
             way: Vec::new(),
             long: 0.0,
-        };
+        }
+    }
+
+    fn plan(trick: Trick, spot: Spot) -> Self {
+        let hold = Self::hold;
+        let mut s = Script::new();
+        let mut stunt = Self::empty(spot);
         match trick {
             Trick::Roll => {
                 s.at(0.5, |p| {
@@ -375,6 +402,81 @@ impl Stunt {
                 ];
                 stunt.middle = Some(up + half);
             }
+            Trick::Spin | Trick::Twist => {
+                let is_twist = trick == Trick::Twist;
+                let (up, air) = (0.66, if is_twist { 0.72 } else { 0.56 });
+                let down = up + air;
+                let turn = if is_twist { -TAU } else { 0.0 };
+                stunt.far = if is_twist { -0.5 } else { 0.0 };
+                s.at(0.42, |p| {
+                    (p.angle, p.curl) = (0.42, 0.12);
+                    p.legs(0.38, 0.38);
+                    (p.leg, p.raise, p.look) = ([0.67; 2], [-0.7; 2], -0.2);
+                })
+                .at(0.56, |p| {
+                    (p.angle, p.curl) = (0.15, 0.1);
+                    let lean = if is_twist { 0.18 } else { 0.12 };
+                    p.legs(lean, lean);
+                    (p.leg, p.raise) = ([0.75; 2], [0.9; 2]);
+                })
+                .at(up, |p| {
+                    (p.angle, p.curl) = if is_twist { (-0.22, -0.15) } else { (0.0, 0.0) };
+                    let lean = if is_twist { 0.16 } else { 0.0 };
+                    p.legs(lean, lean);
+                    (p.leg, p.raise, p.look) = ([0.995; 2], [2.7; 2], 0.0);
+                    p.open = [0.25; 2];
+                });
+                // Arms at the breast turn the body faster.
+                let at = |x: f32| up + x * air;
+                s.at(at(0.32), |p| {
+                    p.angle = turn * 0.3;
+                    p.spin = TAU * 0.2;
+                    (p.curl, p.flex, p.leg) = (0.0, [0.02; 2], [0.995; 2]);
+                    (p.raise, p.open, p.arm) = ([1.7, 1.5], [-0.5; 2], [0.62; 2]);
+                })
+                .at(at(0.7), |p| {
+                    p.angle = turn * 0.74;
+                    p.spin = TAU * 0.86;
+                })
+                .at(at(0.84), |p| {
+                    p.angle = turn * 0.885;
+                    p.spin = TAU * 0.985;
+                    (p.raise, p.open, p.arm) = ([1.4; 2], [0.6; 2], [0.95; 2]);
+                    p.flex = [0.12; 2];
+                })
+                .at(down, |p| {
+                    (p.angle, p.spin) = (turn + if is_twist { 0.25 } else { 0.06 }, TAU);
+                    p.flex = [p.angle - turn + 0.1; 2];
+                    (p.leg, p.raise, p.open) = ([0.95; 2], [1.1; 2], [0.4; 2]);
+                })
+                .at(down + 0.2, |p| {
+                    (p.angle, p.curl) = (turn + 0.45, 0.15);
+                    p.flex = [0.82; 2];
+                    (p.leg, p.raise) = ([0.7; 2], [1.3; 2]);
+                })
+                .at(down + 0.8, |p| {
+                    *p = Pose {
+                        angle: turn,
+                        spin: TAU,
+                        ..Pose::STAND
+                    }
+                });
+                stunt.holds = vec![
+                    hold(0, 0.0, up),
+                    hold(1, 0.0, up),
+                    hold(0, down, 9.0),
+                    hold(1, down, 9.0),
+                ];
+                for (time, leg) in [
+                    (up - 0.04, 0.865),
+                    (up + 0.04, 1.08),
+                    (down - 0.04, 1.07),
+                    (down + 0.06, 0.81),
+                ] {
+                    s.leg(time, leg);
+                }
+                stunt.air = Some((up, down));
+            }
             Trick::Somersault | Trick::Backflip => {
                 let to = if trick == Trick::Somersault {
                     1.0
@@ -471,7 +573,7 @@ impl Stunt {
         let l = &build.legs;
         let hips = match self.side {
             Some(side) => Quat::from_rotation_z(-side * p.angle),
-            None => Quat::from_rotation_x(p.angle),
+            None => Quat::from_rotation_x(p.angle) * Quat::from_rotation_y(p.spin),
         };
         let chest = hips * Quat::from_rotation_x(p.curl);
         let mut roots = [Vec3::ZERO; 4];
@@ -566,6 +668,7 @@ impl Stunt {
                             from: down,
                             to: f32::MAX,
                             place: feet,
+                            is_given: false,
                         },
                         down,
                     )
@@ -580,6 +683,9 @@ impl Stunt {
                 continue;
             }
             for (k, h) in self.holds.iter_mut().enumerate() {
+                if h.is_given {
+                    set[k] = true;
+                }
                 if set[k] || time < h.from {
                     continue;
                 }
@@ -634,8 +740,17 @@ impl Stunt {
                 } + 1e-4;
                 let place = if h.limb < 2 {
                     sole(build, h, time).0
+                } else if let Some(g) = self.holds_bar(h) {
+                    let arm = arm_way(parts.roots[h.limb], parts.ends[h.limb]);
+                    g.hand(h.limb - 2, parts.turns[0], arm, scale).0
                 } else {
                     h.place
+                };
+                // The belly has the body when it is at the bar.
+                let part = if h.limb > 1 && self.belly.is_some() {
+                    part * 0.02
+                } else {
+                    part
                 };
                 sum += (place - parts.ends[h.limb]) * part;
                 all += part;
@@ -650,6 +765,14 @@ impl Stunt {
                 let to_there = hips + Vec3::Z * turned * high;
                 let part = ease((time - from) / 0.12) * ease((to - time) / 0.12) * 4.0 + 1e-4;
                 sum += to_there.with_y(floor + high) * part;
+                all += part;
+            }
+            if let Some((from, to)) = self.belly
+                && (from - 0.3..to + 0.1).contains(&time)
+                && let Some(there) = self.at_bar(parts.turns[0], build.breast, scale)
+            {
+                let part = ease((time - from) / 0.3 + 1.0) * ease((to - time) / 0.1 + 1.0) * 3.0;
+                sum += there * part;
                 all += part;
             }
             if all > 0.0 {
@@ -732,6 +855,7 @@ impl Stunt {
                         all - h.from
                     },
                     place: place.with_y(ground(place) + h.place.y - ground(h.place)),
+                    is_given: h.is_given,
                 }
             })
             .collect();
@@ -749,7 +873,7 @@ impl Stunt {
             hips.y += low.max(0.0) * part;
         }
         for _ in 0..4 {
-            for h in &self.holds {
+            for h in self.holds.iter().filter(|h| !h.is_given) {
                 let (before, after) = if self.air.is_some() {
                     (0.001, 0.01)
                 } else {
@@ -763,6 +887,9 @@ impl Stunt {
                 } * 0.997;
                 let place = if h.limb < 2 {
                     sole(build, h, time).0
+                } else if let Some(g) = self.holds_bar(h) {
+                    let arm = arm_way(parts.roots[h.limb], parts.ends[h.limb]);
+                    g.hand(h.limb - 2, parts.turns[0], arm, build.scale).0
                 } else {
                     h.place
                 };
@@ -795,7 +922,10 @@ impl Stunt {
             (None, 0 | 1) => 0.3,
             _ => 0.22,
         };
-        let holds = self.holds.iter().filter(|h| h.from > 0.0);
+        let holds = self
+            .holds
+            .iter()
+            .filter(|h| h.from > 0.0 && (h.limb < 2 || self.grasp.is_none()));
         holds.map(|h| (h.from, hard(h))).collect()
     }
 }
@@ -855,7 +985,9 @@ impl Actor {
             let is_foot = n < 2;
             let holds = || stunt.holds.iter().filter(move |h| h.limb == n);
             let floor = holds().map(|h| h.place.y).reduce(f32::min);
-            end.y = end.y.max(floor.unwrap_or(f32::MIN));
+            if is_foot || (stunt.grasp.is_none() && stunt.air.is_none()) {
+                end.y = end.y.max(floor.unwrap_or(f32::MIN));
+            }
             // Free: toes long, and hands in line with the arms
             let mut turn = if is_foot {
                 let point = 0.95 * ease((pose.leg[own] - 0.55) / 0.35);
@@ -867,7 +999,9 @@ impl Actor {
             };
             let mut bend = if is_foot { 0.0 } else { 0.2 };
             for h in holds() {
-                let (before, after) = if stunt.air.is_some() {
+                let (before, after) = if h.is_given {
+                    (0.12, 0.12)
+                } else if stunt.air.is_some() {
                     (0.05, 0.04)
                 } else {
                     (0.12, 0.14)
@@ -876,8 +1010,12 @@ impl Actor {
                 if share <= 0.0 {
                     continue;
                 }
+                let mut close = 0.05;
                 let (there, down) = if is_foot {
                     sole(build, h, time)
+                } else if let Some(g) = stunt.holds_bar(h) {
+                    close = 1.0;
+                    g.hand(side, low, arm_way(parts.roots[n], parts.ends[n]), scale)
                 } else {
                     let out = match stunt.side {
                         // Fingers away from where it goes
@@ -888,7 +1026,7 @@ impl Actor {
                 };
                 end = end.lerp(there, share);
                 turn = turn.slerp(down, share);
-                bend += (0.05 - bend) * share;
+                bend += (close - bend) * share;
             }
             let middle = root.lerp(end, 0.5);
             let joint = if is_foot {
@@ -920,10 +1058,14 @@ impl Play {
     pub fn trick(&mut self, role: Role, time: f32, trick: Trick) -> f32 {
         let time = self.stand(role, time);
         let from = self.mark(role);
+        self.perform_stunt(role, time, Stunt::plan(trick, from))
+    }
+
+    fn perform_stunt(&mut self, role: Role, time: f32, mut stunt: Stunt) -> f32 {
+        let from = self.mark(role);
         let world = from.turn();
         let own = |p: Vec3| world.inverse() * (p - from.at);
         let feet = [0, 1].map(|s| own(self.actors[role.0].way.foot(s, f32::MAX).ankle));
-        let mut stunt = Stunt::plan(trick, from);
         let ground = |p: Vec3| {
             let at = from.at + world * p;
             let y = self.ground.between(at, from.at.y - 0.3, from.at.y + 0.3);

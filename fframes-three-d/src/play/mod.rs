@@ -34,7 +34,7 @@ use talk::Said;
 pub use talk::{Line, SoundError, Subtitle};
 pub use touch::Dance;
 use touch::Torso;
-pub use tricks::Trick;
+pub use tricks::{Bar, Exercise, Trick};
 #[cfg(not(target_arch = "wasm32"))]
 pub use voice::{Voice, VoiceError, Voices};
 pub use whole::{Ladder, Lying, Stroke};
@@ -628,6 +628,31 @@ pub struct Film {
     falling: Falling,
 }
 
+/// A film in which there are no shots yet.
+struct Early<'a>(&'a Film);
+
+impl World for Early<'_> {
+    fn eyes_of(&self, role: Role, time: f32) -> Vec3 {
+        self.0.eyes_of(role, time)
+    }
+
+    fn camera(&self, _: f32) -> Vec3 {
+        Vec3::new(0.0, 1.4, 6.0)
+    }
+
+    fn node(&self, node: NodeId, time: f32) -> Vec3 {
+        self.0.node(node, time)
+    }
+
+    fn torso(&self, role: Role, time: f32) -> Torso {
+        self.0.torso(role, time)
+    }
+
+    fn back(&self, role: Role, x: f32, y: f32, reach: f32) -> f32 {
+        self.0.back(role, x, y, reach)
+    }
+}
+
 impl World for Film {
     fn eyes_of(&self, role: Role, time: f32) -> Vec3 {
         let list = &self.eyes[role.0];
@@ -705,6 +730,22 @@ impl Film {
                     .unzip()
             })
             .unzip();
+        // Who is on a back is where the other one is.
+        for i in 0..film.play.actors.len() {
+            let actor = &film.play.actors[i];
+            if !actor.rides_at_all() {
+                continue;
+            }
+            let mut stage = Scene::new();
+            let at = actor.model.add_to(&mut stage, None);
+            let tracks: (Vec<Vec3>, Vec<Torso>) = (0..count)
+                .map(|k| {
+                    actor.pose(&mut stage, &at, k as f32 / EYES, Some(&Early(&film)));
+                    (actor.eyes(&stage, &at), actor.torso(&stage, &at))
+                })
+                .unzip();
+            (film.eyes[i], film.torsos[i]) = tracks;
+        }
         film.shots = film.frame_all();
         film.swings = (film.play.actors.iter().enumerate())
             .map(|(i, actor)| {

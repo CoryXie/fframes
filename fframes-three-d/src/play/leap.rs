@@ -690,8 +690,15 @@ impl Play {
         };
         let time = self.actor(role).way.turn(time, yaw_of(front));
         // Slower around what sticks out
-        let beat = if face.outline.is_empty() { 0.7 } else { 1.1 };
-        let four = Four::new(face.count as f32, 2.0, beat, true);
+        let first = face.push.iter().position(|p| *p > 0.02);
+        let pace = |i: f32| {
+            if first.is_some_and(|f| i + 5.0 > f as f32) {
+                1.1
+            } else {
+                0.7
+            }
+        };
+        let four = Four::paced(face.count as f32, 2.0, true, pace);
         let stays_low = face.low && !down;
         let (take, leave) = (1.0, if stays_low { 1.4 } else { 1.0 });
         let end = time + take + four.long + leave;

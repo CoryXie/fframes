@@ -908,7 +908,7 @@ impl Actor {
                 world,
             );
         }
-        self.whole(scene, at, time);
+        self.whole(scene, at, time, |role| Some(world?.torso(role, time)));
     }
 
     /// How high the hips can be, so that no leg gets longer than it is. All in the space of the actor.

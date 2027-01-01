@@ -179,7 +179,10 @@ the engine shows. For other languages make WAV files with any engine: `Line::fro
 | `jump(who, t, place)` | with both feet: onto a box, over a puddle, down from a wall, or on the spot |
 | `leap(who, t, edge, place)` | runs to the edge and leaps up to 3.5 m: a brook, a gap between roofs |
 | `dive(who, t, place)`, `jump_in(who, t, place)` | from a pier or a rock into the water, hands or feet first |
-| `trick(who, t, Trick::Cartwheel(Hand::Left))` | also `Roll`, `Handstand(seconds)`, `Somersault`, `Backflip` |
+| `trick(who, t, Trick::Cartwheel(Hand::Left))` | also `Roll`, `Handstand(seconds)`, `Somersault`, `Backflip`, `Spin`, `Twist` |
+| `exercise(who, t, &bar, Exercise::PullUps(3))` | on a `Bar`, also `Swings(n)` and `BackHipCircle` |
+| `leapfrog(a, below, t)` | a runs up and goes over the back of the other one |
+| `piggyback(a, rider, t, &[place, ..])` | a carries the rider on the back over these places |
 | `swim(who, t, &[place, ..], Stroke::Crawl)`, `swim_at(.., speed)` | also `Breast`. The places are on the water |
 | `float(who, place, toward)` | begins the play in deep water |
 | `take_off(who, t, "bag")`, `put_on(..)` | a mesh or a material of the character. `play.wears(who)` has the names |
@@ -257,15 +260,26 @@ surface has to be about upright. A roof or a ledge may stick out up to half a me
 body goes around it. `top` is where they stand afterwards, 0.3 to 0.6 m behind the edge. When a trunk goes on
 above a branch, put `top` on the branch: they walk around and go up beside the trunk. Where the room above is too
 low to stand (a loft, a cave) they end on their knees, and `crawl` goes on from there. It takes 1.4 s for 33 cm,
-and 2.2 s when something sticks out: cut on the way.
+and 2.2 s right at something that sticks out: cut on the way.
 Show it from the side.
 
 ### Tricks
 
 `trick` begins where someone stands. It needs free floor: 1.7 m to the front for `Roll`, 3.4 m to the side for
-`Cartwheel`, 1.3 m to the front for `Handstand`, 0.7 m to the front for `Somersault` and 0.4 m to the back for
-`Backflip`, and 2.5 m of height. A cartwheel looks best from the front and all others from the side. `take_off` a
-bag before. For more tricks in a row call it again: each one returns when both feet stand.
+`Cartwheel`, 1.3 m to the front for `Handstand`, 0.7 m to the front for `Somersault`, 0.5 m to the back for
+`Backflip` and `Twist`, and 2.5 m of height. `Spin` is a jump with a whole turn, and `Twist` a stretched backflip
+with one. A cartwheel looks best from the front and all others from the side. `take_off` a bag before. For more
+tricks in a row call it again: each one returns when both feet stand.
+
+```rust
+// 1.3 times as high as she is for pull-ups and swings, and 0.6 times for a hip circle (逆上がり)
+let bar = Bar::new(vec3(2.0, 0.0, 0.0), Vec3::X, 2.05, 1.6);
+bar.add_to(&mut set, 0.0, &Material::standard(0x5577aa));
+let t = play.exercise(aoi, t, &bar, Exercise::Swings(3));
+```
+
+They walk to the bar by themselves. `leapfrog` needs a run-up of 2 m and 1.3 m behind the one who bends. Before a
+`piggyback` the rider walks around to the back. Both can talk on the way. Nobody else's hands are free then.
 
 ### Fights
 
@@ -330,7 +344,7 @@ meter in front of it saves 3 s.
 
 ## Limits
 
-- Acrobatics beyond the five of `Trick` (a twist in the air, bars, a pair) need `.vrma` motions.
+- Other acrobatics (two turns in the air, giant swings, lifts and throws) need `.vrma` motions.
 - Someone who lies down with a bag leans on it. Long things with bones (a robot arm) bend and lie on the ground.
   Long stiff things without bones (wings, a sword) turn aside where they are fixed.
 - Hands hold things from the side, upright. A hug does not press clothes.

@@ -404,9 +404,11 @@ impl Film {
             if !matches!(prop.states[i].1, Held::By(..)) {
                 continue;
             }
+            // Straps are around the one who takes off a bag.
+            let owner = prop.bag.as_ref().map(|b| b.owner.0);
             let corners = middle_places(scene, prop.node);
             for (k, body) in bodies.iter().enumerate() {
-                if corners.iter().filter(|p| body.holds(**p)).count() >= 2 {
+                if owner != Some(k) && corners.iter().filter(|p| body.holds(**p)).count() >= 2 {
                     found.push(FlawKind::Through {
                         name: actors[k].name.clone(),
                         what: self.play.set.title(prop.node),
@@ -768,6 +770,10 @@ impl Body {
     fn new(model: &crate::Model, scene: &Scene, at: &ModelInstance) -> Self {
         let mut triangles = Vec::new();
         for (id, parts) in parts(model, scene, at) {
+            // What is taken off is not there.
+            if !scene[id].visible {
+                continue;
+            }
             let Some(g) = scene.pose(id) else { continue };
             for t in g.indices.as_chunks::<3>().0 {
                 if t.iter().all(|i| parts[*i as usize] == Part::Body) {

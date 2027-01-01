@@ -15,10 +15,13 @@ use super::whole::{Bout, Frame, Kind, Limb, flat, sign};
 use super::{Hand, Play, Role};
 
 mod bar;
+mod lift;
 mod pair;
 
 pub use bar::{Bar, Exercise};
 use bar::{Grasp, arm_way};
+pub use lift::Lift;
+pub(super) use lift::Lifted;
 pub(super) use pair::Bears;
 
 const G: f32 = 9.81;
@@ -42,6 +45,10 @@ pub enum Trick {
     Spin,
     /// A whole turn to the back with a straight body, and at the same time one around the long axis.
     Twist,
+    /// [`Trick::Twist`] with two turns around the long axis. It needs 3.2 m of height.
+    DoubleTwist,
+    /// Two whole turns in the air to the back. It needs 3.2 m of height.
+    DoubleBackflip,
 }
 
 /// The angles of a pose. Pairs are for the left side and the right side.
@@ -402,22 +409,36 @@ impl Stunt {
                 ];
                 stunt.middle = Some(up + half);
             }
-            Trick::Spin | Trick::Twist => {
-                let is_twist = trick == Trick::Twist;
-                let (up, air) = (0.66, if is_twist { 0.72 } else { 0.56 });
+            Trick::Spin | Trick::Twist | Trick::DoubleTwist => {
+                let is_twist = trick != Trick::Spin;
+                let is_double = trick == Trick::DoubleTwist;
+                let air = match trick {
+                    Trick::Spin => 0.56,
+                    Trick::Twist => 0.72,
+                    _ => 0.96,
+                };
+                let up = 0.66;
+                let around = if is_double { 2.0 * TAU } else { TAU };
+                // It has to begin sooner and to end later to get around twice.
+                let parts = if is_double {
+                    [(0.22, 0.12), (0.77, 0.9), (0.88, 0.985)]
+                } else {
+                    [(0.32, 0.2), (0.7, 0.86), (0.84, 0.985)]
+                };
                 let down = up + air;
                 let turn = if is_twist { -TAU } else { 0.0 };
                 stunt.far = if is_twist { -0.5 } else { 0.0 };
                 s.at(0.42, |p| {
                     (p.angle, p.curl) = (0.42, 0.12);
                     p.legs(0.38, 0.38);
-                    (p.leg, p.raise, p.look) = ([0.67; 2], [-0.7; 2], -0.2);
+                    (p.leg, p.raise, p.look) =
+                        ([if is_double { 0.58 } else { 0.67 }; 2], [-0.7; 2], -0.2);
                 })
                 .at(0.56, |p| {
                     (p.angle, p.curl) = (0.15, 0.1);
                     let lean = if is_twist { 0.18 } else { 0.12 };
                     p.legs(lean, lean);
-                    (p.leg, p.raise) = ([0.75; 2], [0.9; 2]);
+                    (p.leg, p.raise) = ([if is_double { 0.66 } else { 0.75 }; 2], [0.9; 2]);
                 })
                 .at(up, |p| {
                     (p.angle, p.curl) = if is_twist { (-0.22, -0.15) } else { (0.0, 0.0) };
@@ -428,36 +449,36 @@ impl Stunt {
                 });
                 // Arms at the breast turn the body faster.
                 let at = |x: f32| up + x * air;
-                s.at(at(0.32), |p| {
-                    p.angle = turn * 0.3;
-                    p.spin = TAU * 0.2;
+                s.at(at(parts[0].0), |p| {
+                    p.angle = turn * (parts[0].0 - 0.02);
+                    p.spin = around * parts[0].1;
                     (p.curl, p.flex, p.leg) = (0.0, [0.02; 2], [0.995; 2]);
                     (p.raise, p.open, p.arm) = ([1.7, 1.5], [-0.5; 2], [0.62; 2]);
                 })
-                .at(at(0.7), |p| {
-                    p.angle = turn * 0.74;
-                    p.spin = TAU * 0.86;
+                .at(at(parts[1].0), |p| {
+                    p.angle = turn * (parts[1].0 + 0.04);
+                    p.spin = around * parts[1].1;
                 })
-                .at(at(0.84), |p| {
-                    p.angle = turn * 0.885;
-                    p.spin = TAU * 0.985;
+                .at(at(parts[2].0), |p| {
+                    p.angle = turn * (parts[2].0 + 0.045);
+                    p.spin = around * parts[2].1;
                     (p.raise, p.open, p.arm) = ([1.4; 2], [0.6; 2], [0.95; 2]);
                     p.flex = [0.12; 2];
                 })
                 .at(down, |p| {
-                    (p.angle, p.spin) = (turn + if is_twist { 0.25 } else { 0.06 }, TAU);
+                    (p.angle, p.spin) = (turn + if is_twist { 0.25 } else { 0.06 }, around);
                     p.flex = [p.angle - turn + 0.1; 2];
                     (p.leg, p.raise, p.open) = ([0.95; 2], [1.1; 2], [0.4; 2]);
                 })
                 .at(down + 0.2, |p| {
                     (p.angle, p.curl) = (turn + 0.45, 0.15);
                     p.flex = [0.82; 2];
-                    (p.leg, p.raise) = ([0.7; 2], [1.3; 2]);
+                    (p.leg, p.raise) = ([if is_double { 0.6 } else { 0.7 }; 2], [1.3; 2]);
                 })
                 .at(down + 0.8, |p| {
                     *p = Pose {
                         angle: turn,
-                        spin: TAU,
+                        spin: around,
                         ..Pose::STAND
                     }
                 });
@@ -467,17 +488,23 @@ impl Stunt {
                     hold(0, down, 9.0),
                     hold(1, down, 9.0),
                 ];
+                let [push, land] = if is_double {
+                    [0.81, 0.74]
+                } else {
+                    [0.865, 0.81]
+                };
                 for (time, leg) in [
-                    (up - 0.04, 0.865),
+                    (up - 0.04, push),
                     (up + 0.04, 1.08),
                     (down - 0.04, 1.07),
-                    (down + 0.06, 0.81),
+                    (down + 0.06, land),
                 ] {
                     s.leg(time, leg);
                 }
                 stunt.air = Some((up, down));
             }
-            Trick::Somersault | Trick::Backflip => {
+            Trick::Somersault | Trick::Backflip | Trick::DoubleBackflip => {
+                let is_double = trick == Trick::DoubleBackflip;
                 let to = if trick == Trick::Somersault {
                     1.0
                 } else {
@@ -485,19 +512,21 @@ impl Stunt {
                 };
                 let is_front = to > 0.0;
                 stunt.far = if is_front { 0.7 } else { -0.35 };
-                let (up, air) = (0.66, 0.68);
-                let down = up + air;
-                let turn = to * TAU;
+                let (up, more) = (0.66, if is_double { 0.38 } else { 0.0 });
+                let down = up + 0.68 + more;
+                let twice = if is_double { TAU } else { 0.0 };
+                let turn = to * (TAU + twice);
                 s.at(0.42, |p| {
                     (p.angle, p.curl) = (0.5, 0.15);
                     p.legs(0.42, 0.42);
-                    (p.leg, p.raise, p.look) = ([0.7; 2], [-0.75; 2], -0.2);
+                    (p.leg, p.raise, p.look) =
+                        ([if is_double { 0.58 } else { 0.7 }; 2], [-0.75; 2], -0.2);
                 })
                 .at(0.56, |p| {
                     (p.angle, p.curl) = (if is_front { 0.3 } else { 0.15 }, 0.1);
                     let lean = if is_front { -0.02 } else { 0.18 };
                     p.legs(lean, lean);
-                    (p.leg, p.raise) = ([0.8; 2], [0.9; 2]);
+                    (p.leg, p.raise) = ([if is_double { 0.68 } else { 0.8 }; 2], [0.9; 2]);
                 })
                 .at(up, |p| {
                     (p.angle, p.curl) = (to * 0.2, if is_front { 0.1 } else { -0.15 });
@@ -514,9 +543,9 @@ impl Stunt {
                     (p.flex, p.leg) = ([1.6; 2], [0.48; 2]);
                     (p.raise, p.arm, p.look) = ([1.0; 2], [0.86; 2], 0.45);
                 })
-                .at(up + 0.42, |p| p.angle = to * 4.15)
-                .at(up + 0.56, |p| {
-                    (p.angle, p.curl, p.look) = (to * 5.4, 0.3, 0.2);
+                .at(up + 0.42 + more, |p| p.angle = to * (4.15 + twice))
+                .at(up + 0.56 + more, |p| {
+                    (p.angle, p.curl, p.look) = (to * (5.4 + twice), 0.3, 0.2);
                     (p.flex, p.leg) = ([1.0; 2], [0.8; 2]);
                     (p.raise, p.arm) = ([1.1; 2], [0.92; 2]);
                 })
@@ -530,7 +559,7 @@ impl Stunt {
                 .at(down + 0.2, |p| {
                     (p.angle, p.curl, p.look) = (turn + 0.5, 0.2, -0.15);
                     p.flex = [if is_front { 0.78 } else { 0.9 }; 2];
-                    (p.leg, p.raise) = ([0.68; 2], [1.35; 2]);
+                    (p.leg, p.raise) = ([if is_double { 0.58 } else { 0.68 }; 2], [1.35; 2]);
                 })
                 .at(down + 0.8, |p| {
                     *p = Pose {
@@ -545,11 +574,16 @@ impl Stunt {
                     hold(1, down, 9.0),
                 ];
                 // Fast to the end of the push, and when they give way
+                let [push, land] = if is_double {
+                    [0.81, 0.73]
+                } else {
+                    [0.89, 0.81]
+                };
                 for (time, leg) in [
-                    (up - 0.04, 0.89),
+                    (up - 0.04, push),
                     (up + 0.04, 1.08),
                     (down - 0.04, 1.07),
-                    (down + 0.06, 0.81),
+                    (down + 0.06, land),
                 ] {
                     s.leg(time, leg);
                 }

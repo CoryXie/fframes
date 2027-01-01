@@ -45,6 +45,7 @@ voices.
 | 19 ✓ | **Through the air and up.** Jumps, leaps, dives, climbing on trees and rocks; long things on a back lie on the ground | Bodies fall as things do, hands and toes are on the surface, nobody hits the ground of the lake |
 | 20 ✓ | **Tricks, and climbs without limits.** Rolls, cartwheels, handstands, somersaults; ledges, trunks that go on, low rooms; stiff wings and swords | Hands and feet hold, bodies fall, the head never touches the floor, nothing is inside of the rock |
 | 21 ✓ | **Twists, bars, two together.** Turns around the long axis, pull-ups, swings, a hip circle; leapfrog and piggyback | Hands are at the bar while the feet are free, nobody goes through anybody |
+| 22 ✓ | **Two turns, giants, lifts, bags.** Double twists and backflips, all around a high bar; lifted, swung around, thrown and caught; bags put down and taken up; ledges as fast as walls | Hands hold or the body falls, a bag never jumps or doubles, what is taken off touches nobody |
 
 The test film is one scene in a tea room with two people, tea and a wave goodbye. It grows with each
 step.

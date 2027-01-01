@@ -257,10 +257,22 @@ impl Play {
     }
 
     /// `rider` gets on the back of `a`, who walks with them over these places, about 0.8 m/s. Then the rider
-    /// gets off behind. They can talk on the way. The rider should not be much taller.
+    /// gets off behind. They can talk on the way. The rider should not be much taller. When `a` has a bag on
+    /// the back, it is put down first, and [`Play::take_up`] brings it back.
     pub fn piggyback(&mut self, a: Role, rider: Role, time: f32, places: &[Vec3]) -> f32 {
         let time = self.stand(a, time).max(self.stand(rider, time));
         let spot = self.mark(a);
+        let bag = self.actors[a.0].bag(time);
+        let time = if bag.is_empty() {
+            time
+        } else {
+            // To the side on which the rider is not
+            let side = spot.turn() * Vec3::X;
+            let from = self.mark(rider).at - spot.at;
+            let side = if from.dot(side) > 0.0 { -side } else { side };
+            let place = spot.at + side * 0.4 * self.actors[a.0].scale() + spot.front() * 0.15;
+            self.lay_down(a, time, bag, place)
+        };
         let size = self.actors[a.0].scale().max(self.actors[rider.0].scale());
         let apart = 0.42 * size;
         let behind = spot.at - spot.front() * apart;
@@ -300,7 +312,7 @@ impl Play {
             })
             .collect();
         self.actor(rider).way.carried(&keys);
-        let ride = Kind::Rides(a, self.actors[a.0].back(0.0, 0.0, 0.0));
+        let ride = Kind::Rides(a, self.actors[a.0].back([0.0; 3], there));
         let bout = Bout::new(there + 0.1, end, (1.1, 1.0), ride);
         self.begin_bout(rider, bout);
         self.actor(rider).way.rest(end);

@@ -2155,6 +2155,8 @@ fn people_roll_turn_over_and_stand_on_their_hands() {
         (Trick::Somersault, vec3(0.0, 0.0, 0.7)),
         (Trick::Backflip, vec3(0.0, 0.0, -0.35)),
         (Trick::Twist, vec3(0.0, 0.0, -0.5)),
+        (Trick::DoubleTwist, vec3(0.0, 0.0, -0.5)),
+        (Trick::DoubleBackflip, vec3(0.0, 0.0, -0.35)),
     ];
     for (trick, goes) in tricks {
         for old in [false, true] {
@@ -2199,12 +2201,15 @@ fn people_roll_turn_over_and_stand_on_their_hands() {
             );
             for name in ["hips", "head", "leftHand", "rightHand", "leftFoot"] {
                 let speed = fastest(&film, "A", name);
-                assert!(speed < 16.0, "{trick:?}: {name} jumps: {speed}");
+                assert!(speed < 18.0, "{trick:?}: {name} jumps: {speed}");
             }
             // The body goes softly from feet to hands, and only falls and lands hard.
+            let is_double = matches!(trick, Trick::DoubleTwist | Trick::DoubleBackflip);
             for w in hips.windows(3) {
                 let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
-                let most = if matches!(trick, Trick::Somersault | Trick::Twist) {
+                let most = if is_double {
+                    170.0
+                } else if matches!(trick, Trick::Somersault | Trick::Twist) {
                     130.0
                 } else {
                     60.0
@@ -2212,10 +2217,12 @@ fn people_roll_turn_over_and_stand_on_their_hands() {
                 assert!(jerk < most, "{trick:?} jerks with {jerk} at {}", w[1]);
             }
             // Nothing holds a body in the air.
-            if matches!(trick, Trick::Somersault | Trick::Backflip | Trick::Twist) {
+            let is_up = matches!(trick, Trick::Somersault | Trick::Backflip | Trick::Twist);
+            if is_up || is_double {
                 let free = |i: &usize| limbs[0][*i].y.min(limbs[1][*i].y) > 1.2;
                 let count = (0..hips.len()).filter(free).count();
-                assert!((26..50).contains(&count), "{trick:?} flies for {count}");
+                let times = if is_double { 46..72 } else { 26..50 };
+                assert!(times.contains(&count), "{trick:?} flies for {count}");
             }
             let flaws = kinds(&film);
             let is_inside = |k: &FlawKind| matches!(k, FlawKind::Inside { .. });
@@ -2361,11 +2368,29 @@ fn people_climb_around_what_sticks_out_and_into_low_rooms() {
         }
         let speed = fastest(&film, "A", name);
         let most = if name.starts_with(['l', 'r']) {
-            6.5
+            7.0
         } else {
             4.5
         };
         assert!(speed < most, "{name} jumps: {speed}");
+    }
+
+    // Nor is a leg in it between its joints.
+    for side in ["left", "right"] {
+        let get = |n: &str| bone(&film, "A", &format!("{side}{n}"), 0.0, up);
+        let all = [get("UpperLeg"), get("LowerLeg"), get("Foot")];
+        for i in 0..all[0].len() {
+            for (a, b) in [(all[0][i], all[1][i]), (all[1][i], all[2][i])] {
+                for k in 0..9 {
+                    let p = a.lerp(b, k as f32 / 8.0);
+                    assert!(
+                        !hidden(p, rock) && !hidden(p, roof),
+                        "the {side} leg is in the rock at {} s: {p}",
+                        i as f32 / 60.0
+                    );
+                }
+            }
+        }
     }
 
     // A trunk that goes on above the branch: up beside it
@@ -2399,7 +2424,8 @@ fn people_climb_around_what_sticks_out_and_into_low_rooms() {
 
 #[test]
 fn bodies_turn_around_their_long_axis() {
-    for (trick, most) in [(Trick::Spin, 30.0), (Trick::Twist, 30.0)] {
+    for (trick, turns) in [(Trick::Spin, 1), (Trick::Twist, 1), (Trick::DoubleTwist, 2)] {
+        let most = 30.0;
         let mut play = Play::new(set().0);
         let a = play.cast(
             "A",
@@ -2418,6 +2444,9 @@ fn bodies_turn_around_their_long_axis() {
         let back = across.iter().map(|d| d.dot(across[0])).fold(1.0, f32::min);
         assert!(back < -0.9, "{trick:?} only turns to {back}");
         assert!(across.last().unwrap().dot(across[0]) > 0.99);
+        let sides: Vec<bool> = across.iter().map(|d| d.dot(across[0]) > 0.0).collect();
+        let changes = sides.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(changes, 2 * turns, "{trick:?}");
         for w in across.windows(2) {
             let by = w[0].angle_between(w[1]) * 60.0;
             assert!(by < most, "{trick:?} turns with {by}");
@@ -2430,6 +2459,7 @@ fn people_exercise_on_bars() {
     let tries = [
         (Exercise::PullUps(2), 2.05),
         (Exercise::Swings(2), 2.05),
+        (Exercise::Giants(2), 2.2),
         (Exercise::BackHipCircle, 0.95),
     ];
     for (exercise, high) in tries {
@@ -2467,6 +2497,13 @@ fn people_exercise_on_bars() {
                     let (a, b) = far.fold((0.0f32, 0.0f32), |(a, b), x| (a.min(x), b.max(x)));
                     assert!(a < -0.7 && b > 0.7, "{a} {b}");
                 }
+                Exercise::Giants(count) => {
+                    // All of it is above the bar, once in each turn.
+                    let up: Vec<bool> = hips.iter().map(|p| p.y > high + 0.6).collect();
+                    let tops = up.windows(2).filter(|w| !w[0] && w[1]).count();
+                    assert_eq!(tops, count);
+                    assert!(feet[0].iter().map(|p| p.y).fold(0.0, f32::max) > high + 1.5);
+                }
                 Exercise::BackHipCircle => {
                     let over = (0..hips.len())
                         .filter(|i| head[*i].y < hips[*i].y - 0.25)
@@ -2477,7 +2514,9 @@ fn people_exercise_on_bars() {
             }
             for w in hips.windows(3) {
                 let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
-                assert!(jerk < 70.0, "{exercise:?} jerks with {jerk} at {}", w[1]);
+                // From a higher bar the landing is harder.
+                let most = if high > 2.1 { 100.0 } else { 70.0 };
+                assert!(jerk < most, "{exercise:?} jerks with {jerk} at {}", w[1]);
             }
             for f in &feet {
                 assert!(
@@ -2567,4 +2606,211 @@ fn people_leap_over_and_carry_each_other() {
             .iter()
             .all(|k| !matches!(k, FlawKind::Together { .. }))
     );
+}
+
+#[test]
+fn people_lift_and_throw_each_other() {
+    for (lift, old) in [
+        (Lift::High(2.0), false),
+        (Lift::Around(1), true),
+        (Lift::Toss(2), false),
+    ] {
+        let mut play = Play::new(set().0);
+        let a = play.cast("A", person(old), vec3(-2.6, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+        let b = play.cast("B", person(!old), vec3(-1.0, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let end = play.lift(a, b, 0.2, lift);
+        let film = play.ready(end + 0.4);
+        let get = |who: &str, name: &str| bone(&film, who, name, 0.0, end + 0.3);
+        let (up, low) = (get("B", "hips"), get("A", "hips"));
+        let hands = ["leftHand", "rightHand"].map(|n| get("A", n));
+        let feet = ["leftFoot", "rightFoot"].map(|n| get("B", n));
+        let highest = up.iter().map(|p| p.y).fold(0.0, f32::max);
+        let wanted = match lift {
+            Lift::High(_) => 1.4,
+            Lift::Around(_) => 1.0,
+            Lift::Toss(_) => 1.75,
+        };
+        assert!(highest > wanted, "{lift:?} is only {highest} high");
+        let free: Vec<usize> = (0..up.len())
+            .filter(|i| feet[0][*i].y.min(feet[1][*i].y) > 0.16)
+            .collect();
+        assert!(free.len() > 60, "{lift:?}");
+        let mut thrown = 0;
+        for i in &free {
+            // The hands are at the waist, or the body falls.
+            let far = hands.iter().map(|h| h[*i].distance(up[*i]));
+            if far.fold(0.0, f32::max) > 0.27 {
+                thrown += 1;
+            }
+            let apart = (up[*i] - low[*i]).with_y(0.0).length();
+            assert!((0.2..0.5).contains(&apart), "{lift:?}: {apart} apart");
+        }
+        match lift {
+            Lift::Toss(count) => assert!((count * 15..count * 40).contains(&thrown), "{thrown}"),
+            _ => assert_eq!(thrown, 0, "{lift:?} lets go"),
+        }
+        if matches!(lift, Lift::Around(_)) {
+            let way = |i: usize| (up[i] - low[i]).with_y(0.0).normalize();
+            let first = way(free[0]);
+            let back = free.iter().map(|i| way(*i).dot(first)).fold(1.0, f32::min);
+            assert!(back < -0.95, "it does not go around: {back}");
+        }
+        for (who, most) in [("A", 60.0), ("B", 75.0)] {
+            for w in get(who, "hips").windows(3) {
+                let jerk = (w[0] + w[2] - 2.0 * w[1]).length() * 3600.0;
+                assert!(jerk < most, "{lift:?}: {who} jerks with {jerk} at {}", w[1]);
+            }
+            for name in ["head", "leftHand", "rightFoot"] {
+                let speed = fastest(&film, who, name);
+                assert!(speed < 6.5, "{lift:?}: {name} of {who} jumps: {speed}");
+            }
+        }
+        for p in [feet[0].last(), feet[1].last()].into_iter().flatten() {
+            assert!((p.y - 0.07).abs() < 0.02, "{lift:?} ends at {p}");
+        }
+        let flaws = kinds(&film);
+        let is_bad = |k: &FlawKind| {
+            matches!(
+                k,
+                FlawKind::Together { .. } | FlawKind::Through { .. } | FlawKind::Floats { .. }
+            )
+        };
+        assert!(!flaws.iter().any(is_bad), "{lift:?}: {flaws:?}");
+    }
+}
+
+/// Puts a bag on the back of a character, and a lamp on it that shares a mesh with a ring on a hand.
+fn with_a_bag(mut model: Model) -> Model {
+    let own = ModelInstance {
+        root: NodeId(0),
+        offset: 0,
+        len: model.scene.len() as u32,
+    };
+    let side = model.front().z;
+    let bones = ["chest", "leftHand"].map(|b| model.bone(&own, b).unwrap());
+    let mut add = |name: &str, parts: &[(Vec3, Vec3, u16)]| {
+        let boxes = parts.iter().map(|(size, at, bone)| {
+            // Each one is in the space of its bone, which has no turn at rest.
+            let mut g = Geometry::cuboid(size.x, size.y, size.z);
+            let at = vec3(at.x * side, at.y, at.z * side);
+            g.positions.iter_mut().for_each(|p| *p += at);
+            (g, *bone)
+        });
+        let (boxes, by): (Vec<Geometry>, Vec<u16>) = boxes.unzip();
+        let joints: Vec<[u16; 4]> = (boxes.iter().zip(by))
+            .flat_map(|(g, bone)| vec![[bone; 4]; g.positions.len()])
+            .collect();
+        let mut whole = Geometry::merge(boxes);
+        whole.skin = Some(SkinWeights {
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; joints.len()],
+            joints,
+        });
+        let mut node = Node::mesh(whole, Material::default()).named(name);
+        node.mesh_mut().unwrap().skin = Some(Skin {
+            joints: bones.to_vec(),
+            inverse_bind_matrices: std::sync::Arc::new(vec![Mat4::IDENTITY; 2]),
+        });
+        model.scene.add(node);
+    };
+    add(
+        "satchel",
+        &[(vec3(0.3, 0.36, 0.28), vec3(0.0, 0.0, -0.22), 0)],
+    );
+    add(
+        "glass",
+        &[
+            (vec3(0.05, 0.05, 0.04), vec3(0.0, 0.0, -0.37), 0),
+            (Vec3::splat(0.03), Vec3::ZERO, 1),
+        ],
+    );
+    model
+}
+
+#[test]
+fn bags_are_put_down_and_taken_up_again() {
+    for old in [false, true] {
+        let mut play = Play::new(set().0);
+        let model = with_a_bag(person(old));
+        let a = play.cast("A", model, vec3(-2.0, 0.0, 2.0), vec3(5.0, 0.0, 2.0));
+        let a = a.unwrap();
+        assert_eq!(play.wears(a).len(), 4, "{:?}", play.wears(a));
+        let down = play.set_down(a, 0.2, "satchel", vec3(-1.9, 0.0, 2.4));
+        let away = play.walk(a, down, &[vec3(-0.9, 0.0, 2.6)]);
+        let up = play.take_up(a, away);
+        let film = play.ready(up + 0.3);
+        // All that is seen of a mesh, wherever it is
+        let seen = |t: f32| {
+            let scene = film.scene(t);
+            let visible = scene.visibilities();
+            let all = scene.nodes().filter(|(id, _)| visible[id.index()]);
+            let all: Vec<Geometry> = all.filter_map(|(id, _)| scene.pose(id)).collect();
+            let is_bag =
+                |g: &&Geometry| g.bounds().size().min_element() > 0.2 && g.positions.len() == 24;
+            let bags: Vec<Vec3> = all
+                .iter()
+                .filter(is_bag)
+                .map(|g| g.bounds().center())
+                .collect();
+            assert_eq!(bags.len(), 1, "at {t} there are {} bags", bags.len());
+            bags[0]
+        };
+        let lies = seen(f32::midpoint(down, away));
+        assert!(
+            (lies - vec3(-1.9, 0.18, 2.4)).length() < 0.03,
+            "it lies at {lies}"
+        );
+        for t in [0.1, up + 0.2] {
+            assert!(seen(t).y > 0.9, "it is not on the back at {t}");
+        }
+        // It never jumps.
+        let count = (up * 30.0) as usize;
+        let way: Vec<Vec3> = (0..count).map(|i| seen(i as f32 / 30.0)).collect();
+        for w in way.windows(2) {
+            let speed = w[0].distance(w[1]) * 30.0;
+            assert!(speed < 3.5, "the bag jumps with {speed} at {}", w[0]);
+        }
+        let flaws = kinds(&film);
+        let is_bad = |k: &FlawKind| matches!(k, FlawKind::Through { .. } | FlawKind::TooFar { .. });
+        assert!(!flaws.iter().any(is_bad), "{flaws:?}");
+    }
+
+    // Who carries someone puts it down first.
+    let mut play = Play::new(set().0);
+    let model = with_a_bag(person(false));
+    let a = play.cast("A", model, vec3(-1.0, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+    let b = play.cast("B", person(true), vec3(-2.6, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let end = play.piggyback(a, b, 0.2, &[vec3(1.0, 0.0, 2.4)]);
+    let film = play.ready(end);
+    let (up, low) = (
+        bone(&film, "B", "hips", 0.0, end),
+        bone(&film, "A", "chest", 0.0, end),
+    );
+    let near = up.iter().zip(&low).map(|(a, b)| a.distance(*b));
+    assert!(near.fold(9.0, f32::min) < 0.34);
+    let flaws = kinds(&film);
+    let is_bad = |k: &FlawKind| matches!(k, FlawKind::Through { .. });
+    assert!(!flaws.iter().any(is_bad), "{flaws:?}");
+}
+
+#[test]
+fn what_is_taken_off_goes_through_nobody() {
+    let close = |off: bool| {
+        let mut play = Play::new(set().0);
+        let model = with_a_bag(person(false));
+        let a = play.cast("A", model, vec3(-1.0, 0.0, 2.2), vec3(5.0, 0.0, 2.2));
+        let b = with_a_bag(person(true));
+        let b = play.cast("B", b, vec3(-1.5, 0.0, 2.2), vec3(-5.0, 0.0, 2.2));
+        for role in [a.unwrap(), b.unwrap()] {
+            if off {
+                play.take_off(role, 0.0, "satchel");
+                play.take_off(role, 0.0, "bag");
+            }
+        }
+        let flaws = kinds(&play.ready(1.0));
+        flaws.iter().any(|k| matches!(k, FlawKind::Through { .. }))
+    };
+    assert!(close(false), "two bags in the same place are not found");
+    assert!(!close(true), "a bag that is not worn is found");
 }

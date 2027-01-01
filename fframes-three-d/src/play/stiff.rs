@@ -107,7 +107,7 @@ fn tips(points: &[Vec3]) -> Vec<Vec3> {
 }
 
 /// The parts of a mesh whose triangles are connected: a number for each vertex.
-fn connected(positions: &[Vec3], indices: &[u32]) -> Vec<usize> {
+pub(super) fn connected(positions: &[Vec3], indices: &[u32]) -> Vec<usize> {
     let mut parent: Vec<usize> = (0..positions.len()).collect();
     fn top(parent: &mut [usize], mut i: usize) -> usize {
         while parent[i] != i {

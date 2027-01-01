@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 use glam::{Quat, Vec3, vec3};
 
 use super::{Hold, Pose, Script, Stunt};
-use crate::play::gait::{Spot, yaw_of};
+use crate::play::gait::{Spot, ease, yaw_of};
 use crate::play::whole::{flat, sign};
 use crate::play::{Play, Role};
 use crate::{Geometry, Material, Node, NodeId, Scene};
@@ -25,6 +25,9 @@ pub enum Exercise {
     PullUps(usize),
     /// Hangs and swings to the front and back so many times, higher each time. For the same bar.
     Swings(usize),
+    /// Swings higher and higher, and goes so many times all around the bar with a straight body, feet
+    /// first. For a bar 1.35 to 1.5 times as high as someone.
+    Giants(usize),
     /// Once around a bar at the height of the belly, feet first and backward, up onto straight arms and
     /// down again. For a bar 0.55 to 0.65 times as high as someone.
     BackHipCircle,
@@ -92,6 +95,12 @@ impl Stunt {
         let mut s = Script::new();
         let mut stunt = Self::empty(spot);
         stunt.grasp = Some(grasp);
+        // The way up to a higher bar takes longer.
+        let more = if matches!(exercise, Exercise::Giants(_)) {
+            0.16
+        } else {
+            0.0
+        };
         let high = |s: &mut Script| {
             s.at(0.4, |p| {
                 (p.angle, p.leg, p.raise) = (0.12, [0.86; 2], [1.2; 2]);
@@ -103,10 +112,12 @@ impl Stunt {
                 (p.open, p.arm) = ([0.05; 2], [0.985; 2]);
                 p.flex = [0.0; 2];
             })
-            .at(1.05, |p| {
+            .at(1.05 + more, |p| {
                 (p.raise, p.flex, p.look) = ([3.06; 2], [0.04; 2], -0.1);
             });
         };
+        // Where the body is upright at the end
+        let mut turn = 0.0;
         let last = match exercise {
             Exercise::PullUps(count) => {
                 high(&mut s);
@@ -149,6 +160,57 @@ impl Stunt {
                         (p.angle, p.curl, p.flex) = (far, 0.0, [0.04 - 0.4 * far; 2]);
                     });
                 }
+                t
+            }
+            Exercise::Giants(count) => {
+                high(&mut s);
+                let mut t = 1.05 + more;
+                // Long swings take more time.
+                let swings = [(-0.7, 0.72), (1.15, 1.0), (-1.6, 1.12), (2.1, 1.35)];
+                for (far, long) in swings {
+                    t += long;
+                    s.at(t, |p| {
+                        p.angle = far;
+                        let size = far.abs().min(1.2);
+                        p.flex = [if far < 0.0 { 0.35 } else { -0.22 } * size; 2];
+                        p.curl = if far < 0.0 { 0.12 } else { -0.1 };
+                    });
+                }
+                // Around: slow over the bar, and as fast below it as a body falls
+                let end = -TAU * count.max(1) as f32;
+                let mut angle = 2.1f32;
+                while angle > end - 1.5 {
+                    let step = 0.35f32.min(angle - (end - 1.5) + 1e-3);
+                    // From the lowest place
+                    let low = (angle - 0.5 * step).cos();
+                    let last = ease((end + 1.2 - angle) / 2.0);
+                    let speed = (3.2 + 13.5 * (1.0 + low)).sqrt();
+                    let start = ease((2.35 - angle) / 0.9);
+                    t += step / (speed * start.max(0.35)).max(0.8) * (1.0 + 0.6 * last);
+                    angle -= step;
+                    s.at(t, |p| {
+                        p.angle = angle;
+                        // Bent a bit when it goes up, and long when it falls
+                        let up = (-angle.sin()).max(0.0) * -angle.cos().min(0.0);
+                        let after = (-angle).sin().max(0.0) * angle.cos().max(0.0);
+                        p.flex = [0.03 + 0.5 * after + 0.15 * up; 2];
+                        p.curl = 0.12 * after;
+                    });
+                }
+                for (far, long) in [
+                    (1.0, 1.15),
+                    (-0.6, 1.0),
+                    (0.28, 0.9),
+                    (-0.08, 0.85),
+                    (0.0, 0.5),
+                ] {
+                    t += long;
+                    s.at(t, |p| {
+                        (p.angle, p.curl) = (end + far, 0.0);
+                        p.flex = [if far < 0.0 { -0.4 * far } else { -0.15 * far } + 0.03; 2];
+                    });
+                }
+                turn = end;
                 t
             }
             Exercise::BackHipCircle => {
@@ -231,15 +293,20 @@ impl Stunt {
             p.arm = [0.95; 2];
         })
         .at(last + 0.58, |p| {
-            (p.angle, p.leg, p.raise) = (0.25, [0.78; 2], [1.3; 2]);
-            p.legs(0.3, 0.3);
+            (p.angle, p.leg, p.raise) = (turn + 0.25, [0.78; 2], [1.3; 2]);
+            p.flex = [0.55; 2];
         })
-        .at(last + 1.2, |p| *p = Pose::STAND);
+        .at(last + 1.2, |p| {
+            *p = Pose {
+                angle: turn,
+                ..Pose::STAND
+            }
+        });
         stunt.holds = vec![
             hold(0, 0.0, 0.66),
             hold(1, 0.0, 0.66),
-            hold(2, 0.8, last + 0.12),
-            hold(3, 0.8, last + 0.12),
+            hold(2, 0.8 + more, last + 0.12),
+            hold(3, 0.8 + more, last + 0.12),
             hold(0, last + 0.4, last + 19.0),
             hold(1, last + 0.4, last + 19.0),
         ];

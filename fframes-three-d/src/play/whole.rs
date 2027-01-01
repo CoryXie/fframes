@@ -10,7 +10,7 @@ use super::actor::{Actor, Grip, Posture, SIDES};
 use super::gait::{Spot, along, ease, rounded, turned, yaw_of};
 use super::leap::{Face, Flight, Leap};
 use super::touch::Torso;
-use super::tricks::{Bears, Stunt};
+use super::tricks::{Bears, Lifted, Stunt};
 use super::{Play, Role};
 use crate::{Geometry, Material, ModelInstance, Node, NodeId, Scene};
 
@@ -183,11 +183,6 @@ pub(super) struct Four {
 impl Four {
     /// Over `length`, with strides of `stride`. `whole` has all places at full numbers.
     pub fn new(length: f32, stride: f32, beat: f32, whole: bool) -> Self {
-        Self::paced(length, stride, whole, |_| beat)
-    }
-
-    /// [`Four::new`] with its own beat for each stride, from where it begins.
-    pub fn paced(length: f32, stride: f32, whole: bool, pace: impl Fn(f32) -> f32) -> Self {
         let shift = if whole { 0.5 } else { 0.25 } * stride;
         let place = |pair: usize, i: usize| {
             if i == 0 {
@@ -203,10 +198,7 @@ impl Four {
         let mut tracks: [Track; 4] = Default::default();
         let mut now = 0.0;
         let mut i = 0;
-        let mut most = 0.0f32;
         while place(0, i) < length - 1e-4 || place(1, i) < length - 1e-4 {
-            let beat = pace(i as f32 * stride);
-            most = most.max(beat);
             for pair in 0..2 {
                 let (from, to) = (place(pair, i), place(pair, i + 1));
                 // The hand is a moment before the leg.
@@ -222,7 +214,7 @@ impl Four {
         }
         Self {
             tracks,
-            beat: most,
+            beat,
             long: now,
         }
     }
@@ -262,6 +254,9 @@ pub(super) enum Kind {
     Bears(Bears),
     /// On the back of someone, which is so deep
     Rides(Role, f32),
+    /// Below and above in a lift
+    Lifts(Arc<Lifted>),
+    Lifted(Role, Arc<Lifted>),
 }
 
 /// A time in which a move of the whole body has the pose.
@@ -371,9 +366,10 @@ impl Actor {
         self.bouts.iter().any(is)
     }
 
-    /// Whether it is on the back of someone at a time.
+    /// Whether it is on the back or in the hands of someone at a time.
     pub fn rides_on(&self, role: Role, time: f32) -> bool {
-        let is = |b: &Bout| matches!(b.kind, Kind::Rides(on, _) if on == role);
+        let is =
+            |b: &Bout| matches!(b.kind, Kind::Rides(on, _) | Kind::Lifted(on, _) if on == role);
         self.bouts.iter().any(|b| is(b) && b.share(time) > 0.0)
     }
 
@@ -441,6 +437,8 @@ impl Actor {
                 }
                 Kind::Trick(stunt) => self.tricks(stunt, time - bout.start),
                 Kind::Bears(bears) => self.bears(&base, *bears, time),
+                Kind::Lifts(plan) => self.lifts(&base, plan, time),
+                Kind::Lifted(_, plan) => self.lifted(plan, time),
                 Kind::Rides(role, back) => match torso(*role) {
                     Some(on) => self.rides(&on, *back),
                     None => base,

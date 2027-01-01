@@ -149,9 +149,38 @@ impl Face {
             return p;
         }
         let free = at(&self.outline, (p.y - self.middle[0].y) / FINE, lerp) - near;
-        let below = ease((self.middle[self.count].y + over + 0.04 - p.y) / 0.04);
+        let below = ease((self.middle[self.count].y + over + 0.12 - p.y) / 0.12);
         let in_it = (p.dot(self.front) - free).max(0.0);
         p - self.front * in_it * ease(up) * below
+    }
+}
+
+impl Face {
+    /// How far a foot has to come out, so that the leg from the hips to it is not in what sticks out.
+    fn clear(&self, hip: Vec3, foot: Vec3, thick: f32) -> f32 {
+        let (low, high) = (self.middle[0].y, self.middle[self.count].y);
+        let tall = hip.y - foot.y;
+        if tall < 0.05 {
+            return 0.0;
+        }
+        let (own, end) = (hip.dot(self.front), foot.dot(self.front));
+        let most = (self.outline.iter().enumerate())
+            .map(|(i, out)| (low + i as f32 * FINE, out - thick))
+            .filter(|(y, _)| *y < high + FINE)
+            .map(|(y, out)| ((y - foot.y) / tall, out))
+            .filter(|(s, _)| (0.0..0.85).contains(s))
+            .map(|(s, out)| (out - own * s) / (1.0 - s))
+            .fold(f32::MAX, f32::min);
+        (end - most).clamp(0.0, 0.9)
+    }
+
+    /// How much room there is to the front of a place.
+    fn room(&self, p: Vec3, thick: f32) -> f32 {
+        let (low, high) = (self.middle[0].y, self.middle[self.count].y);
+        let near = (self.outline.iter().enumerate())
+            .map(|(i, out)| (low + i as f32 * FINE - p.y, *out))
+            .filter(|(y, _)| p.y < high + 0.1 && (-0.14..0.14).contains(y));
+        near.map(|(_, out)| out).fold(f32::MAX, f32::min) - thick - p.dot(self.front)
     }
 }
 
@@ -448,8 +477,26 @@ impl Actor {
             }
         });
         for (side, foot) in feet.iter_mut().enumerate() {
-            foot.joint =
-                hips.lerp(foot.end, 0.5) + world * vec3(sign(side) * 0.6, 0.1, 0.5) * scale;
+            // A foot below a ledge lets go when the body is above it, and the knee goes to the side.
+            let hip = hips + world * (l.joint * vec3(sign(side), 1.0, 1.0));
+            let out = face.clear(hip, foot.end, 0.07 * scale);
+            foot.end -= face.front * out;
+            let free = ease(out / (0.2 * scale));
+            let hangs = world * Quat::from_rotation_x(0.7);
+            foot.turn = foot.turn.slerp(hangs, free);
+            let middle = hip.lerp(foot.end, 0.5);
+            let way = (foot.end - hip).normalize_or(Vec3::NEG_Y);
+            let bend = (l.thigh.powi(2) - 0.25 * hip.distance_squared(foot.end)).max(1e-4);
+            // The knee bends to the front as far as there is room, and else to the side.
+            let front = face.front.reject_from_normalized(way);
+            let front = front.normalize_or(face.front);
+            let aside = world * Vec3::X * sign(side);
+            let knee = middle + front * 0.5 * bend.sqrt();
+            let room = face.room(knee, 0.08 * scale) + 0.5 * bend.sqrt();
+            let most = lerp(0.635, -0.3, free);
+            let ahead = lower(most, room / bend.sqrt(), 0.1).max(-0.8);
+            let knee = front * ahead + aside * (1.0 - ahead * ahead).sqrt();
+            foot.joint = middle + (knee + Vec3::Y * 0.1) * 0.8 * scale;
         }
         let look = if down {
             0.5
@@ -689,16 +736,7 @@ impl Play {
             time
         };
         let time = self.actor(role).way.turn(time, yaw_of(front));
-        // Slower around what sticks out
-        let first = face.push.iter().position(|p| *p > 0.02);
-        let pace = |i: f32| {
-            if first.is_some_and(|f| i + 5.0 > f as f32) {
-                1.1
-            } else {
-                0.7
-            }
-        };
-        let four = Four::paced(face.count as f32, 2.0, true, pace);
+        let four = Four::new(face.count as f32, 2.0, 0.7, true);
         let stays_low = face.low && !down;
         let (take, leave) = (1.0, if stays_low { 1.4 } else { 1.0 });
         let end = time + take + four.long + leave;

@@ -2,6 +2,7 @@
 //! cameras show them by the names of the shots.
 
 mod actor;
+mod bag;
 mod band;
 mod dance;
 mod gait;
@@ -34,7 +35,7 @@ use talk::Said;
 pub use talk::{Line, SoundError, Subtitle};
 pub use touch::Dance;
 use touch::Torso;
-pub use tricks::{Bar, Exercise, Trick};
+pub use tricks::{Bar, Exercise, Lift, Trick};
 #[cfg(not(target_arch = "wasm32"))]
 pub use voice::{Voice, VoiceError, Voices};
 pub use whole::{Ladder, Lying, Stroke};
@@ -129,6 +130,8 @@ struct Prop {
     states: Vec<(f32, Held)>,
     /// How far it was away from its new place at each change. It goes there softly.
     gaps: Vec<Vec3>,
+    /// When someone wore it before
+    bag: Option<bag::Bag>,
 }
 
 /// The script of a scene. Each call says who does what from when on, in seconds, and returns when it
@@ -334,7 +337,8 @@ impl Play {
     }
 
     /// Takes off what a character wears: a bag, a hat, glasses, a coat. `part` is a part of the name of
-    /// its mesh in the file. It is gone at once, so do it in a cut. [`Play::put_on`] brings it back.
+    /// its mesh in the file. It is gone at once, so do it in a cut. [`Play::put_on`] brings it back. Use
+    /// [`Play::set_down`] to show how someone takes off a bag.
     pub fn take_off(&mut self, role: Role, time: f32, part: &str) {
         self.wear(role, time, part, false);
     }
@@ -502,6 +506,7 @@ impl Play {
             bounds,
             states: vec![(f32::NEG_INFINITY, Held::Lies(bounds.center(), 0.0))],
             gaps: Vec::new(),
+            bag: None,
         });
         self.props.len() - 1
     }
@@ -648,8 +653,8 @@ impl World for Early<'_> {
         self.0.torso(role, time)
     }
 
-    fn back(&self, role: Role, x: f32, y: f32, reach: f32) -> f32 {
-        self.0.back(role, x, y, reach)
+    fn back(&self, role: Role, place: [f32; 3], time: f32) -> f32 {
+        self.0.back(role, place, time)
     }
 }
 
@@ -678,8 +683,8 @@ impl World for Film {
             .unwrap_or_else(|| self.play.set.world_position(node))
     }
 
-    fn back(&self, role: Role, x: f32, y: f32, reach: f32) -> f32 {
-        self.play.actors[role.0].back(x, y, reach)
+    fn back(&self, role: Role, place: [f32; 3], time: f32) -> f32 {
+        self.play.actors[role.0].back(place, time)
     }
 
     fn torso(&self, role: Role, time: f32) -> Torso {
@@ -816,11 +821,13 @@ impl Film {
                     let grip = now.clone().find(|r| r.holds).map(|r| r.grip);
                     actor.palm(scene, &places[role.0], side, grip.unwrap_or_default())
                 });
-                palms.sum::<Vec3>() / hand.sides().count() as f32
+                let below = prop.bag.as_ref().map_or(0.0, |b| b.below);
+                palms.sum::<Vec3>() / hand.sides().count() as f32 - Vec3::Y * below
             }
         };
         let gap = prop.gaps.get(i).copied().unwrap_or(Vec3::ZERO);
-        at + gap * (1.0 - ease((time - since) / 0.35))
+        let long = if prop.bag.is_some() { bag::SLIDE } else { 0.35 };
+        at + gap * (1.0 - ease((time - since) / long))
     }
 
     /// What falls, for its [`Falling::hits`] and [`Falling::landings`]. Their times are those of the play.
@@ -888,6 +895,9 @@ impl Film {
         }
         self.falling.apply(&mut scene, time);
         for prop in &self.play.props {
+            if let Some(bag) = &prop.bag {
+                bag.show(&mut scene, prop.node, time);
+            }
             self.carry(&mut scene, &places, prop, time);
         }
         (scene, places)

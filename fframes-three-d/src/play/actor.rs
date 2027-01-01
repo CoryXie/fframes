@@ -134,8 +134,10 @@ pub(super) struct Build {
     pub head: f32,
     /// The breast in front of its bone
     pub breast: f32,
-    /// How deep the back is behind it, with bags, for squares of 5 cm
-    back: [[f32; ACROSS]; HIGH],
+    /// How deep the back is behind it for squares of 5 cm, for each mesh: its name, and the squares
+    backs: Vec<(String, Squares)>,
+    /// The names of the meshes of a bag
+    bag: Vec<String>,
     /// For each mesh with a bag or something else on the back: its name, and how far each part of it
     /// is above the hips and behind them
     bags: Vec<(String, Vec<(f32, f32)>)>,
@@ -185,14 +187,15 @@ pub(super) trait World {
     fn camera(&self, time: f32) -> Vec3;
     fn node(&self, node: NodeId, time: f32) -> Vec3;
     fn torso(&self, role: Role, time: f32) -> Torso;
-    /// How deep the back of someone is at a place of the torso.
-    fn back(&self, role: Role, x: f32, y: f32, reach: f32) -> f32;
+    /// How deep the back of someone is, see [`Actor::back`].
+    fn back(&self, role: Role, place: [f32; 3], time: f32) -> f32;
 }
 
 /// The squares of the back
 const SQUARE: f32 = 0.05;
 const ACROSS: usize = 12;
 const HIGH: usize = 14;
+type Squares = [[f32; ACROSS]; HIGH];
 
 /// The names of the bones that every actor has to have.
 const NEEDED: [&str; 15] = [
@@ -217,11 +220,12 @@ impl Actor {
     /// `Err` has the name of a bone that the model does not have.
     pub fn new(
         name: &str,
-        model: Model,
+        mut model: Model,
         spot: Spot,
         seed: u32,
         floor: Arc<Ground>,
     ) -> Result<Self, String> {
+        let bag = super::bag::part(&mut model);
         let mut scene = Scene::new();
         let at = model.add_to(&mut scene, None);
         let flip = axes(&model);
@@ -258,7 +262,7 @@ impl Actor {
         let bends: Vec<NodeId> = limbs.iter().flat_map(|l| [l.0, l.1]).collect();
         let mut whole = model.clone();
         let (stiff, thin) = split(&mut whole, scale, &bends);
-        let mut back = [[0.0f32; ACROSS]; HIGH];
+        let mut backs: Vec<(String, Squares)> = Vec::new();
         let mut bags: Vec<(String, Vec<(f32, f32)>)> = Vec::new();
         let breast = {
             let high = get("leftUpperArm").y;
@@ -266,6 +270,7 @@ impl Actor {
             for (id, parts) in parts(&model, &scene, &at) {
                 let Some(g) = scene.pose(id) else { continue };
                 let mut behind = [0.0f32; HIGH];
+                let mut back = [[0.0f32; ACROSS]; HIGH];
                 let thin = thin.get(&NodeId(id.0 - at.offset));
                 for (i, (p, part)) in g.positions.iter().zip(&parts).enumerate() {
                     if thin.is_some_and(|t| t.contains(&i)) {
@@ -293,6 +298,9 @@ impl Actor {
                         let square = &mut back[row as usize][column as usize];
                         *square = square.max(-own.z);
                     }
+                }
+                if back.iter().flatten().any(|deep| *deep > 0.0) {
+                    backs.push((names(&model, &scene, &at, id), back));
                 }
                 let parts: Vec<(f32, f32)> = (behind.iter().enumerate())
                     .filter(|(_, deep)| **deep > 0.12 * scale)
@@ -332,7 +340,10 @@ impl Actor {
             shoulder: get("leftUpperArm") - hips,
             head: head.y - hips.y,
             breast,
-            back,
+            backs,
+            bag: (bag.iter())
+                .map(|id| names(&model, &scene, &at, at.node(*id)))
+                .collect(),
             bags,
             limbs,
             stiff,
@@ -536,18 +547,34 @@ impl Actor {
     }
 
     /// How deep the back is behind the bone of the breast, under a hand. Its wrist is at this place
-    /// from the bone, and its fingers reach so far to the spine.
-    pub fn back(&self, x: f32, y: f32, reach: f32) -> f32 {
+    /// from the bone, and its fingers reach so far to the spine: `[x, y, reach]`. With all that it wears
+    /// at a time.
+    pub fn back(&self, [x, y, reach]: [f32; 3], time: f32) -> f32 {
         let part = |v: f32, count: usize| {
             ((v / SQUARE + count as f32 / 2.0).max(0.0) as usize).min(count - 1)
         };
         let tip = x - x.signum() * reach * self.build.scale;
         let (left, right) = (x.min(tip) - 0.02, x.max(tip) + 0.02);
-        let rows = &self.build.back[part(y - 0.05, HIGH)..=part(y + 0.1, HIGH)];
-        let near = rows
-            .iter()
-            .flat_map(|r| &r[part(left, ACROSS)..=part(right, ACROSS)]);
+        let worn = (self.build.backs.iter()).filter(|(name, _)| self.wears(name, time));
+        let rows = worn.flat_map(|(_, all)| &all[part(y - 0.05, HIGH)..=part(y + 0.1, HIGH)]);
+        let near = rows.flat_map(|r| &r[part(left, ACROSS)..=part(right, ACROSS)]);
         near.copied().fold(0.07 * self.build.scale, f32::max)
+    }
+
+    /// The meshes of a bag on the back that it wears at a time.
+    pub fn bag(&self, time: f32) -> Vec<String> {
+        let is_deep = |all: &Squares| {
+            let deep = all.iter().flatten().copied().fold(0.0, f32::max);
+            deep > 0.24 * self.build.scale
+        };
+
+        let all = self.build.backs.iter();
+        let deep = all.filter(|(_, squares)| is_deep(squares)).map(|b| &b.0);
+        let mut names: Vec<String> = deep.chain(&self.build.bag).cloned().collect();
+        names.sort();
+        names.dedup();
+        names.retain(|name| self.wears(name, time));
+        names
     }
 
     /// What it dances at a time.
@@ -956,7 +983,11 @@ impl Actor {
             };
             let legs = &self.build.legs;
             let shoulder = spot.at.y + legs.hips + self.build.shoulder.y;
-            let low = shoulder - to.y - self.build.arm;
+            // To the side an arm gets less far down.
+            let own = spot.turn() * vec3(self.build.shoulder.x * [1.0, -1.0][side], 0.0, 0.0);
+            let aside = (to - spot.at - own).with_y(0.0).length();
+            let aside = aside.min(0.6 * self.build.arm);
+            let low = shoulder - to.y - (self.build.arm.powi(2) - aside * aside).sqrt();
             (0.95 * low).clamp(0.0, 0.72 * legs.leg())
         };
         let part = i.checked_sub(1).map_or(1.0, |i| {
@@ -1159,7 +1190,7 @@ impl Actor {
                     .flat_map(|way| places.clone().map(move |p| (*way, p)));
                 let look = |((up, reach), (dx, dy)): ((f32, f32), (f32, f32))| {
                     let to = vec3(-sign * (x + dx), y + dy, 0.0) * they.scale;
-                    let back = others.map_or(0.1, |w| w.back(role, to.x, to.y, reach));
+                    let back = others.map_or(0.1, |w| w.back(role, [to.x, to.y, reach], time));
                     (to, back, up)
                 };
                 let mut best = look(((0.35, 0.17), (0.0, 0.0)));

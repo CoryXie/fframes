@@ -47,6 +47,7 @@ voices.
 | 21 ✓ | **Twists, bars, two together.** Turns around the long axis, pull-ups, swings, a hip circle; leapfrog and piggyback | Hands are at the bar while the feet are free, nobody goes through anybody |
 | 22 ✓ | **Two turns, giants, lifts, bags.** Double twists and backflips, all around a high bar; lifted, swung around, thrown and caught; bags put down and taken up; ledges as fast as walls | Hands hold or the body falls, a bag never jumps or doubles, what is taken off touches nobody |
 | 23 ✓ | **Rings, a beam, throws, pyramids.** A cross and an L on rings, a cartwheel on a beam, from one to another, six people on each other; hair goes around who is near | Hands have the rings, feet are on the beam, someone flies free and is caught, knees are on backs, nobody hits a low ceiling unseen |
+| 24 ✓ | **Nobody in the way.** People walk around each other; swings on rings, somersaults on a beam and out of a throw, standing on shoulders | Nobody comes nearer than 0.36 m on the way, feet are on the line of the beam and on the shoulders, who is thrown turns over and lands on both feet |
 
 The test film is one scene in a tea room with two people, tea and a wave goodbye. It grows with each
 step.

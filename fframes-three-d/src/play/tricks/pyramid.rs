@@ -6,8 +6,8 @@ use std::sync::Arc;
 use glam::{Quat, Vec3, vec3};
 
 use crate::play::actor::Actor;
-use crate::play::gait::{ease, yaw_of};
-use crate::play::whole::{Bout, Frame, Kind, Limb, axes, flat, sign};
+use crate::play::gait::yaw_of;
+use crate::play::whole::{Bout, Frame, Kind, Limb, axes, flat, glide, sign};
 use crate::play::{Play, Role};
 
 /// The way of one of them up and down.
@@ -20,27 +20,7 @@ pub(in crate::play) struct Stack {
 
 impl Stack {
     pub fn at(&self, time: f32) -> Frame {
-        let i = self.keys.partition_point(|k| k.0 <= time);
-        if i == 0 {
-            return self.keys[0].1;
-        }
-        if i == self.keys.len() {
-            return self.keys[i - 1].1;
-        }
-        let ((from, a), (to, b)) = (self.keys[i - 1], self.keys[i]);
-        let x = (time - from) / (to - from);
-        let mut now = a.mix(b, ease(x));
-        // Hands and feet go up on their way.
-        let up = (x * PI).sin().powi(2);
-        let lift = |now: &mut [Limb; 2], a: &[Limb; 2], b: &[Limb; 2]| {
-            for k in 0..2 {
-                let far = a[k].end.distance(b[k].end);
-                now[k].end.y += up * (0.35 * far).min(0.12);
-            }
-        };
-        lift(&mut now.hands, &a.hands, &b.hands);
-        lift(&mut now.feet, &a.feet, &b.feet);
-        now
+        glide(&self.keys, time)
     }
 }
 
@@ -128,7 +108,7 @@ impl Actor {
     }
 
     /// Bent, with the feet on one height and the hands on another one.
-    fn leans(&self, feet: [Vec3; 2], hands: [Vec3; 2], yaw: f32, low: f32) -> Frame {
+    pub(super) fn leans(&self, feet: [Vec3; 2], hands: [Vec3; 2], yaw: f32, low: f32) -> Frame {
         let (l, scale) = (&self.build.legs, self.build.scale);
         let world = Quat::from_rotation_y(yaw);
         let middle = (feet[0] + feet[1]) * 0.5;
@@ -172,8 +152,8 @@ impl Actor {
         Frame {
             hips,
             turns: [
-                world * Quat::from_rotation_x(0.6 * lean),
-                world * Quat::from_rotation_x(0.8 * lean),
+                world * Quat::from_rotation_x(0.88 * lean),
+                world * Quat::from_rotation_x(0.95 * lean),
                 chest,
                 world * Quat::from_rotation_x(0.3),
             ],
@@ -275,7 +255,7 @@ impl Play {
                     0.8 * size + 0.45 * size * r as f32
                 };
                 let goal = place + side * x_of(r, i) - front * back;
-                let there = self.actor(*role).way.walk(now, &[goal], 1.0);
+                let there = self.goes(*role, now, &[goal], 1.0);
                 ready = ready.max(self.actor(*role).way.turn(there, yaw));
             }
         }

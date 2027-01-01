@@ -4,9 +4,9 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use glam::{Quat, Vec3, vec3};
 
-use super::{Stunt, Trick};
+use super::{Line, Stunt, Trick};
 use crate::play::actor::Actor;
-use crate::play::gait::{Spot, ease, yaw_of};
+use crate::play::gait::{Sizes, Spot, ease, yaw_of};
 use crate::play::whole::{Bout, Frame, Kind, Limb, axes, sign};
 use crate::play::{Hand, Play, Role};
 use crate::{Geometry, Material, Node, NodeId, Scene};
@@ -24,6 +24,10 @@ pub struct Beam {
 pub enum BeamMove {
     /// A cartwheel along the beam. It needs 3.6 m of it.
     Cartwheel,
+    /// A whole turn in the air to the front, with one foot before the other one. It needs 1.6 m of it.
+    Somersault,
+    /// A whole turn in the air to the back. It needs 1 m of it.
+    Backflip,
     /// Turns around and walks the other way from here.
     Turn,
 }
@@ -119,7 +123,7 @@ impl Play {
             p.with_y(y.unwrap_or(start.y))
         };
         let before = low(self, from - along * 0.42 * scale);
-        let time = self.actor(role).way.walk(time, &[before], 1.0);
+        let time = self.goes(role, time, &[before], 1.0);
         let time = self.actor(role).way.turn(time, yaw);
         self.actor(role).way.line = Some((from, along));
         let mut s = 0.24 * scale;
@@ -136,11 +140,18 @@ impl Play {
                 0.2 * scale
             };
             let left = (end - s) * way;
-            let fits = next != Some(BeamMove::Cartwheel) || left > 3.3 * scale;
+            let need = match next {
+                Some(BeamMove::Cartwheel) => 3.3 * scale,
+                Some(BeamMove::Somersault) => 1.0 * scale,
+                _ => 0.0,
+            };
+            let fits = left > need;
             // The way is shared by all moves that come.
             let goes = match next {
                 None => left,
-                Some(BeamMove::Cartwheel) => (left - 3.3 * scale).clamp(0.0, 0.7 * scale),
+                Some(BeamMove::Cartwheel | BeamMove::Somersault | BeamMove::Backflip) => {
+                    (left - need).clamp(0.0, 0.7 * scale)
+                }
                 Some(BeamMove::Turn) => 0.6 * left,
             };
             if goes > 0.1 {
@@ -167,11 +178,25 @@ impl Play {
                     self.balancing(role, begins, now + 0.2);
                     let spot = self.mark(role);
                     let mut stunt = Stunt::plan(Trick::Cartwheel(Hand::Left), spot);
-                    stunt.line = true;
+                    stunt.line = Some(Line::Side);
                     now = self.perform_stunt(role, now + 0.1, stunt);
                     begins = now - 0.25;
                     s = (self.mark(role).at - from).dot(along);
                     now = self.actor(role).way.turn(now + 0.1, ahead);
+                }
+                Some(BeamMove::Somersault | BeamMove::Backflip) if fits => {
+                    self.balancing(role, begins, now + 0.3);
+                    let trick = if next == Some(BeamMove::Somersault) {
+                        Trick::Somersault
+                    } else {
+                        Trick::Backflip
+                    };
+                    let mut stunt = Stunt::plan(trick, self.mark(role));
+                    stunt.line = Some(Line::Front);
+                    now = self.perform_stunt(role, now + 0.2, stunt);
+                    begins = now - 0.3;
+                    s = (self.mark(role).at - from).dot(along);
+                    now += 0.3;
                 }
                 _ => {}
             }
@@ -187,6 +212,11 @@ impl Play {
         let bout = Bout::new(from, to.max(from + 0.5), (0.4, 0.3), Kind::Balances);
         self.begin_bout(role, bout);
     }
+}
+
+/// How far a foot is before the middle when both stand on a line.
+pub(in crate::play) fn stagger(sizes: &Sizes) -> f32 {
+    0.15 * sizes.leg()
 }
 
 /// How far a foot of a body at a spot has to go to the side to be on a line.

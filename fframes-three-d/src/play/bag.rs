@@ -393,7 +393,7 @@ impl Play {
         let time = self.stand(role, time);
         let spot = bag.spot;
         let time = if (self.mark(role).at - spot.at).with_y(0.0).length() > 0.03 {
-            self.actor(role).way.walk(time, &[spot.at], 1.0)
+            self.goes(role, time, &[spot.at], 1.0)
         } else {
             time
         };

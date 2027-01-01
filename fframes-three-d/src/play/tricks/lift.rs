@@ -8,7 +8,7 @@ use glam::{Quat, Vec3, vec3};
 use super::G;
 use crate::play::actor::{Actor, Build};
 use crate::play::gait::{Spot, ease, turned};
-use crate::play::whole::{Bout, Frame, Kind, Limb, axes, sign};
+use crate::play::whole::{Bout, Frame, Kind, Limb, axes, flat, sign};
 use crate::play::{Look, Play, Role};
 
 /// What [`Play::lift`] does.
@@ -20,6 +20,9 @@ pub enum Lift {
     Around(usize),
     /// Up, and so many times into the air: about 40 cm, and into the hands again.
     Toss(usize),
+    /// Up into the air, where the other one does a somersault to the back and lands on both feet. It needs
+    /// 3.2 m of height and 1.5 m of free room behind the other one.
+    Flip,
 }
 
 /// The moments of a lift, from its start.
@@ -37,6 +40,9 @@ struct Key {
     /// How far the arms of the one above are spread, and the legs go to the back
     spread: f32,
     fold: f32,
+    /// How far it has turned over to the back, and how small it makes itself
+    turn: f32,
+    tuck: f32,
 }
 
 /// The one who catches.
@@ -60,6 +66,8 @@ pub(in crate::play) struct Lifted {
     /// As high as the hands get
     top: f32,
     catcher: Option<Catcher>,
+    /// When nobody has it any more
+    leaves: Option<f32>,
     /// Who lifts and who catches
     holders: Vec<Role>,
 }
@@ -123,6 +131,8 @@ impl Lifted {
             dips: [0, 1].map(|i| soft(a.dips[i], b.dips[i])),
             spread: soft(a.spread, b.spread),
             fold: soft(a.fold, b.fold),
+            turn: a.turn + (b.turn - a.turn) * x,
+            tuck: soft(a.tuck, b.tuck),
         }
     }
 
@@ -133,7 +143,7 @@ impl Lifted {
         let hips = spot.at + spot.front() * key.out + Vec3::Y * key.high;
         let turn = spot.turn()
             * Quat::from_rotation_y(PI)
-            * Quat::from_rotation_x(0.16 * key.fold.max(0.0));
+            * Quat::from_rotation_x(0.16 * key.fold.max(0.0) - key.turn);
         let waist = [0, 1].map(|side| {
             // The left hand of the one below is at the right side.
             let wide = b.legs.joint.x.abs() + 0.075 * b.scale;
@@ -164,7 +174,7 @@ impl Lifted {
     /// Whether the hands of someone have the one above, `0..1`.
     fn holds(&self, who: usize, time: f32) -> f32 {
         match &self.catcher {
-            None => 1.0,
+            None => (self.leaves).map_or(1.0, |t| 1.0 - ease((time - t) / 0.25)),
             Some(c) if who == 0 => 1.0 - ease((time - c.times[0]) / 0.25),
             Some(c) => ease((time - c.times[1]) / 0.12 + 1.0),
         }
@@ -226,7 +236,10 @@ impl Actor {
                 bend: 0.3,
             };
             // Before it catches and after it has thrown
-            let ready = if who == 0 {
+            let ready = if plan.leaves.is_some() {
+                // Out of the way of the head
+                vec3(x * 0.03, -0.3, 0.22)
+            } else if who == 0 {
                 vec3(x * 0.04, 0.12, 0.36)
             } else {
                 vec3(x * 0.06, 0.16, 0.36)
@@ -250,6 +263,7 @@ impl Actor {
         let (_, below, shoulders) = plan.below(0, time);
         let spot = plan.spot(time);
         let level = spot.turn() * Quat::from_rotation_y(PI);
+        let own_level = level * Quat::from_rotation_x(-key.turn);
         let floor = spot.at + spot.front() * key.out;
         let chest = turn * Quat::from_rotation_x(0.06 * key.fold);
         let hands = [0, 1].map(|side| {
@@ -276,7 +290,14 @@ impl Actor {
                 turn: chest * axes(way * x, vec3(-x * 0.4, 0.9, 0.0).normalize()),
                 bend: 0.08,
             };
-            hold.mix(free, spread)
+            // At the shins
+            let small = Limb {
+                end: own + chest * vec3(-x * 0.02, -0.62, 0.62).normalize() * 0.8 * most,
+                joint: own + chest * vec3(x * 0.6, -0.3, 0.2) * scale,
+                turn: chest * Quat::from_rotation_x(0.9) * flat(side),
+                bend: 0.5,
+            };
+            hold.mix(free, spread).mix(small, key.tuck)
         });
         let feet = [0, 1].map(|side| {
             let x = sign(side);
@@ -284,11 +305,12 @@ impl Actor {
             let ground = floor + level * (l.ankle * vec3(x, 1.0, 1.0));
             let ground = ground.with_y(spot.at.y + l.ankle.y);
             // One leg goes up more than the other one.
-            let fold = key.fold * if side == 0 { 1.0 } else { 0.72 };
+            let other = 0.72 + 0.28 * key.tuck;
+            let fold = key.fold * if side == 0 { 1.0 } else { other };
             let way = |angle: f32| turn * vec3(x * 0.05, -angle.cos(), -angle.sin()).normalize();
             // To the back, or the knees to the front
             let (thigh, shin) = if fold < 0.0 {
-                (fold, 0.3 * fold)
+                (fold, (0.3 - 0.95 * key.tuck) * fold)
             } else {
                 (0.18 * fold, 1.23 * fold)
             };
@@ -299,8 +321,8 @@ impl Actor {
             let long = Quat::from_rotation_x(0.9 * free + 1.1 * fold.max(0.0) * free);
             Limb {
                 end,
-                joint: root.lerp(end, 0.5) + level * vec3(x * 0.25, 0.0, 0.6) * scale,
-                turn: level * long,
+                joint: root.lerp(end, 0.5) + own_level * vec3(x * 0.25, 0.0, 0.6) * scale,
+                turn: own_level * long,
                 bend: 0.0,
             }
         });
@@ -310,7 +332,7 @@ impl Actor {
                 turn,
                 turn.slerp(chest, 0.5),
                 chest,
-                level * Quat::from_rotation_x(0.1 + 0.3 * key.fold.max(0.0)),
+                own_level * Quat::from_rotation_x(0.1 + 0.3 * key.fold.max(0.0)),
             ],
             hands,
             feet,
@@ -359,7 +381,7 @@ impl Play {
                 let side = side * if from.dot(side) < 0.0 { -1.0 } else { 1.0 };
                 places.insert(0, spot.at + spot.front() * 0.6 * far + side * 0.8 * size);
             }
-            let comes = self.actor(c).way.walk(time, &places, 1.0);
+            let comes = self.goes(c, time, &places, 1.0);
             let comes = self.actor(c).way.turn(comes, own.yaw);
             (there.max(comes - 1.0), Some((c, self.mark(c))))
         } else {
@@ -390,6 +412,8 @@ impl Play {
             dips: [0.0; 2],
             spread: 0.0,
             fold: 0.0,
+            turn: 0.0,
+            tuck: 0.0,
         };
         let mut keys = vec![first];
         let mut add = |long: f32, change: &dyn Fn(&mut Key)| {
@@ -412,6 +436,7 @@ impl Play {
         });
         let mut turns = None;
         let mut caught = None;
+        let mut lands = None;
         match lift {
             Lift::High(seconds) => {
                 add(0.5, &|k| k.spread = 1.0);
@@ -436,6 +461,53 @@ impl Play {
                 add((long - 0.7).max(0.1), &|_| ());
                 add(0.35, &|k| k.fold = 1.0);
                 turns = Some(end);
+            }
+            Lift::Flip => {
+                let rise = (room - high).clamp(0.3, 0.42);
+                let high = high - 0.04 * size;
+                let speed = (2.0 * G * rise).sqrt();
+                let fall = (2.0 * G * (high + rise - stands)).sqrt();
+                let (rises, falls) = (speed / G, fall / G);
+                let flight = rises + falls;
+                let (leaves, comes) = (near + 0.1 * size, near + 1.3 * size);
+                let slide = (comes - leaves) / flight;
+                add(0.3, &|k| k.spread = 1.0);
+                add(0.36, &|k| {
+                    (k.high, k.dips[0]) = (high - 0.29 * size, 0.12 * leg);
+                    k.fold = 0.5;
+                });
+                let lets_go = add(0.2, &|k| {
+                    (k.high, k.speed, k.dips[0]) = (high, speed, 0.0);
+                    (k.out, k.slide, k.fold) = (leaves, slide, -0.1);
+                });
+                // Over in the middle of the flight
+                let part = |x: f32| {
+                    let t = x * flight;
+                    let y = high + speed * t - 0.5 * G * t * t;
+                    (y, speed - G * t, leaves + slide * t)
+                };
+                let mut last = 0.0;
+                for (x, turn, tuck, fold) in [
+                    (0.14, 0.3, 0.1, -0.5),
+                    (0.34, 1.9, 1.0, -1.9),
+                    (0.66, 5.0, 1.0, -1.9),
+                    (0.84, 5.95, 0.15, -0.6),
+                    (1.0, 2.0 * PI - 0.08, 0.0, -0.15),
+                ] {
+                    add((x - last) * flight, &|k| {
+                        (k.high, k.speed, k.out) = part(x);
+                        (k.slide, k.turn, k.tuck, k.fold) = (slide, turn, tuck, fold);
+                    });
+                    last = x;
+                }
+                let has = lets_go + flight;
+                let deep = 0.3 * builds[1].legs.leg();
+                add(2.2 * deep / fall, &|k| {
+                    k.high = stands - deep;
+                    (k.turn, k.fold, k.slide) = (2.0 * PI, 0.0, 0.0);
+                    k.out = comes + 0.03 * size;
+                });
+                lands = Some([start + lets_go, start + has]);
             }
             Lift::Toss(_) if other.is_some() => {
                 let rise = (room - high).clamp(0.06, 0.34);
@@ -503,12 +575,19 @@ impl Play {
         } else {
             (0, apart, 0.0)
         };
-        add(0.8, &|k| {
-            (k.high, k.out) = (stands - 0.05 * builds[1].scale, ends);
-            k.dips[holder] = 0.13 * leg;
-            (k.fold, k.spread) = (0.0, spread);
+        let ends = if lands.is_some() {
+            near + 1.33 * size
+        } else {
+            add(0.8, &|k| {
+                (k.high, k.out) = (stands - 0.05 * builds[1].scale, ends);
+                k.dips[holder] = 0.13 * leg;
+                (k.fold, k.spread) = (0.0, spread);
+            });
+            ends
+        };
+        add(if lands.is_some() { 0.6 } else { 0.4 }, &|k| {
+            (k.high, k.dips[holder]) = (stands, 0.0);
         });
-        add(0.4, &|k| (k.high, k.dips[holder]) = (stands, 0.0));
         let end = start + add(FADE, &|_| ());
         let end = end.max(turns.unwrap_or(end));
         let count = ((end - start) * RATE).ceil() as usize + 1;
@@ -530,9 +609,9 @@ impl Play {
         if turns.is_some() {
             self.actor(b).way.carried(&along);
         }
-        if let Some([lets_go, has]) = caught {
+        if let Some([lets_go, has]) = caught.or(lands) {
             let from = self.mark(b);
-            let at = spots[0].at + spots[0].front() * (far - apart);
+            let at = spots[0].at + spots[0].front() * ends;
             let to = Spot { at, ..from };
             self.actor(b).way.carried(&[(lets_go, from), (has, to)]);
         }
@@ -552,6 +631,7 @@ impl Play {
             builds,
             top,
             catcher,
+            leaves: lands.map(|t| t[0]),
             holders,
         });
         let fades = (FADE, FADE);
@@ -576,6 +656,10 @@ impl Play {
                 .touches
                 .push((there - 1.5, end + 0.5, other));
         }
-        end
+        // Who has caught the other one gives room.
+        other.map_or(end, |(c, spot)| {
+            let back = spot.at - spot.front() * 0.3 * size;
+            self.actor(c).way.shift(end, back, spot.yaw, 0.5)
+        })
     }
 }

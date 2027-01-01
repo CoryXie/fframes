@@ -89,7 +89,10 @@ impl Grasp {
             let x = sign(side);
             let out = (Vec3::X * x + Vec3::Y * 0.3).reject_from_normalized(arm);
             let turn = axes(arm * x, out.normalize_or(Vec3::Y));
-            return (self.at.with_x(to.x) - arm.with_x(0.0) * 0.08 * scale, turn);
+            // The straps give way to the side of the body when it swings.
+            let gives = Vec3::NEG_Z * arm.z * arm.y.max(0.0) * 0.16 * scale;
+            let at = self.at.with_x(to.x) + gives;
+            return (at - arm.with_x(0.0) * 0.08 * scale, turn);
         }
         let on = self.at + Vec3::X * sign(side) * self.wide;
         if self.is_low {
@@ -375,7 +378,7 @@ impl Play {
         let floor = self.ground.between(below, f32::MIN, below.y - 0.2);
         let below = below.with_y(floor.unwrap_or(start.at.y));
         let time = if (start.at - below).with_y(0.0).length() > 0.03 {
-            self.actor(role).way.walk(time, &[below], 1.0)
+            self.goes(role, time, &[below], 1.0)
         } else {
             time
         };

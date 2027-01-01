@@ -20,17 +20,19 @@ mod lift;
 mod pair;
 mod pyramid;
 mod rings;
+mod tower;
 
 use bar::Grasp;
 pub use bar::{Bar, Exercise};
 pub use beam::{Beam, BeamMove};
-pub(super) use beam::{around, to_line};
+pub(super) use beam::{around, stagger, to_line};
 pub use lift::Lift;
 pub(super) use lift::Lifted;
 pub(super) use pair::Bears;
 pub(super) use pyramid::Stack;
 pub(super) use rings::Hung;
 pub use rings::{RingMove, Rings};
+pub(super) use tower::Tower;
 
 const G: f32 = 9.81;
 /// Samples of the way in a second
@@ -162,6 +164,13 @@ struct Parts {
     ends: [Vec3; 4],
 }
 
+/// How a body is on a beam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Side,
+    Front,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Stunt {
     keys: Vec<(f32, Pose)>,
@@ -174,8 +183,8 @@ pub(super) struct Stunt {
     belly: Option<(f32, f32)>,
     /// The way down is that up in a mirror, or the same way back. This is the middle.
     middle: Option<f32>,
-    /// All limbs are on one line, on a beam.
-    line: bool,
+    /// All limbs are on one line, on a beam: to the side, or to the front.
+    line: Option<Line>,
     /// How far it flies
     far: f32,
     /// A cartwheel turns to the side, to the left with 1 and to the right with -1.
@@ -268,7 +277,7 @@ impl Stunt {
             grasp: None,
             belly: None,
             middle: None,
-            line: false,
+            line: None,
             far: 0.0,
             side: None,
             spot,
@@ -754,7 +763,7 @@ impl Stunt {
                     }
                     place
                 };
-                if self.line {
+                if self.line == Some(Line::Side) {
                     // The middle of a hand is before the wrist.
                     let off = l.ankle.z + 0.4 * l.ball - 0.07 * scale;
                     h.place.z = feet[0].z + if h.limb > 1 { off - l.ankle.z } else { 0.0 };
@@ -769,6 +778,12 @@ impl Stunt {
                         h.place = place.with_y(ground(place) + l.ankle.y);
                     }
                     last_foot = Some(h.place - ankle(h.limb));
+                    if self.line == Some(Line::Front) {
+                        // One foot before the other one
+                        let off = sign(h.limb) * stagger(l);
+                        h.place.x = 0.0;
+                        h.place.z += off;
+                    }
                 }
             }
             let mut sum = Vec3::ZERO;
@@ -957,7 +972,11 @@ impl Stunt {
         let l = &build.legs;
         let last = self.holds.iter().find(|h| h.to > self.long);
         let at = last.map_or(Vec3::ZERO, |h| {
-            h.place - l.ankle * vec3(sign(h.limb), 1.0, 1.0)
+            if self.line == Some(Line::Front) {
+                h.place - l.ankle.with_x(0.0) - Vec3::Z * sign(h.limb) * stagger(l)
+            } else {
+                h.place - l.ankle * vec3(sign(h.limb), 1.0, 1.0)
+            }
         });
         Spot {
             at: self.spot.at + self.spot.turn() * at,
@@ -1118,7 +1137,7 @@ impl Play {
         let feet = [0, 1].map(|s| own(self.actors[role.0].way.foot(s, f32::MAX).ankle));
         let line = stunt.line;
         let ground = |p: Vec3| {
-            if line {
+            if line.is_some() {
                 return 0.0;
             }
             let at = from.at + world * p;

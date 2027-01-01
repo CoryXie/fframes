@@ -29,6 +29,9 @@ pub enum RingMove {
     LSit(f32),
     /// With the arms straight to the sides.
     Cross(f32),
+    /// Down, and so many swings to the front and the back in the hang, higher each time. What holds itself
+    /// above the rings after that pulls up again.
+    Swings(usize),
 }
 
 const RADIUS: f32 = 0.09;
@@ -146,6 +149,66 @@ impl Hung {
 }
 
 impl Stunt {
+    /// Up onto straight arms: a pull, the breast over the hands, and a push.
+    fn pulls_up(s: &mut Script, t: &mut f32) {
+        s.at(*t + 0.75, |p| {
+            (p.raise, p.arm, p.angle) = ([2.15; 2], [0.42; 2], -0.12);
+            (p.flex, p.leg, p.open) = ([0.35; 2], [0.96; 2], [0.5; 2]);
+        })
+        .at(*t + 1.15, |p| {
+            (p.raise, p.arm, p.angle) = ([1.2; 2], [0.42; 2], 0.42);
+            (p.flex, p.look) = ([0.6; 2], 0.0);
+        })
+        .at(*t + 1.5, |p| {
+            (p.raise, p.arm, p.angle) = ([0.5; 2], [0.44; 2], 0.36);
+            p.flex = [0.45; 2];
+        })
+        .at(*t + 2.15, |p| {
+            (p.raise, p.arm, p.angle) = ([0.12; 2], [0.985; 2], 0.03);
+            (p.open, p.flex, p.leg) = ([0.18; 2], [0.06; 2], [0.995; 2]);
+        });
+        *t += 2.15;
+    }
+
+    /// The same way down into the hang.
+    fn comes_down(s: &mut Script, t: &mut f32) {
+        s.at(*t + 0.6, |p| {
+            (p.raise, p.arm, p.angle) = ([0.6; 2], [0.46; 2], 0.34);
+            (p.flex, p.open) = ([0.4; 2], [0.5; 2]);
+        })
+        .at(*t + 0.95, |p| {
+            (p.raise, p.arm, p.angle) = ([1.3; 2], [0.42; 2], 0.3);
+        })
+        .at(*t + 1.3, |p| {
+            (p.raise, p.arm, p.angle) = ([2.1; 2], [0.45; 2], -0.05);
+        })
+        .at(*t + 2.0, |p| {
+            (p.raise, p.arm, p.angle) = ([3.06; 2], [0.985; 2], 0.0);
+            (p.flex, p.open) = ([0.04; 2], [0.05; 2]);
+        });
+        *t += 2.0;
+    }
+
+    fn swings(s: &mut Script, t: &mut f32, count: usize) {
+        for i in 0..count.max(1) * 2 {
+            let far = 0.35 + 0.75 * (i as f32 / 4.0).min(1.0);
+            // With the feet to the front at first
+            let way = if i % 2 == 0 { -1.0 } else { 1.0 };
+            *t += if i == 0 { 0.65 } else { 0.95 + 0.1 * far };
+            s.at(*t, |p| {
+                p.angle = way * far;
+                p.flex = [if way < 0.0 { 0.45 * far } else { -0.3 * far }; 2];
+                p.curl = if way < 0.0 { 0.12 } else { -0.1 };
+            });
+        }
+        for far in [-0.35, 0.12, 0.0] {
+            *t += 0.9;
+            s.at(*t, |p| {
+                (p.angle, p.curl, p.flex) = (far, 0.0, [0.04 - 0.4 * far; 2]);
+            });
+        }
+    }
+
     fn on_rings(moves: &[RingMove], spot: Spot, grasp: Grasp) -> Self {
         let mut s = Script::new();
         let mut stunt = Self::empty(spot);
@@ -162,25 +225,9 @@ impl Stunt {
         })
         .at(1.25, |p| {
             (p.raise, p.flex, p.look) = ([3.06; 2], [0.04; 2], -0.1);
-        })
-        // Up: a pull, the breast over the hands, and a push
-        .at(2.0, |p| {
-            (p.raise, p.arm, p.angle) = ([2.15; 2], [0.42; 2], -0.12);
-            (p.flex, p.leg, p.open) = ([0.35; 2], [0.96; 2], [0.5; 2]);
-        })
-        .at(2.4, |p| {
-            (p.raise, p.arm, p.angle) = ([1.2; 2], [0.42; 2], 0.42);
-            (p.flex, p.look) = ([0.6; 2], 0.0);
-        })
-        .at(2.75, |p| {
-            (p.raise, p.arm, p.angle) = ([0.5; 2], [0.44; 2], 0.36);
-            p.flex = [0.45; 2];
-        })
-        .at(3.4, |p| {
-            (p.raise, p.arm, p.angle) = ([0.12; 2], [0.985; 2], 0.03);
-            (p.open, p.flex, p.leg) = ([0.18; 2], [0.06; 2], [0.995; 2]);
         });
-        let mut t = 3.4;
+        let mut t = 1.25;
+        let mut is_up = false;
         for m in moves {
             // Nobody is quite still on rings.
             let stay = |s: &mut Script, t: &mut f32, seconds: f32| {
@@ -191,7 +238,17 @@ impl Stunt {
                     s.at(*t, |p| p.angle = 0.03 + by);
                 }
             };
+            let hangs = matches!(m, RingMove::Swings(_));
+            if hangs == is_up {
+                if hangs {
+                    Self::comes_down(&mut s, &mut t);
+                } else {
+                    Self::pulls_up(&mut s, &mut t);
+                }
+                is_up = !hangs;
+            }
             match *m {
+                RingMove::Swings(count) => Self::swings(&mut s, &mut t, count),
                 RingMove::Support(seconds) => stay(&mut s, &mut t, seconds),
                 RingMove::LSit(seconds) => {
                     t += 0.7;
@@ -215,21 +272,10 @@ impl Stunt {
                 }
             }
         }
-        s.at(t + 0.6, |p| {
-            (p.raise, p.arm, p.angle) = ([0.6; 2], [0.46; 2], 0.34);
-            (p.flex, p.open) = ([0.4; 2], [0.5; 2]);
-        })
-        .at(t + 0.95, |p| {
-            (p.raise, p.arm, p.angle) = ([1.3; 2], [0.42; 2], 0.3);
-        })
-        .at(t + 1.3, |p| {
-            (p.raise, p.arm, p.angle) = ([2.1; 2], [0.45; 2], -0.05);
-        })
-        .at(t + 2.0, |p| {
-            (p.raise, p.arm, p.angle) = ([3.06; 2], [0.985; 2], 0.0);
-            (p.flex, p.open) = ([0.04; 2], [0.05; 2]);
-        });
-        let last = t + 2.3;
+        if is_up {
+            Self::comes_down(&mut s, &mut t);
+        }
+        let last = t + 0.3;
         s.at(last, |_| ())
             .at(last + 0.35, |p| {
                 (p.flex, p.leg, p.raise) = ([0.12; 2], [0.96; 2], [2.6; 2]);
@@ -272,7 +318,7 @@ impl Play {
         let floor = self.ground.between(below, f32::MIN, below.y - 0.5);
         let below = below.with_y(floor.unwrap_or(start.at.y));
         let time = if (start.at - below).with_y(0.0).length() > 0.03 {
-            self.actor(role).way.walk(time, &[below], 1.0)
+            self.goes(role, time, &[below], 1.0)
         } else {
             time
         };

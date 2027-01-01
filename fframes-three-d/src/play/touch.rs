@@ -241,7 +241,7 @@ impl Play {
             time
         } else if far > apart {
             let mark = to.at + way * apart;
-            self.actor(a).way.walk(time, &[mark], speed)
+            self.goes(a, time, &[mark], speed)
         } else {
             let mark = to.at + way * apart;
             self.actor(a).way.shift(time, mark, from.yaw, 0.5)

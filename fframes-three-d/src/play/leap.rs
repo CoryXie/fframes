@@ -731,7 +731,7 @@ impl Play {
             } else {
                 around(start.at, from, high)
             };
-            self.actor(role).way.walk(time, &around, 1.0)
+            self.goes(role, time, &around, 1.0)
         } else {
             time
         };

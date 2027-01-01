@@ -9,6 +9,7 @@ mod gait;
 mod ground;
 mod leap;
 mod music;
+mod paths;
 mod review;
 mod shot;
 mod stiff;
@@ -252,7 +253,7 @@ impl Play {
     /// hurry.
     pub fn walk_at(&mut self, role: Role, time: f32, places: &[Vec3], speed: f32) -> f32 {
         let time = self.stand(role, time);
-        self.actor(role).way.walk(time, places, speed)
+        self.goes(role, time, places, speed)
     }
 
     /// Runs over these places, about 3 m/s, and stops at the last one. On stairs and for less than 2 m it
@@ -264,7 +265,8 @@ impl Play {
     /// [`Play::run`] with a speed: 0.7 for a jog, and 1.6 for a sprint.
     pub fn run_at(&mut self, role: Role, time: f32, places: &[Vec3], speed: f32) -> f32 {
         let time = self.stand(role, time);
-        self.actor(role).way.run(time, places, speed)
+        let (time, places) = self.around(role, time, places, paths::RUN * speed);
+        self.actor(role).way.run(time, &places, speed)
     }
 
     /// Turns on the spot until it looks toward a place.
@@ -389,10 +391,11 @@ impl Play {
         let mark = place + front * actor.before_seat(posture);
         let far = (actor.way.end().1.at - mark).with_y(0.0).length();
         let time = if far > 0.02 {
-            actor.way.walk(time, &[mark], 1.0)
+            self.goes(role, time, &[mark], 1.0)
         } else {
             time
         };
+        let actor = self.actor(role);
         let time = actor.way.turn(time, yaw_of(front));
         // How high the cushion is above the feet
         let high = place.y - actor.way.end().1.at.y;

@@ -2,7 +2,7 @@
 //! a foot that stands never slides.
 
 use super::ground::{Ground, Sole};
-use super::tricks::{around, to_line};
+use super::tricks::{around, stagger, to_line};
 use glam::{Quat, Vec3};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -165,6 +165,16 @@ impl Way {
             .unwrap_or(at.y)
     }
 
+    /// [`Way::sole`] for who stands still: on a beam one foot is so many steps before the middle.
+    fn stands_on(&self, spot: Spot, side: usize, steps: f32) -> Sole {
+        let mut sole = self.sole(spot, side);
+        if let Some((_, along)) = self.line {
+            let front = spot.front();
+            sole.spot.at += along * along.dot(front) * steps * stagger(&self.sizes);
+        }
+        sole
+    }
+
     /// Where a foot is for a body at a spot.
     fn sole(&self, spot: Spot, side: usize) -> Sole {
         let Some(line) = self.line else {
@@ -189,7 +199,7 @@ impl Way {
         }
         let (time, spot) = self.end();
         for side in 0..2 {
-            let to = self.sole(spot, side);
+            let to = self.stands_on(spot, side, if side == 0 { 1.0 } else { -1.0 });
             self.steps.push(Step {
                 side,
                 start: time - 0.02,
@@ -285,9 +295,11 @@ impl Way {
             (Some(step), Some(run)) if step.is_run && run.1 >= now - 1e-3 => 0.72 * run.2,
             _ => 0.0,
         };
-        for spot in spots.iter().chain(stops.then_some(end)) {
+        for (i, spot) in spots.iter().chain(stops.then_some(end)).enumerate() {
             let from = self.last[side];
-            let to = self.sole(spot.spot, side);
+            // The last foot stays behind the other one.
+            let steps = if i == spots.len() { -2.0 } else { 0.0 };
+            let to = self.stands_on(spot.spot, side, steps);
             let mut step = Step {
                 side,
                 start: now - early,
@@ -840,8 +852,12 @@ impl Way {
             }
             if time > rises {
                 let x = (time - rises) / (leaves - rises);
-                let mut foot = stand(s.from, up(s) * x * x);
-                foot.stands = 1.0 - ease(x);
+                // It may have come down only just now.
+                let landed =
+                    before.map_or(1.0, |b| ease((time - b.end) / (BOTH * (b.end - b.start))));
+                let heel = before.map_or(0.0, |b| down(b) * (1.0 - landed));
+                let mut foot = stand(s.from, up(s) * x * x + heel);
+                foot.stands = (1.0 - ease(x)) * landed;
                 return foot;
             }
         }

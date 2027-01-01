@@ -10,7 +10,7 @@ use super::actor::{Actor, Grip, Posture, SIDES};
 use super::gait::{Spot, along, ease, rounded, turned, yaw_of};
 use super::leap::{Face, Flight, Leap};
 use super::touch::Torso;
-use super::tricks::{Bears, Lifted, Stack, Stunt};
+use super::tricks::{Bears, Lifted, Stack, Stunt, Tower};
 use super::{Play, Role};
 use crate::{Geometry, Material, ModelInstance, Node, NodeId, Scene};
 
@@ -142,6 +142,30 @@ impl Frame {
     }
 }
 
+/// Between poses at times. Hands and feet go up on their way.
+pub(super) fn glide(keys: &[(f32, Frame)], time: f32) -> Frame {
+    let i = keys.partition_point(|k| k.0 <= time);
+    if i == 0 {
+        return keys[0].1;
+    }
+    if i == keys.len() {
+        return keys[i - 1].1;
+    }
+    let ((from, a), (to, b)) = (keys[i - 1], keys[i]);
+    let x = (time - from) / (to - from);
+    let mut now = a.mix(b, ease(x));
+    let up = (x * PI).sin().powi(2);
+    let lift = |now: &mut [Limb; 2], a: &[Limb; 2], b: &[Limb; 2]| {
+        for k in 0..2 {
+            let far = a[k].end.distance(b[k].end);
+            now[k].end.y += up * (0.35 * far).min(0.12);
+        }
+    };
+    lift(&mut now.hands, &a.hands, &b.hands);
+    lift(&mut now.feet, &a.feet, &b.feet);
+    now
+}
+
 /// Where a hand or a foot is on its way: it moves from one place to the next, and waits there.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Track {
@@ -261,6 +285,9 @@ pub(super) enum Kind {
     Balances,
     /// In a pyramid
     Stacks(Arc<Stack>),
+    /// On the shoulders of someone, and the one below
+    Towers(Tower),
+    HoldsUp(Tower),
 }
 
 /// A time in which a move of the whole body has the pose.
@@ -372,7 +399,12 @@ impl Actor {
 
     /// Whether it does what needs free height: a trick, or in the hands or on the back of others.
     pub fn needs_height(&self, time: f32) -> bool {
-        let is = |b: &Bout| matches!(b.kind, Kind::Trick(_) | Kind::Lifted(_) | Kind::Stacks(_));
+        let is = |b: &Bout| {
+            matches!(
+                b.kind,
+                Kind::Trick(_) | Kind::Lifted(_) | Kind::Stacks(_) | Kind::Towers(_)
+            )
+        };
         (self.bouts.iter()).any(|b| is(b) && b.share(time) > 0.5)
     }
 
@@ -380,6 +412,7 @@ impl Actor {
     pub fn rides_on(&self, role: Role, time: f32) -> bool {
         let is = |b: &Bout| match &b.kind {
             Kind::Rides(on, _) => *on == role,
+            Kind::Towers(tower) => tower.below == role,
             Kind::Lifted(plan) => plan.is_held_by(role),
             Kind::Stacks(stack) => stack.members.contains(&role),
             _ => false,
@@ -389,7 +422,7 @@ impl Actor {
 
     /// Whether someone carries it at some time.
     pub fn rides_at_all(&self) -> bool {
-        let is = |b: &Bout| matches!(b.kind, Kind::Rides(..));
+        let is = |b: &Bout| matches!(b.kind, Kind::Rides(..) | Kind::Towers(_));
         self.bouts.iter().any(is)
     }
 
@@ -455,6 +488,11 @@ impl Actor {
                 Kind::Lifted(plan) => self.lifted(plan, time),
                 Kind::Balances => self.balances(&base, time),
                 Kind::Stacks(stack) => stack.at(time),
+                Kind::HoldsUp(tower) => self.holds_up(&base, tower, time),
+                Kind::Towers(tower) => match torso(tower.below) {
+                    Some(on) => self.towers(&on, tower, time),
+                    None => base,
+                },
                 Kind::Rides(role, back) => match torso(*role) {
                     Some(on) => self.rides(&on, *back),
                     None => base,
@@ -1155,7 +1193,7 @@ impl Play {
         } else {
             let time = self.stand(role, time);
             let time = if (now - from).with_y(0.0).length() > 0.03 {
-                self.actor(role).way.walk(time, &[from], 1.0)
+                self.goes(role, time, &[from], 1.0)
             } else {
                 time
             };

@@ -150,6 +150,8 @@ pub(super) struct Build {
     pub arm: f32,
     /// The left shoulder from the hips
     pub shoulder: Vec3,
+    /// The bone of the breast from the hips
+    pub chest: Vec3,
     /// The bone of the head above the hips
     pub head: f32,
     /// The breast in front of its bone
@@ -359,6 +361,7 @@ impl Actor {
             arm: get("leftUpperArm").distance(get("leftLowerArm"))
                 + get("leftLowerArm").distance(get("leftHand")),
             shoulder: get("leftUpperArm") - hips,
+            chest: chest - hips,
             head: head.y - hips.y,
             breast,
             backs,

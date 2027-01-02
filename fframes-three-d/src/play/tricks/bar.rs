@@ -108,6 +108,59 @@ impl Grasp {
     }
 }
 
+impl Script {
+    /// Swings higher and higher, and so many times all around with a straight body, feet first. Gives the
+    /// angle at the end.
+    pub(super) fn giants(&mut self, t: &mut f32, count: usize) -> f32 {
+        // Long swings take more time.
+        let swings = [(-0.7, 0.72), (1.15, 1.0), (-1.6, 1.12), (2.1, 1.35)];
+        for (far, long) in swings {
+            *t += long;
+            self.at(*t, |p| {
+                p.angle = far;
+                let size = far.abs().min(1.2);
+                p.flex = [if far < 0.0 { 0.35 } else { -0.22 } * size; 2];
+                p.curl = if far < 0.0 { 0.12 } else { -0.1 };
+            });
+        }
+        // Around: slow over the bar, and as fast below it as a body falls
+        let end = -TAU * count.max(1) as f32;
+        let mut angle = 2.1f32;
+        while angle > end - 1.5 {
+            let step = 0.35f32.min(angle - (end - 1.5) + 1e-3);
+            // From the lowest place
+            let low = (angle - 0.5 * step).cos();
+            let last = ease((end + 1.2 - angle) / 2.0);
+            let speed = (3.2 + 13.5 * (1.0 + low)).sqrt();
+            let start = ease((2.35 - angle) / 0.9);
+            *t += step / (speed * start.max(0.35)).max(0.8) * (1.0 + 0.6 * last);
+            angle -= step;
+            self.at(*t, |p| {
+                p.angle = angle;
+                // Bent a bit when it goes up, and long when it falls
+                let up = (-angle.sin()).max(0.0) * -angle.cos().min(0.0);
+                let after = (-angle).sin().max(0.0) * angle.cos().max(0.0);
+                p.flex = [0.03 + 0.5 * after + 0.15 * up; 2];
+                p.curl = 0.12 * after;
+            });
+        }
+        for (far, long) in [
+            (1.0, 1.15),
+            (-0.6, 1.0),
+            (0.28, 0.9),
+            (-0.08, 0.85),
+            (0.0, 0.5),
+        ] {
+            *t += long;
+            self.at(*t, |p| {
+                (p.angle, p.curl) = (end + far, 0.0);
+                p.flex = [if far < 0.0 { -0.4 * far } else { -0.15 * far } + 0.03; 2];
+            });
+        }
+        end
+    }
+}
+
 impl Stunt {
     fn on_bar(exercise: Exercise, spot: Spot, grasp: Grasp) -> Self {
         let hold = Self::hold;
@@ -184,52 +237,7 @@ impl Stunt {
             Exercise::Giants(count) => {
                 high(&mut s);
                 let mut t = 1.05 + more;
-                // Long swings take more time.
-                let swings = [(-0.7, 0.72), (1.15, 1.0), (-1.6, 1.12), (2.1, 1.35)];
-                for (far, long) in swings {
-                    t += long;
-                    s.at(t, |p| {
-                        p.angle = far;
-                        let size = far.abs().min(1.2);
-                        p.flex = [if far < 0.0 { 0.35 } else { -0.22 } * size; 2];
-                        p.curl = if far < 0.0 { 0.12 } else { -0.1 };
-                    });
-                }
-                // Around: slow over the bar, and as fast below it as a body falls
-                let end = -TAU * count.max(1) as f32;
-                let mut angle = 2.1f32;
-                while angle > end - 1.5 {
-                    let step = 0.35f32.min(angle - (end - 1.5) + 1e-3);
-                    // From the lowest place
-                    let low = (angle - 0.5 * step).cos();
-                    let last = ease((end + 1.2 - angle) / 2.0);
-                    let speed = (3.2 + 13.5 * (1.0 + low)).sqrt();
-                    let start = ease((2.35 - angle) / 0.9);
-                    t += step / (speed * start.max(0.35)).max(0.8) * (1.0 + 0.6 * last);
-                    angle -= step;
-                    s.at(t, |p| {
-                        p.angle = angle;
-                        // Bent a bit when it goes up, and long when it falls
-                        let up = (-angle.sin()).max(0.0) * -angle.cos().min(0.0);
-                        let after = (-angle).sin().max(0.0) * angle.cos().max(0.0);
-                        p.flex = [0.03 + 0.5 * after + 0.15 * up; 2];
-                        p.curl = 0.12 * after;
-                    });
-                }
-                for (far, long) in [
-                    (1.0, 1.15),
-                    (-0.6, 1.0),
-                    (0.28, 0.9),
-                    (-0.08, 0.85),
-                    (0.0, 0.5),
-                ] {
-                    t += long;
-                    s.at(t, |p| {
-                        (p.angle, p.curl) = (end + far, 0.0);
-                        p.flex = [if far < 0.0 { -0.4 * far } else { -0.15 * far } + 0.03; 2];
-                    });
-                }
-                turn = end;
+                turn = s.giants(&mut t, count);
                 t
             }
             Exercise::BackHipCircle => {
@@ -252,12 +260,12 @@ impl Stunt {
                 })
                 .at(1.62, |p| {
                     (p.angle, p.curl) = (-1.6, 0.35);
-                    (p.flex, p.leg) = ([0.95, 1.35], [0.95, 0.97]);
+                    (p.flex, p.leg) = ([0.95, 1.35], [0.985, 0.99]);
                     (p.raise, p.arm) = ([0.55; 2], [0.8; 2]);
                 })
                 .at(1.95, |p| {
                     p.angle = -2.9;
-                    (p.flex, p.leg) = ([1.45; 2], [0.97; 2]);
+                    (p.flex, p.leg) = ([1.45; 2], [0.997; 2]);
                     (p.raise, p.arm) = ([0.42; 2], [0.86; 2]);
                 })
                 .at(2.35, |p| {
@@ -266,12 +274,12 @@ impl Stunt {
                 })
                 .at(2.8, |p| {
                     (p.angle, p.curl, p.look) = (-TAU + 0.35, 0.1, 0.0);
-                    p.flex = [0.2; 2];
+                    p.flex = [0.08; 2];
                     (p.raise, p.arm) = ([0.35; 2], [0.94; 2]);
                 })
                 .at(3.15, |p| {
                     (p.angle, p.curl, p.look) = (-TAU + 0.12, -0.08, -0.05);
-                    (p.flex, p.leg) = ([-0.12; 2], [0.99; 2]);
+                    (p.flex, p.leg) = ([-0.12; 2], [0.997; 2]);
                 })
                 .at(3.85, |_| ())
                 .at(4.1, |p| {
@@ -336,7 +344,7 @@ impl Stunt {
     /// Where the hips are when the belly is at the bar.
     pub(super) fn at_bar(&self, hips: Quat, breast: f32, scale: f32) -> Option<Vec3> {
         let grasp = self.grasp?;
-        Some(grasp.at - hips * vec3(0.0, -0.01 * scale, breast.min(0.13 * scale) + 0.03))
+        Some(grasp.at - hips * vec3(0.0, 0.055 * scale, breast.min(0.13 * scale) + 0.03))
     }
 
     pub(super) fn holds_bar(&self, h: &Hold) -> Option<Grasp> {

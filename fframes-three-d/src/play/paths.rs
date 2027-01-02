@@ -2,11 +2,14 @@
 
 use glam::{Vec3, vec3};
 
+use super::gait::ease;
 use super::{Play, Role};
 
 /// People who walk keep the middles of their bodies so far from each other, and go around by this.
 const NEAR: f32 = 0.46;
 const AROUND: f32 = 0.66;
+/// The same when a way that is there already has to be bent
+const LATE: f32 = 0.54;
 /// The speed of a calm walk, in m/s
 const WALK: f32 = 1.03;
 pub(super) const RUN: f32 = 2.9;
@@ -15,7 +18,10 @@ impl Play {
     /// Walks over these places, and around who is in the way.
     pub(super) fn goes(&mut self, role: Role, time: f32, places: &[Vec3], speed: f32) -> f32 {
         let (time, places) = self.around(role, time, places, WALK * speed);
-        self.actor(role).way.walk(time, &places, speed)
+        let way = &mut self.actor(role).way;
+        let end = way.walk(time, &places, speed);
+        way.walks.push((time, end));
+        end
     }
 
     /// When to go, and these places with others between them, so that the way goes around people. When there is
@@ -45,6 +51,81 @@ impl Play {
         }
         best.2.remove(0);
         (best.1, best.2)
+    }
+
+    /// Who walks goes around those of whom nobody knew when the walk was written: they have come later in the
+    /// script. It takes the same time as before.
+    pub(super) fn give_way(&mut self) {
+        for _ in 0..3 {
+            let mut is_free = true;
+            for i in 0..self.actors.len() {
+                for walk in self.actors[i].way.walks.clone() {
+                    is_free &= !self.bend_around(Role(i), walk);
+                }
+            }
+            if is_free {
+                break;
+            }
+        }
+    }
+
+    /// Goes around the first one in the way of a walk. Gives whether it had to.
+    fn bend_around(&mut self, role: Role, (start, end): (f32, f32)) -> bool {
+        let flat = |v: Vec3| v.with_y(0.0);
+        let own = &self.actors[role.0];
+        let count = ((end - start) / 0.1) as usize;
+        let mut near: Option<(f32, f32, Vec3)> = None;
+        for k in 0..self.actors.len() {
+            let other = &self.actors[k];
+            let size = f32::midpoint(own.scale(), other.scale());
+            let touches = |t: f32| {
+                let is =
+                    |(from, to, who): &(f32, f32, Role)| who.0 == k && (*from..*to).contains(&t);
+                own.touches.iter().any(is)
+            };
+            // The moment in which they are nearest
+            let least = (1..count)
+                .map(|i| start + i as f32 * 0.1)
+                .filter(|t| k != role.0 && !touches(*t))
+                .map(|t| (t, other.way.middle(t).spot.at - own.way.middle(t).spot.at))
+                .filter(|(_, off)| off.y.abs() < 0.6)
+                .map(|(t, off)| (t, flat(off)))
+                .min_by(|a, b| a.1.length().total_cmp(&b.1.length()));
+            if let Some((t, off)) = least
+                && off.length() < 0.9 * NEAR * size
+                && near.is_none_or(|n| t < n.0)
+            {
+                near = Some((t, size, off));
+            }
+        }
+        let Some((time, size, off)) = near else {
+            return false;
+        };
+        let at = own.way.middle(time).spot.at;
+        let way = flat(own.way.middle(time + 0.25).spot.at - own.way.middle(time - 0.25).spot.at);
+        let speed = way.length() / 0.5;
+        // At the start and at the end it is where the script wants it.
+        let wide = (2.1 * size / speed.max(0.3)).min(2.6);
+        let (before, after) = ((time - start).min(wide), (end - time).min(wide));
+        if speed < 0.3 || before < 0.45 * wide || after < 0.45 * wide {
+            return false;
+        }
+        let ahead = way / way.length();
+        let side = vec3(ahead.z, 0.0, -ahead.x);
+        let there = off.dot(side);
+        let first = if there > 0.0 { -1.0 } else { 1.0 };
+        let goals = [first, -first].map(|x| there + x * LATE * size);
+        let Some(by) = (goals.into_iter()).find(|by| self.is_free(role, time, at, at + side * *by))
+        else {
+            return false;
+        };
+        let part =
+            move |t: f32| ease((t - time + before) / before) * ease((time + after - t) / after);
+        self.actor(role).way.bend(|t| {
+            let turn = (part(t + 0.1) - part(t - 0.1)) / 0.2 * by / speed;
+            (side * by * part(t), turn.atan().clamp(-0.7, 0.7))
+        });
+        true
     }
 
     /// The shortest way around people with so many new places, and its length. To go through someone counts

@@ -412,12 +412,18 @@ impl Actor {
     pub fn rides_on(&self, role: Role, time: f32) -> bool {
         let is = |b: &Bout| match &b.kind {
             Kind::Rides(on, _) => *on == role,
-            Kind::Towers(tower) => tower.below == role,
+            Kind::Towers(tower) => tower.below == role || tower.under.is_some_and(|u| u.0 == role),
             Kind::Lifted(plan) => plan.is_held_by(role),
             Kind::Stacks(stack) => stack.members.contains(&role),
             _ => false,
         };
         self.bouts.iter().any(|b| is(b) && b.share(time) > 0.0)
+    }
+
+    /// Whether it is on someone who is on someone else at some time.
+    pub fn rides_high(&self) -> bool {
+        let is = |b: &Bout| matches!(&b.kind, Kind::Towers(tower) if tower.under.is_some());
+        self.bouts.iter().any(is)
     }
 
     /// Whether someone carries it at some time.
@@ -490,7 +496,10 @@ impl Actor {
                 Kind::Stacks(stack) => stack.at(time),
                 Kind::HoldsUp(tower) => self.holds_up(&base, tower, time),
                 Kind::Towers(tower) => match torso(tower.below) {
-                    Some(on) => self.towers(&on, tower, time),
+                    Some(on) => {
+                        let under = tower.under.and_then(|u| torso(u.0));
+                        self.towers(&on, under, tower, time)
+                    }
                     None => base,
                 },
                 Kind::Rides(role, back) => match torso(*role) {

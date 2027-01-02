@@ -1,6 +1,6 @@
 //! Gymnastic rings.
 
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{FRAC_PI_2, PI};
 
 use glam::{Quat, Vec3, vec3};
 
@@ -32,6 +32,11 @@ pub enum RingMove {
     /// Down, and so many swings to the front and the back in the hang, higher each time. What holds itself
     /// above the rings after that pulls up again.
     Swings(usize),
+    /// From the swings all around so many times, feet first, with straight arms. The beam over the rings has to
+    /// be 1.3 times as high above them as someone is tall, as for a [`RingMove::Handstand`].
+    Giants(usize),
+    /// Upside down above the rings on straight arms.
+    Handstand(f32),
 }
 
 const RADIUS: f32 = 0.09;
@@ -165,7 +170,7 @@ impl Stunt {
         })
         .at(*t + 2.15, |p| {
             (p.raise, p.arm, p.angle) = ([0.12; 2], [0.985; 2], 0.03);
-            (p.open, p.flex, p.leg) = ([0.18; 2], [0.06; 2], [0.995; 2]);
+            (p.open, p.flex, p.leg) = ([0.25; 2], [0.06; 2], [0.995; 2]);
         });
         *t += 2.15;
     }
@@ -238,7 +243,7 @@ impl Stunt {
                     s.at(*t, |p| p.angle = 0.03 + by);
                 }
             };
-            let hangs = matches!(m, RingMove::Swings(_));
+            let hangs = matches!(m, RingMove::Swings(_) | RingMove::Giants(_));
             if hangs == is_up {
                 if hangs {
                     Self::comes_down(&mut s, &mut t);
@@ -249,6 +254,46 @@ impl Stunt {
             }
             match *m {
                 RingMove::Swings(count) => Self::swings(&mut s, &mut t, count),
+                RingMove::Giants(count) => {
+                    let end = s.giants(&mut t, count);
+                    s.1 += end;
+                }
+                RingMove::Handstand(seconds) => {
+                    // The hips go up first, with small legs.
+                    let ups = [
+                        (0.7, 0.55, 0.62, 0.66, 1.5, 0.55),
+                        (1.4, 1.35, 1.5, 0.62, 2.0, 0.45),
+                        (2.1, 2.35, 2.5, 0.72, 1.7, 0.5),
+                        (2.8, 2.95, 3.0, 0.88, 0.75, 0.85),
+                        (3.4, PI, 3.08, 0.985, 0.0, 0.997),
+                    ];
+                    let pose = |p: &mut Pose, k: (f32, f32, f32, f32, f32, f32)| {
+                        (p.angle, p.raise, p.arm) = (k.1, [k.2; 2], [k.3; 2]);
+                        (p.flex, p.leg) = ([k.4; 2], [k.5; 2]);
+                        p.look = -0.4 * ease(k.1 - 1.0);
+                        // Around the knees
+                        p.open = [0.1 + 0.4 * (1.0 - ease(k.1 - 1.9)); 2];
+                    };
+                    for k in ups {
+                        s.at(t + k.0, |p| pose(p, k));
+                    }
+                    t += 3.4;
+                    let count = (seconds.max(0.3) / 0.6).ceil() as usize;
+                    for i in 0..count {
+                        t += seconds.max(0.3) / count as f32;
+                        let by = [0.02, -0.02][i % 2];
+                        s.at(t, |p| (p.angle, p.flex) = (PI + by, [1.5 * by; 2]));
+                    }
+                    for k in ups.iter().rev().skip(1) {
+                        s.at(t + 3.4 - k.0, |p| pose(p, *k));
+                    }
+                    t += 3.4;
+                    s.at(t, |p| {
+                        (p.raise, p.arm, p.angle) = ([0.12; 2], [0.985; 2], 0.03);
+                        (p.open, p.flex, p.leg) = ([0.3; 2], [0.06; 2], [0.995; 2]);
+                        p.look = 0.0;
+                    });
+                }
                 RingMove::Support(seconds) => stay(&mut s, &mut t, seconds),
                 RingMove::LSit(seconds) => {
                     t += 0.7;
@@ -266,7 +311,7 @@ impl Stunt {
                     stay(&mut s, &mut t, seconds);
                     t += 1.1;
                     s.at(t, |p| {
-                        (p.open, p.raise) = ([0.18; 2], [0.12; 2]);
+                        (p.open, p.raise) = ([0.25; 2], [0.12; 2]);
                         p.arm = [0.985; 2];
                     });
                 }

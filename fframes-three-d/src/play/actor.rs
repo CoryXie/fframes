@@ -169,6 +169,8 @@ pub(super) struct Build {
     pub stiff: Vec<Stiff>,
     /// Where the parts of the thumbs point at rest
     thumbs: [[Vec3; 2]; 2],
+    /// Points around a foot from its ankle, and around the toes from their joint
+    shoe: [Vec<Vec3>; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +239,21 @@ const NEEDED: [&str; 15] = [
     "rightLowerArm",
     "rightHand",
 ];
+
+impl Build {
+    /// How far a foot has to come up so that it touches the ground and nothing of it is below.
+    fn stands_on(&self, ankle: Vec3, pitch: f32, kneels: f32) -> Option<f32> {
+        let l = &self.legs;
+        let toes = Quat::from_rotation_x(pitch - bent_toes(pitch, kneels));
+        let foot = Quat::from_rotation_x(pitch);
+        let joint = ankle + foot * vec3(0.0, l.toes - l.ankle.y, l.ball);
+        let lows = [(ankle, foot), (joint, toes)];
+        (lows.iter().zip(&self.shoe))
+            .flat_map(|((at, turn), points)| points.iter().map(move |p| (*at + *turn * *p).y))
+            .reduce(f32::min)
+            .map(|low| -low)
+    }
+}
 
 impl Actor {
     /// `Err` has the name of a bone that the model does not have.
@@ -354,6 +371,7 @@ impl Actor {
         });
         let eyes =
             place("leftEye").map_or(vec3(0.0, 0.07, 0.08) * scale, |e| (e - head).with_x(0.0));
+        let shoe = shoe(&model, &scene, &at, flip, 0.06 * scale);
         let build = Build {
             scale,
             hair: (bounds.max.y - head.y).clamp(0.12, 0.6),
@@ -372,6 +390,7 @@ impl Actor {
             limbs,
             stiff,
             thumbs,
+            shoe,
             legs: legs.clone(),
         };
         Ok(Self {
@@ -480,6 +499,13 @@ impl Actor {
         let (from, to, part) = self.posture(time);
         let is = |p: Posture| f32::from(u8::from(p != Posture::Stand));
         is(from) + (is(to) - is(from)) * ease(part * 1.5)
+    }
+
+    /// Whether it kneels or sits on the ground, also on the way there.
+    pub fn is_on_knees(&self, time: f32) -> bool {
+        let (from, to, _) = self.posture(time);
+        let is = |p: Posture| matches!(p, Posture::Kneel(_) | Posture::Floor(_));
+        is(from) || is(to)
     }
 
     /// Keeps long things that it wears above what it lies on. `part` is how much it lies, `0..1`.
@@ -746,7 +772,9 @@ impl Actor {
                 let lies = ease(under) * (l.ankle.y + 0.045 * scale - 2.0 * l.toes);
                 // The tips of the toes do not go through the ground.
                 let tips = 0.06 * scale * (pitch - bent_toes(pitch, kneels)).sin();
-                let lift = Vec3::Y * (lies.max(tips - 0.6 * l.toes) + cushion);
+                let up = self.build.stands_on(pivot + arm, pitch, kneels);
+                let up = up.unwrap_or(lies.max(tips - 0.6 * l.toes));
+                let lift = Vec3::Y * (up + cushion);
                 foot.ankle = spot.at + spot.turn() * (pivot + arm + lift);
                 (foot.pitch, foot.yaw) = (pitch, spot.yaw);
                 foot.tilt = Quat::IDENTITY;
@@ -1597,6 +1625,66 @@ impl Actor {
 /// The lower one of two numbers, without a corner where they cross. It is a bit lower there.
 pub(super) fn lower(a: f32, b: f32, round: f32) -> f32 {
     a.min(b) - round * (-(a - b).abs() / round).exp().ln_1p()
+}
+
+/// The outermost points of the left foot and of its toes up to `above` the ankle, from their joints.
+fn shoe(
+    model: &Model,
+    scene: &Scene,
+    at: &ModelInstance,
+    flip: Quat,
+    above: f32,
+) -> [Vec<Vec3>; 2] {
+    let bones = ["leftFoot", "leftToes"].map(|b| model.bone(at, b));
+    let Some(ankle) = bones[0].map(|b| flip * scene.world_position(b)) else {
+        return Default::default();
+    };
+    let which = |id: NodeId| bones.iter().position(|b| *b == Some(id));
+    let mut all = [Vec::new(), Vec::new()];
+    for id in scene.descendants(at.root) {
+        let crate::Object::Mesh(mesh) = &scene[id].object else {
+            continue;
+        };
+        if let (Some(skin), Some(weights)) = (&mesh.skin, &mesh.geometry.skin) {
+            let Some(g) = scene.pose(id) else {
+                continue;
+            };
+            for (p, (j, w)) in (g.positions.iter()).zip(weights.joints.iter().zip(&weights.weights))
+            {
+                let strong = (0..4).max_by(|a, b| w[*a].total_cmp(&w[*b])).unwrap_or(0);
+                let joint = skin.joints.get(usize::from(j[strong]));
+                if let Some(part) = joint.and_then(|j| which(*j)) {
+                    all[part].push(flip * *p);
+                }
+            }
+            continue;
+        }
+        // A shoe that hangs on the bone
+        let mut top = Some(id);
+        while let Some(node) = top.filter(|n| which(*n).is_none()) {
+            top = scene[node].parent();
+        }
+        if let Some(part) = top.and_then(which) {
+            let world = scene.world_matrix(id);
+            let points = mesh.geometry.positions.iter();
+            all[part].extend(points.map(|p| flip * world.transform_point3(*p)));
+        }
+    }
+    let mut part = 0;
+    all.map(|mut points| {
+        let joint = bones[part].map_or(ankle, |b| flip * scene.world_position(b));
+        part += 1;
+        points.retain(|p| p.y < ankle.y + above);
+        // It only turns around X.
+        let mut far: Vec<Vec3> = Vec::new();
+        for i in 0..24 {
+            let (up, front) = (i as f32 / 24.0 * TAU).sin_cos();
+            let way = vec3(0.0, up, front);
+            let best = (points.iter()).max_by(|a, b| a.dot(way).total_cmp(&b.dot(way)));
+            far.extend(best.map(|p| *p - joint).filter(|p| !far.contains(p)));
+        }
+        far
+    })
 }
 
 /// How far the toes are bent up from a foot that stands on them, and not when it lies on its back.

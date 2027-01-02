@@ -21,7 +21,7 @@ pub enum Lift {
     /// Up, and so many times into the air: about 40 cm, and into the hands again.
     Toss(usize),
     /// Up into the air, where the other one does a somersault to the back and lands on both feet. It needs
-    /// 3.2 m of height and 1.5 m of free room behind the other one.
+    /// 2.9 m of height and 1.5 m of free room behind the other one.
     Flip,
 }
 
@@ -354,6 +354,11 @@ impl Play {
         self.raise(a, b, Some(c), time, Lift::Toss(1))
     }
 
+    /// [`Play::throw_to`] with a somersault to the back on the way. It needs 2.9 m of height.
+    pub fn flip_to(&mut self, a: Role, b: Role, c: Role, time: f32) -> f32 {
+        self.raise(a, b, Some(c), time, Lift::Flip)
+    }
+
     /// How high a body can go over a place, 9 m without a roof.
     fn roof(&self, at: Vec3) -> f32 {
         let hit = self.ground.roof(at + Vec3::Y * 0.5);
@@ -438,6 +443,62 @@ impl Play {
         let mut caught = None;
         let mut lands = None;
         match lift {
+            _ if other.is_some() => {
+                let flips = lift == Lift::Flip;
+                let rise = if flips {
+                    (room - high).clamp(0.3, 0.6)
+                } else {
+                    (room - high).clamp(0.06, 0.34)
+                };
+                let speed = (2.0 * G * rise).sqrt();
+                let flight = 2.0 * speed / G;
+                let (leaves, comes) = (near + 0.1 * size, far - near - 0.1 * size);
+                let slide = (comes - leaves) / flight;
+                add(0.3, &|k| k.spread = 1.0);
+                add(0.36, &|k| {
+                    (k.high, k.dips[0]) = (high - 0.27 * size, 0.1 * leg);
+                    k.fold = 0.6;
+                });
+                let lets_go = add(0.2, &|k| {
+                    (k.high, k.speed, k.dips[0]) = (high, speed, 0.0);
+                    (k.out, k.slide, k.fold) = (leaves, slide, 0.3);
+                });
+                let over = [
+                    (0.14, 0.45, 0.2, -0.6),
+                    (0.34, 2.0, 1.0, -1.9),
+                    (0.66, 4.6, 1.0, -1.9),
+                    (0.86, 5.85, 0.2, -0.9),
+                ];
+                let over = if flips {
+                    &over[..]
+                } else {
+                    &[(0.5, 0.0, 0.0, -0.3)]
+                };
+                let mut last = 0.0;
+                for (x, turn, tuck, fold) in over {
+                    let t = x * flight;
+                    add(t - last, &|k| {
+                        k.high = high + speed * t - 0.5 * G * t * t;
+                        (k.speed, k.out, k.slide) = (speed - G * t, leaves + slide * t, slide);
+                        (k.turn, k.tuck, k.fold) = (*turn, *tuck, *fold);
+                    });
+                    last = t;
+                }
+                let has = add(flight - last, &|k| {
+                    (k.high, k.speed) = (high, -speed);
+                    (k.out, k.slide, k.fold) = (comes, slide, -0.7);
+                    (k.turn, k.tuck) = (if flips { 2.0 * PI } else { 0.0 }, 0.0);
+                });
+                add(0.24, &|k| {
+                    k.high = high - 0.26 * size;
+                    (k.out, k.dips[1]) = (far - near, 0.13 * leg);
+                });
+                add(0.4, &|k| {
+                    k.high = high - 0.3 * size;
+                    k.dips[1] = 0.03 * leg;
+                });
+                caught = Some([start + lets_go, start + has]);
+            }
             Lift::High(seconds) => {
                 add(0.5, &|k| k.spread = 1.0);
                 add((seconds - 1.0).max(0.1), &|_| ());
@@ -463,7 +524,7 @@ impl Play {
                 turns = Some(end);
             }
             Lift::Flip => {
-                let rise = (room - high).clamp(0.3, 0.42);
+                let rise = (room - high).clamp(0.16, 0.42);
                 let high = high - 0.04 * size;
                 let speed = (2.0 * G * rise).sqrt();
                 let fall = (2.0 * G * (high + rise - stands)).sqrt();
@@ -508,40 +569,6 @@ impl Play {
                     k.out = comes + 0.03 * size;
                 });
                 lands = Some([start + lets_go, start + has]);
-            }
-            Lift::Toss(_) if other.is_some() => {
-                let rise = (room - high).clamp(0.06, 0.34);
-                let speed = (2.0 * G * rise).sqrt();
-                let flight = 2.0 * speed / G;
-                let (leaves, comes) = (near + 0.1 * size, far - near - 0.1 * size);
-                let slide = (comes - leaves) / flight;
-                add(0.3, &|k| k.spread = 1.0);
-                add(0.36, &|k| {
-                    (k.high, k.dips[0]) = (high - 0.27 * size, 0.1 * leg);
-                    k.fold = 0.6;
-                });
-                let lets_go = add(0.2, &|k| {
-                    (k.high, k.speed, k.dips[0]) = (high, speed, 0.0);
-                    (k.out, k.slide, k.fold) = (leaves, slide, 0.3);
-                });
-                add(flight * 0.5, &|k| {
-                    k.high = high + rise;
-                    (k.out, k.slide) = (f32::midpoint(leaves, comes), slide);
-                    k.fold = -0.3;
-                });
-                let has = add(flight * 0.5, &|k| {
-                    (k.high, k.speed) = (high, -speed);
-                    (k.out, k.slide, k.fold) = (comes, slide, -0.7);
-                });
-                add(0.24, &|k| {
-                    k.high = high - 0.26 * size;
-                    (k.out, k.dips[1]) = (far - near, 0.13 * leg);
-                });
-                add(0.4, &|k| {
-                    k.high = high - 0.3 * size;
-                    k.dips[1] = 0.03 * leg;
-                });
-                caught = Some([start + lets_go, start + has]);
             }
             Lift::Toss(count) => {
                 let rise = (room - high).clamp(0.02, 0.4);

@@ -130,6 +130,8 @@ pub(super) struct Way {
     next: Option<usize>,
     /// A beam on which both feet are on one line: a place on it and its direction
     pub line: Option<(Vec3, Vec3)>,
+    /// From when to when it walks or runs alone to a place
+    pub walks: Vec<(f32, f32)>,
     ground: Arc<Ground>,
 }
 
@@ -148,7 +150,32 @@ impl Way {
             runs: Vec::new(),
             next: None,
             line: None,
+            walks: Vec::new(),
             ground,
+        }
+    }
+
+    /// Moves a part of the way to the side: how far at a time, and by which angle it turns more.
+    pub fn bend(&mut self, by: impl Fn(f32) -> (Vec3, f32)) {
+        let mut landed = [(Vec3::ZERO, 0.0); 2];
+        let shift = |sole: &mut Sole, (off, angle): (Vec3, f32)| {
+            sole.spot.at += off;
+            sole.spot.yaw += angle;
+        };
+        for step in &mut self.steps {
+            shift(&mut step.from, landed[step.side]);
+            landed[step.side] = by(step.end);
+            shift(&mut step.to, landed[step.side]);
+        }
+        // The body is between the feet that are down.
+        for (time, spot) in &mut self.keys {
+            for side in 0..2 {
+                let last = (self.steps.iter().rev())
+                    .find(|s| s.side == side && s.end <= *time + 1e-3)
+                    .map_or((Vec3::ZERO, 0.0), |s| by(s.end));
+                spot.at += last.0 * 0.5;
+                spot.yaw += last.1 * 0.5;
+            }
         }
     }
 

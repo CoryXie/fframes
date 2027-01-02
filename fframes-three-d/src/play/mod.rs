@@ -266,7 +266,10 @@ impl Play {
     pub fn run_at(&mut self, role: Role, time: f32, places: &[Vec3], speed: f32) -> f32 {
         let time = self.stand(role, time);
         let (time, places) = self.around(role, time, places, paths::RUN * speed);
-        self.actor(role).way.run(time, &places, speed)
+        let way = &mut self.actor(role).way;
+        let end = way.run(time, &places, speed);
+        way.walks.push((time, end));
+        end
     }
 
     /// Turns on the spot until it looks toward a place.
@@ -596,7 +599,8 @@ impl Play {
     }
 
     /// Works out the whole film: the cameras, and the hair and the skirts of all actors.
-    pub fn ready(self, seconds: f32) -> Film {
+    pub fn ready(mut self, seconds: f32) -> Film {
+        self.give_way();
         Film::new(self, seconds)
     }
 }
@@ -741,7 +745,10 @@ impl Film {
             })
             .unzip();
         // Who is on a back is where the other one is.
-        for i in 0..film.play.actors.len() {
+        let all = 0..film.play.actors.len();
+        let (high, low): (Vec<usize>, Vec<usize>) =
+            all.partition(|i| film.play.actors[*i].rides_high());
+        for i in low.into_iter().chain(high) {
             let actor = &film.play.actors[i];
             if !actor.rides_at_all() {
                 continue;
@@ -774,7 +781,9 @@ impl Film {
                         actor.stream(time).unwrap_or_else(falls)
                     },
                     |at, time| {
-                        let near = tips(time) > 0.3 && actor.stream(time).is_none();
+                        // What hangs far down also gets to the ground when someone kneels.
+                        let low = tips(time) > 0.3 || actor.is_on_knees(time);
+                        let near = low && actor.stream(time).is_none();
                         let top = near.then(|| ground.between(at, at.y - 0.05, at.y + 0.3));
                         top.flatten()
                     },

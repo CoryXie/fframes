@@ -233,8 +233,9 @@ fn between(keys: &[(f32, Pose)], time: f32) -> Pose {
     }))
 }
 
-/// A list of poses in which each one is a change of the one before.
-struct Script(Vec<(f32, Pose)>);
+/// A list of poses in which each one is a change of the one before, and the angle of all whole turns before
+/// them.
+struct Script(Vec<(f32, Pose)>, f32);
 
 impl Script {
     /// Another length of the legs on the way between two poses.
@@ -246,12 +247,14 @@ impl Script {
     }
 
     fn new() -> Self {
-        Self(vec![(0.0, Pose::STAND)])
+        Self(vec![(0.0, Pose::STAND)], 0.0)
     }
 
     fn at(&mut self, time: f32, change: impl FnOnce(&mut Pose)) -> &mut Self {
         let mut pose = self.0[self.0.len() - 1].1;
+        pose.angle -= self.1;
         change(&mut pose);
+        pose.angle += self.1;
         self.0.push((time, pose));
         self
     }
@@ -1099,7 +1102,10 @@ impl Actor {
             }
             let middle = root.lerp(end, 0.5);
             let joint = if is_foot {
-                let out = low * vec3(x * (0.1 + 0.5 * pose.wide[own]), 0.0, 1.0);
+                // At right angles to the leg, also when it is drawn up
+                let up = pose.flex[own].max(0.0);
+                let out = x * (0.1 + 0.5 * pose.wide[own]);
+                let out = low * vec3(out, up.sin(), up.cos());
                 middle + out * scale
             } else {
                 middle + chest * vec3(x * 0.9, -0.2, -0.45) * scale
